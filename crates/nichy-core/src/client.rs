@@ -106,20 +106,29 @@ impl HelperClient {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let ev = Event::Log { level: LogLevel::Warning, line };
-                if err_tx.send(ev).await.is_err() {
-                    break;
-                }
+                // If the receiver is gone, keep reading (and discarding) so the
+                // helper never hits a closed pipe.
+                let _ = err_tx.send(ev).await;
             }
         });
         tokio::spawn(pump(child, BufReader::new(stdout), tx, stderr_task));
 
-        let first = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
         let expected = format!("proto {PROTO_VERSION}, libalpm {}", major(&nichy_alpm::libalpm_version()));
-        // Stderr noise before Hello is not the handshake; skip it.
-        let mut first = first;
-        while let Ok(Some(Event::Log { .. })) = first {
-            first = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
-        }
+        // Stderr noise before Hello is not the handshake; collect it for error text.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut noise: Vec<String> = Vec::new();
+        let first = loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(Event::Log { line, .. })) => noise.push(line),
+                other => break other,
+            }
+        };
+        let with_noise = |mut got: String| {
+            if !noise.is_empty() {
+                got.push_str(&format!(" (helper said: {})", noise.join(" | ")));
+            }
+            got
+        };
         match first {
             Ok(Some(Event::Hello { proto, libalpm, .. }))
                 if proto == PROTO_VERSION
@@ -129,20 +138,22 @@ impl HelperClient {
             }
             Ok(Some(Event::Hello { proto, libalpm, .. })) => Err(ClientError::Mismatch {
                 expected,
-                got: format!("proto {proto}, libalpm {}", major(&libalpm)),
+                got: with_noise(format!("proto {proto}, libalpm {}", major(&libalpm))),
             }),
             Ok(Some(Event::Finished { error, .. })) => Err(ClientError::Mismatch {
                 expected,
-                got: error.unwrap_or_else(|| "the helper finished without a Hello".into()),
+                got: with_noise(
+                    error.unwrap_or_else(|| "the helper finished without a Hello".into()),
+                ),
             }),
             Ok(Some(other)) => Err(ClientError::Mismatch {
                 expected,
-                got: format!("unexpected first event {other:?}"),
+                got: with_noise(format!("unexpected first event {other:?}")),
             }),
-            Ok(None) => Err(ClientError::Mismatch { expected, got: "no output".into() }),
+            Ok(None) => Err(ClientError::Mismatch { expected, got: with_noise("no output".into()) }),
             Err(_) => Err(ClientError::Mismatch {
                 expected,
-                got: "no Hello within 10 seconds".into(),
+                got: with_noise("no Hello within 10 seconds".into()),
             }),
         }
     }
@@ -168,63 +179,67 @@ async fn pump(
     mut child: Child,
     stdout: BufReader<tokio::process::ChildStdout>,
     tx: mpsc::Sender<Event>,
-    stderr_task: tokio::task::JoinHandle<()>,
+    mut stderr_task: tokio::task::JoinHandle<()>,
 ) {
     let mut lines = stdout.lines();
     let mut exit: Option<std::io::Result<std::process::ExitStatus>> = None;
-    let mut deadline: Option<tokio::time::Instant> = None;
-    let mut finished = false;
+    let mut pending_finish: Option<Event> = None;
+    let mut rx_alive = true;
     loop {
-        let drain = async {
-            match deadline {
-                Some(d) => tokio::time::sleep_until(d).await,
-                None => std::future::pending().await,
+        let line = if exit.is_some() {
+            // The helper is gone: only wait a grace period for *new* data, so
+            // buffered lines are never skipped.
+            match tokio::time::timeout(DRAIN_GRACE, lines.next_line()).await {
+                Ok(l) => l,
+                Err(_) => break,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                l = lines.next_line() => l,
+                status = child.wait() => {
+                    exit = Some(status);
+                    continue;
+                }
             }
         };
-        tokio::select! {
-            line = lines.next_line() => match line {
-                Ok(Some(l)) => {
-                    let ev = match read_line::<Event>(&l) {
-                        Ok(ev) => ev,
-                        Err(e) => Event::Log {
-                            level: LogLevel::Warning,
-                            line: format!("unparseable helper output ({e}): {l}"),
-                        },
-                    };
-                    let fin = matches!(ev, Event::Finished { .. });
-                    if tx.send(ev).await.is_err() {
-                        // Receiver gone; keep the helper running but stop reading.
-                        break;
-                    }
-                    if fin {
-                        finished = true;
-                        break;
-                    }
-                }
-                _ => break, // stdout closed or unreadable
+        let Ok(Some(l)) = line else { break };
+        let ev = match read_line::<Event>(&l) {
+            Ok(ev) => ev,
+            Err(e) => Event::Log {
+                level: LogLevel::Warning,
+                line: format!("unparseable helper output ({e}): {l}"),
             },
-            status = child.wait(), if exit.is_none() => {
-                exit = Some(status);
-                deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE);
-            }
-            _ = drain => break,
+        };
+        if matches!(ev, Event::Finished { .. }) {
+            pending_finish = Some(ev);
+            break;
+        }
+        // If the receiver is gone keep draining so the helper's pipe stays open.
+        if rx_alive && tx.send(ev).await.is_err() {
+            rx_alive = false;
         }
     }
-    stderr_task.abort();
-    if !finished {
-        let status = match exit {
-            Some(s) => s,
-            None => child.wait().await,
-        };
-        let _ = tx
-            .send(Event::Finished {
+    // Let the last stderr lines (e.g. a panic message) through before the final event.
+    if tokio::time::timeout(Duration::from_millis(500), &mut stderr_task).await.is_err() {
+        stderr_task.abort();
+    }
+    let last = match pending_finish {
+        Some(f) => f,
+        None => {
+            let status = match exit {
+                Some(s) => s,
+                None => child.wait().await,
+            };
+            Event::Finished {
                 ok: false,
                 error: Some(format!("The helper stopped unexpectedly ({})", describe(&status))),
                 upgraded: vec![],
-            })
-            .await;
-    }
+            }
+        }
+    };
+    let _ = tx.send(last).await;
     drop(tx);
-    // Reap the helper in the background so it never lingers as a zombie.
+    // Reap the helper so it never lingers as a zombie.
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 }

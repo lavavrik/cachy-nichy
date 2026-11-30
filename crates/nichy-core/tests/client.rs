@@ -38,6 +38,19 @@ fn major() -> String {
     nichy_alpm::libalpm_version().split('.').next().unwrap().to_string()
 }
 
+/// Freshly written scripts can hit ETXTBSY when another test forks concurrently; retry.
+async fn start_script(p: PathBuf) -> Result<HelperClient, ClientError> {
+    for _ in 0..40 {
+        match HelperClient::start(Launch::Direct(p.clone()), &[]).await {
+            Err(ClientError::Spawn(e)) if e.raw_os_error() == Some(26) => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            r => return r,
+        }
+    }
+    HelperClient::start(Launch::Direct(p), &[]).await
+}
+
 async fn next(c: &mut HelperClient) -> Option<Event> {
     tokio::time::timeout(Duration::from_secs(60), c.events.recv())
         .await
@@ -88,7 +101,7 @@ async fn mismatch_is_reported() {
         &d,
         "echo '{\"type\":\"hello\",\"proto\":99,\"helper_version\":\"x\",\"libalpm\":\"1.0\"}'; sleep 5",
     );
-    match HelperClient::start(Launch::Direct(p), &[]).await {
+    match start_script(p).await {
         Err(ClientError::Mismatch { .. }) => {}
         Err(e) => panic!("wrong error: {e}"),
         Ok(_) => panic!("expected mismatch"),
@@ -111,7 +124,7 @@ async fn helper_crash_synthesizes_failure() {
             major()
         ),
     );
-    let mut c = HelperClient::start(Launch::Direct(p), &[]).await.unwrap();
+    let mut c = start_script(p).await.unwrap();
     let mut evs = vec![];
     while let Some(e) = next(&mut c).await {
         evs.push(e);
@@ -136,10 +149,46 @@ async fn open_stdout_after_exit_does_not_hang() {
             major()
         ),
     );
-    let mut c = HelperClient::start(Launch::Direct(p), &[]).await.unwrap();
+    let mut c = start_script(p).await.unwrap();
     let e = tokio::time::timeout(Duration::from_secs(10), c.events.recv())
         .await
         .expect("hung on open stdout");
     assert!(matches!(e, Some(Event::Finished { ok: false, .. })));
     assert!(next(&mut c).await.is_none());
+}
+
+#[tokio::test]
+async fn real_finished_survives_slow_consumer_and_fast_exit() {
+    let d = tempfile::tempdir().unwrap();
+    let p = script(
+        &d,
+        &format!(
+            "echo '{{\"type\":\"hello\",\"proto\":1,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'
+i=0; while [ $i -lt 600 ]; do echo '{{\"type\":\"log\",\"level\":\"info\",\"line\":\"l\"}}'; i=$((i+1)); done
+echo '{{\"type\":\"finished\",\"ok\":true,\"error\":null,\"upgraded\":[]}}'",
+            major()
+        ),
+    );
+    let mut c = start_script(p).await.unwrap();
+    let mut logs = 0;
+    let mut last = None;
+    while let Some(e) = next(&mut c).await {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        if matches!(e, Event::Log { .. }) {
+            logs += 1;
+        }
+        last = Some(e);
+    }
+    assert_eq!(logs, 600);
+    assert!(matches!(last, Some(Event::Finished { ok: true, .. })), "{last:?}");
+}
+
+#[tokio::test]
+async fn pre_hello_stderr_is_in_the_error() {
+    let d = tempfile::tempdir().unwrap();
+    let p = script(&d, "echo 'sudo: a password is required' >&2; exit 1");
+    match start_script(p).await {
+        Err(e) => assert!(e.to_string().contains("a password is required"), "{e}"),
+        Ok(_) => panic!("expected error"),
+    }
 }
