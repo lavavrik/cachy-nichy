@@ -150,7 +150,7 @@ fn upgrades_and_streams_events() {
         Event::Plan { .. } => Some(Request::Proceed),
         _ => None,
     });
-    assert!(matches!(&evs[0], Event::Hello { proto: 1, .. }));
+    assert!(matches!(&evs[0], Event::Hello { proto: 2, .. }));
     let plan = plan(&evs).unwrap();
     assert_eq!(
         plan,

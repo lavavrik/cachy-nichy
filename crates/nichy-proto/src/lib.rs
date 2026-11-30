@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 
 /// The helper's Warning log line when it refuses a Cancel because packages are being
 /// installed. The TUI recognises it and shows its Can't stop popup.
@@ -17,6 +17,18 @@ pub enum Request {
     Abort,
     Answer { id: u64, answer: Answer },
     Cancel,
+    ScanServices,
+    RestartServices { units: Vec<String> },
+    CleanCache { keep_old: u32, keep_uninstalled: u32 },
+    InstallPackages { names: Vec<String> },
+    Pacnew { path: String, action: PacnewAction },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PacnewAction {
+    Replace,
+    Remove,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -77,6 +89,14 @@ pub enum Event {
     Question {
         id: u64,
         q: Question,
+    },
+    Services {
+        units: Vec<String>,
+    },
+    ServiceResult {
+        unit: String,
+        active: bool,
+        state: String,
     },
     Finished {
         ok: bool,
@@ -196,6 +216,14 @@ mod tests {
                 error: Some("boom".into()),
                 upgraded: vec![],
             },
+            Event::Services {
+                units: vec!["sshd.service".into()],
+            },
+            Event::ServiceResult {
+                unit: "sshd.service".into(),
+                active: true,
+                state: "active".into(),
+            },
         ];
         for e in evs {
             let mut buf = Vec::new();
@@ -223,6 +251,33 @@ mod tests {
             String::from_utf8(buf).unwrap(),
             "{\"type\":\"answer\",\"id\":3,\"answer\":{\"choice\":1}}\n"
         );
+    }
+    #[test]
+    fn request_v2_wire_format() {
+        assert_eq!(PROTO_VERSION, 2);
+        let mut buf = Vec::new();
+        write_line(
+            &mut buf,
+            &Request::Pacnew {
+                path: "/etc/x.pacnew".into(),
+                action: PacnewAction::Replace,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "{\"type\":\"pacnew\",\"path\":\"/etc/x.pacnew\",\"action\":\"replace\"}\n"
+        );
+        for r in [
+            Request::ScanServices,
+            Request::RestartServices { units: vec!["a.service".into()] },
+            Request::CleanCache { keep_old: 3, keep_uninstalled: 0 },
+            Request::InstallPackages { names: vec!["kernel-modules-hook".into()] },
+        ] {
+            let mut b = Vec::new();
+            write_line(&mut b, &r).unwrap();
+            assert_eq!(read_line::<Request>(std::str::from_utf8(&b).unwrap().trim_end()).unwrap(), r);
+        }
     }
     #[test]
     fn stages_are_ordered() {

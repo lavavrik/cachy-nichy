@@ -129,6 +129,8 @@ impl RunState {
                 self.log.push_back(line.clone());
             }
             Event::Hello { .. } | Event::Question { .. } | Event::Finished { .. } => {}
+            // plan 2 Task 8+: post-update events are handled by the post-update screens
+            Event::Services { .. } | Event::ServiceResult { .. } => {}
         }
     }
 }
