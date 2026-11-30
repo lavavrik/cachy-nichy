@@ -179,18 +179,23 @@ pub fn clean_cache(
 /// Where configs are backed up before the helper changes them.
 pub const BACKUP_ROOT: &str = "/var/lib/cachy-nichy/backups";
 
-/// Backups go to `<root>/<stamp>/<absolute original path>`. One stamp per helper process.
+/// Backups go to `<root>/<stamp>/<absolute original path>`. The stamp directory is
+/// chosen once per process (on the first save) and created exclusively: if another
+/// process already made one with the same time stamp, `-1`, `-2`... is appended. A backup
+/// file is never overwritten.
 pub struct Backups {
     root: PathBuf,
     stamp: String,
+    dir: std::cell::OnceCell<PathBuf>,
 }
 
 impl Backups {
-    /// [`BACKUP_ROOT`], stamped with the local time now.
+    /// [`BACKUP_ROOT`], stamped with the UTC time now.
     pub fn system() -> Self {
         Backups {
             root: PathBuf::from(BACKUP_ROOT),
-            stamp: chrono::Local::now().format("%Y%m%d-%H%M%S").to_string(),
+            stamp: chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string(),
+            dir: std::cell::OnceCell::new(),
         }
     }
 
@@ -199,11 +204,46 @@ impl Backups {
         Backups {
             root,
             stamp: stamp.to_string(),
+            dir: std::cell::OnceCell::new(),
         }
     }
 
-    /// Copies `original` (a regular file, never a symlink) into this backup, keeping its
-    /// mode, owner and mtime. Directories it creates are mode 0700. Returns the copy's path.
+    /// This process's stamp directory, created (mode 0700) on first use.
+    fn stamp_dir(&self) -> Result<&Path, String> {
+        if let Some(d) = self.dir.get() {
+            return Ok(d);
+        }
+        let mkdir = |d: &Path, recursive: bool| {
+            std::fs::DirBuilder::new()
+                .recursive(recursive)
+                .mode(0o700)
+                .create(d)
+        };
+        mkdir(&self.root, true)
+            .map_err(|e| format!("couldn't create {}: {e}", self.root.display()))?;
+        for n in 0..1000u32 {
+            let name = match n {
+                0 => self.stamp.clone(),
+                n => format!("{}-{n}", self.stamp),
+            };
+            let d = self.root.join(name);
+            match mkdir(&d, false) {
+                Ok(()) => return Ok(self.dir.get_or_init(|| d)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("couldn't create {}: {e}", d.display())),
+            }
+        }
+        Err(format!(
+            "too many backups stamped {} in {}",
+            self.stamp,
+            self.root.display()
+        ))
+    }
+
+    /// Copies `original` (a regular file, never a symlink, in a folder reached without
+    /// symlinks) into this backup, keeping its mode, owner and mtime. Directories it
+    /// creates are mode 0700. Fails rather than overwrite an existing backup. Returns the
+    /// copy's path.
     pub fn save(&self, original: &Path) -> Result<PathBuf, String> {
         let rel = relative(original).ok_or("it isn't an absolute path")?;
         let meta = std::fs::symlink_metadata(original).map_err(|e| e.to_string())?;
@@ -213,31 +253,50 @@ impl Backups {
         if !meta.is_file() {
             return Err("it isn't a regular file".into());
         }
-        let dest = self.root.join(&self.stamp).join(rel);
+        let parent = original.parent().ok_or("it has no parent directory")?;
+        if std::fs::canonicalize(parent).map_err(|e| e.to_string())? != parent {
+            return Err("its folder is a symlink.".into());
+        }
+        let dest = self.stamp_dir()?.join(rel);
         let dir = dest.parent().ok_or("it has no parent directory")?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)
             .map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
-        copy_preserving(original, &dest).map_err(|e| e.to_string())?;
+        copy_preserving(original, &dest, Place::NoReplace).map_err(|e| e.to_string())?;
         Ok(dest)
     }
 
-    /// The newest backup of `original` under `root`: the latest stamp directory that holds
-    /// it as a regular file (symlinks are ignored).
+    /// The newest backup of `original` under `root`: the latest stamp directory (by time
+    /// stamp, then numeric `-N` suffix) that holds it as a regular file. Symlinks are
+    /// ignored.
     pub fn latest(root: &Path, original: &Path) -> Option<PathBuf> {
         let rel = relative(original)?;
-        let mut stamps: Vec<_> = std::fs::read_dir(root)
+        let mut stamps: Vec<(String, u32)> = std::fs::read_dir(root)
             .ok()?
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|e| e.file_name())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .map(|name| {
+                let n = name
+                    .rsplit_once('-')
+                    .filter(|(base, _)| base.contains('-'))
+                    .and_then(|(_, n)| n.parse::<u32>().ok());
+                (name, n.unwrap_or(0))
+            })
             .collect();
-        stamps.sort_unstable_by(|a, b| b.cmp(a));
+        let base = |name: &str, n: u32| -> String {
+            if n == 0 {
+                name.to_string()
+            } else {
+                name.rsplit_once('-').map_or(name, |(b, _)| b).to_string()
+            }
+        };
+        stamps.sort_unstable_by(|(a, an), (b, bn)| (base(b, *bn), bn).cmp(&(base(a, *an), an)));
         stamps
             .into_iter()
-            .map(|s| root.join(s).join(rel))
+            .map(|(s, _)| root.join(s).join(rel))
             .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
     }
 }
@@ -250,11 +309,22 @@ fn relative(p: &Path) -> Option<&Path> {
     (plain && rel.components().next().is_some()).then_some(rel)
 }
 
+/// How [`copy_preserving`] puts the finished copy in place.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// rename() over whatever is at the destination (restore).
+    Replace,
+    /// hard_link(): fails if anything is already at the destination (backups).
+    NoReplace,
+}
+
 /// Copies the regular file `src` to `dst` like `cp -a`: contents, then owner, mode and
 /// times. Symlinks are never followed: `src` is opened with O_NOFOLLOW, and the copy is
-/// written to a new temp file next to `dst` and renamed over it, so a symlink at `dst`
-/// is replaced, not written through. On error `dst` is untouched and the temp file removed.
-fn copy_preserving(src: &Path, dst: &Path) -> io::Result<()> {
+/// written to a new temp file next to `dst`, then renamed over it (a symlink at `dst` is
+/// replaced, not written through) or, with [`Place::NoReplace`], hard-linked to it (an
+/// existing `dst` is an error). The directory is fsynced afterwards. On error `dst` is
+/// untouched and the temp file removed.
+fn copy_preserving(src: &Path, dst: &Path, place: Place) -> io::Result<()> {
     let mut from = std::fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -290,12 +360,16 @@ fn copy_preserving(src: &Path, dst: &Path) -> io::Result<()> {
                 .set_modified(meta.modified()?),
         )?;
         to.sync_all()?;
-        std::fs::rename(&tmp, dst)
+        match place {
+            Place::Replace => std::fs::rename(&tmp, dst),
+            Place::NoReplace => std::fs::hard_link(&tmp, dst),
+        }
     })();
-    if written.is_err() {
+    if written.is_err() || place == Place::NoReplace {
         let _ = std::fs::remove_file(&tmp);
     }
-    written
+    written?;
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// Replaces the original config with `path` (like pacdiff's overwrite), removes `path`,
@@ -352,10 +426,19 @@ fn pacnew_in(
             }
             // 3. Symlinks: rename() would replace the link itself, not the file it
             // points to.
-            if std::fs::symlink_metadata(original).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(format!(
-                    "Refusing to replace {original}: it's a symlink. Use m to merge it with pacdiff."
-                ));
+            match std::fs::symlink_metadata(original) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!(
+                        "Refusing to replace {original}: it's a symlink. Use m to merge it with pacdiff."
+                    ));
+                }
+                Ok(_) => {}
+                // No original: nothing to lose, so no risk check and no backup.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return std::fs::rename(path, original)
+                        .map_err(|e| format!("Couldn't replace {original} with {path}: {e}"));
+                }
+                Err(e) => return Err(format!("Couldn't read {original}: {e}")),
             }
             // 4. Risk.
             let read = |p: &str| {
@@ -390,6 +473,9 @@ fn pacnew_in(
 
 /// Copies the newest backup of `original` (under [`BACKUP_ROOT`] in production) back
 /// into place, keeping its mode, owner and mtime. The backup is kept.
+///
+/// This is a one-step undo: it always uses the latest backup. Earlier backups stay on
+/// disk (backups are never overwritten) but are not reachable from here.
 pub fn restore(backups_root: &Path, original: &str) -> Result<(), String> {
     restore_in("/etc/", backups_root, original)
 }
@@ -404,6 +490,18 @@ fn restore_in(prefix: &str, backups_root: &Path, original: &str) -> Result<(), S
             "Refusing to restore {original}: only files under {prefix} can be restored"
         ));
     }
+    // The folder must be reached without symlinks, so the write can't land outside
+    // `prefix`.
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("Refusing to restore {original}: it has no folder"))?;
+    let real =
+        std::fs::canonicalize(parent).map_err(|e| format!("Couldn't restore {original}: {e}"))?;
+    if real != parent || !real.starts_with(prefix) {
+        return Err(format!(
+            "Refusing to restore {original}: its folder is a symlink."
+        ));
+    }
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
             return Err(format!("Refusing to restore {original}: it's a symlink"));
@@ -413,12 +511,14 @@ fn restore_in(prefix: &str, backups_root: &Path, original: &str) -> Result<(), S
                 "Refusing to restore {original}: it isn't a regular file"
             ));
         }
-        _ => {}
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Couldn't restore {original}: {e}")),
     }
     let Some(saved) = Backups::latest(backups_root, path) else {
         return Err(format!("No backup of {original} was found."));
     };
-    copy_preserving(&saved, path)
+    copy_preserving(&saved, path, Place::Replace)
         .map_err(|e| format!("Couldn't restore {original} from {}: {e}", saved.display()))
 }
 
@@ -1226,6 +1326,135 @@ mod tests {
             Err(
                 "Refusing to restore /etc/../root/x: only files under /etc/ can be restored".into()
             )
+        );
+    }
+
+    #[test]
+    fn backups_with_the_same_stamp_never_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups");
+        let orig = dir.path().join("a.conf");
+        write_file(&orig, "first", 0o644);
+        let one = Backups::new(root.clone(), STAMP);
+        let first = one.save(&orig).unwrap();
+        assert_eq!(first, backup_path(&root, STAMP, &orig));
+
+        // The same instance never overwrites its own backup.
+        write_file(&orig, "changed", 0o644);
+        let again = one.save(&orig);
+        assert!(again.is_err(), "{again:?}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
+
+        // Another process with the same time stamp gets its own directory.
+        let two = Backups::new(root.clone(), STAMP);
+        let second = two.save(&orig).unwrap();
+        assert_eq!(second, backup_path(&root, &format!("{STAMP}-1"), &orig));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "changed");
+        assert_eq!(mode(&root.join(format!("{STAMP}-1"))), 0o700);
+        assert_eq!(Backups::latest(&root, &orig), Some(second));
+        // No temp files are left next to the backups.
+        for d in [
+            first.parent().unwrap(),
+            backup_path(&root, &format!("{STAMP}-1"), &orig)
+                .parent()
+                .unwrap(),
+        ] {
+            let names: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                names,
+                vec![std::ffi::OsString::from("a.conf")],
+                "{}",
+                d.display()
+            );
+        }
+    }
+
+    #[test]
+    fn latest_orders_suffixed_stamps_numerically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups");
+        let orig = dir.path().join("a.conf");
+        for (stamp, text) in [
+            (STAMP.to_string(), "0"),
+            (format!("{STAMP}-2"), "2"),
+            (format!("{STAMP}-10"), "10"),
+            ("20261130-110000-99".to_string(), "older"),
+        ] {
+            write_file(&backup_path(&root, &stamp, &orig), text, 0o644);
+        }
+        let latest = Backups::latest(&root, &orig).unwrap();
+        assert_eq!(std::fs::read_to_string(latest).unwrap(), "10");
+    }
+
+    #[test]
+    fn replace_with_missing_original_moves_the_pacnew_into_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!("{}/etc/", dir.path().display());
+        let orig = dir.path().join("etc/pacman.conf");
+        let new = dir.path().join("etc/pacman.conf.pacnew");
+        write_file(&new, "[options]\n", 0o644);
+        let bk = backups_in(dir.path());
+        assert_eq!(
+            pacnew_in(
+                &listing(&new),
+                &bk,
+                &prefix,
+                new.to_str().unwrap(),
+                PacnewAction::Replace
+            ),
+            Ok(())
+        );
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "[options]\n");
+        assert!(!new.exists());
+        // Nothing to lose, so nothing was backed up.
+        assert!(!dir.path().join("backups").exists());
+    }
+
+    #[test]
+    fn save_refuses_a_symlinked_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let linked = dir.path().join("linked");
+        write_file(&real.join("a.conf"), "old", 0o644);
+        write_file(&real.join("a.conf.pacnew"), "new", 0o644);
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        let orig = linked.join("a.conf");
+        let new = linked.join("a.conf.pacnew");
+        let o = orig.to_str().unwrap();
+        let bk = backups_in(dir.path());
+        for action in [PacnewAction::Backup, PacnewAction::Replace] {
+            assert_eq!(
+                pacnew(&listing(&new), &bk, new.to_str().unwrap(), action),
+                Err(format!("Couldn't back up {o}: its folder is a symlink."))
+            );
+        }
+        assert_eq!(std::fs::read_to_string(real.join("a.conf")).unwrap(), "old");
+        assert!(real.join("a.conf.pacnew").exists());
+    }
+
+    #[test]
+    fn restore_refuses_a_symlinked_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!("{}/etc/", dir.path().display());
+        let root = dir.path().join("backups");
+        let outside = dir.path().join("outside");
+        write_file(&outside.join("a.conf"), "mine", 0o644);
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join("etc/app")).unwrap();
+        let orig = dir.path().join("etc/app/a.conf");
+        write_file(&backup_path(&root, STAMP, &orig), "saved", 0o644);
+        let o = orig.to_str().unwrap();
+        assert_eq!(
+            restore_in(&prefix, &root, o),
+            Err(format!("Refusing to restore {o}: its folder is a symlink."))
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("a.conf")).unwrap(),
+            "mine"
         );
     }
 
