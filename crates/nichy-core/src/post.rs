@@ -55,6 +55,20 @@ fn run_checked(r: &dyn Runner, argv: &[&str], missing: &str) -> Result<String, S
     }
 }
 
+/// The paccache dry runs (old versions plus uninstalled packages), summed.
+pub(crate) fn cache_dry(r: &dyn Runner, conf: &ArchUpdateConf) -> Result<CacheDry, String> {
+    let keep = format!("-dk{}", conf.keep_old);
+    let keep_u = format!("-duk{}", conf.keep_uninstalled);
+    run_checked(r, &["paccache", &keep], MISSING_CONTRIB).and_then(|a| {
+        let b = run_checked(r, &["paccache", &keep_u], MISSING_CONTRIB)?;
+        let (a, b) = (parse_paccache_dry(&a), parse_paccache_dry(&b));
+        Ok(CacheDry {
+            candidates: a.candidates + b.candidates,
+            bytes: a.bytes + b.bytes,
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn scan(
     r: &dyn Runner,
@@ -74,16 +88,7 @@ pub fn scan(
             .map(str::to_string)
             .collect()
     });
-    let keep = format!("-dk{}", conf.keep_old);
-    let keep_u = format!("-duk{}", conf.keep_uninstalled);
-    let cache = run_checked(r, &["paccache", &keep], MISSING_CONTRIB).and_then(|a| {
-        let b = run_checked(r, &["paccache", &keep_u], MISSING_CONTRIB)?;
-        let (a, b) = (parse_paccache_dry(&a), parse_paccache_dry(&b));
-        Ok(CacheDry {
-            candidates: a.candidates + b.candidates,
-            bytes: a.bytes + b.bytes,
-        })
-    });
+    let cache = cache_dry(r, conf);
     PostFacts {
         kernel_reboot: kernel_updated || kernel_reboot_needed(modules_root, release),
         hook_installed,

@@ -59,6 +59,82 @@ pub fn orphans(alpm: &Alpm) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
+/// Local packages installed as dependencies that nothing requires but that some package
+/// optionally requires (`pacman -Qttdq` minus `-Qtdq`).
+pub fn optional_only(alpm: &Alpm) -> std::collections::BTreeSet<String> {
+    alpm.localdb()
+        .pkgs()
+        .iter()
+        .filter(|p| {
+            p.reason() == PackageReason::Depend
+                && p.required_by().is_empty()
+                && !p.optional_for().is_empty()
+        })
+        .map(|p| p.name().to_string())
+        .collect()
+}
+
+/// What `pacman -Rs` would remove for `targets`: the targets (in the order given, those
+/// installed), then every dependency that is installed as a dependency, is required by
+/// nothing outside the set and is not `protected`, sorted. Repeated until nothing new joins.
+pub fn removal_set(
+    alpm: &Alpm,
+    targets: &[String],
+    protected: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let db = alpm.localdb();
+    let mut ordered: Vec<String> = Vec::new();
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    for t in targets {
+        if db.pkg(t.as_str()).is_ok() && set.insert(t.clone()) {
+            ordered.push(t.clone());
+        }
+    }
+    let mut cascade: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut added = Vec::new();
+        for name in &set {
+            let Ok(pkg) = db.pkg(name.as_str()) else {
+                continue;
+            };
+            for dep in pkg.depends() {
+                let Some(d) = db.pkgs().find_satisfier(dep.to_string()) else {
+                    continue;
+                };
+                let dn = d.name();
+                if set.contains(dn)
+                    || added.iter().any(|a: &String| a == dn)
+                    || d.reason() != PackageReason::Depend
+                    || protected(dn)
+                    || !d.required_by().iter().all(|r| set.contains(r))
+                {
+                    continue;
+                }
+                added.push(dn.to_string());
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        for a in added {
+            set.insert(a.clone());
+            cascade.insert(a);
+        }
+    }
+    ordered.extend(cascade);
+    ordered
+}
+
+/// The installed package that owns `path` (relative, no leading slash).
+pub fn file_owner(alpm: &Alpm, path: &str) -> Option<String> {
+    alpm.localdb()
+        .pkgs()
+        .iter()
+        .find(|p| p.files().contains(path).is_some())
+        .map(|p| p.name().to_string())
+}
+
 pub fn is_installed(alpm: &Alpm, name: &str) -> bool {
     alpm.localdb().pkg(name).is_ok()
 }

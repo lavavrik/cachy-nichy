@@ -903,6 +903,7 @@ dependencies = [
 name = "nichy-core"
 version = "0.1.0"
 dependencies = [
+ "alpm",
  "anyhow",
  "chrono",
  "libc",

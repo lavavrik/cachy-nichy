@@ -1,4 +1,5 @@
 pub mod aur;
+pub mod cleanup;
 pub mod client;
 pub mod foreign;
 pub mod holds;
