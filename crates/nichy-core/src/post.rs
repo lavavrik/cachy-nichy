@@ -65,9 +65,10 @@ pub fn scan(
     orphans_after: &BTreeSet<String>,
 ) -> PostFacts {
     let pacnew = run_checked(r, &["pacdiff", "-o"], MISSING_CONTRIB).map(|out| {
+        // Only .pacnew files: .pacsave and .pacorig aren't handled here.
         out.lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty())
+            .filter(|l| l.ends_with(".pacnew"))
             .map(str::to_string)
             .collect()
     });
@@ -163,6 +164,18 @@ mod tests {
         assert_eq!(c.candidates, 7);
         assert_eq!(c.bytes, 600 * 1024 * 1024);
         assert_eq!(f.new_orphans, vec!["b", "z"]);
+    }
+
+    #[test]
+    fn pacnew_list_keeps_only_pacnew_files() {
+        let mut r = fake();
+        r.map.insert(
+            "pacdiff -o".into(),
+            ok("/etc/a.pacnew\n/etc/b.pacsave\n/etc/c.pacorig\n/etc/d.pacnew\n"),
+        );
+        let d = tempfile::tempdir().unwrap();
+        let f = scan(&r, &conf(), false, d.path(), "x", false, &set(&[]), &set(&[]));
+        assert_eq!(f.pacnew, Ok(vec!["/etc/a.pacnew".into(), "/etc/d.pacnew".into()]));
     }
 
     #[test]

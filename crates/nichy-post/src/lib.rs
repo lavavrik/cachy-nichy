@@ -143,6 +143,7 @@ pub fn parse_checkservices(stdout: &str) -> Vec<String> {
     for line in stdout.lines().filter(|l| l.contains(".service")) {
         let mut parts = line.splitn(3, '\'');
         if let (Some(_), Some(unit), Some(_)) = (parts.next(), parts.next(), parts.next())
+            && unit.ends_with(".service")
             && !out.iter().any(|u| u == unit)
         {
             out.push(unit.to_string());
@@ -167,8 +168,12 @@ pub fn parse_paccache_dry(stdout: &str) -> CacheDry {
     parse_dry_rest(rest).unwrap_or_default()
 }
 
+/// Whether the running kernel's modules are gone (so it needs a reboot). A release that
+/// is empty or contains `/` can't name a modules dir: treated as needing a reboot.
 pub fn kernel_reboot_needed(modules_root: &Path, running_release: &str) -> bool {
-    !modules_root.join(running_release).is_dir()
+    running_release.is_empty()
+        || running_release.contains('/')
+        || !modules_root.join(running_release).is_dir()
 }
 
 #[cfg(test)]
@@ -239,6 +244,23 @@ mod tests {
     fn checkservices_lines() {
         let s = "-------8<---\nsystemctl restart 'cups.service'\nsystemctl restart 'sshd.service'\nsystemctl restart 'cups.service'\n-------8<---\n";
         assert_eq!(parse_checkservices(s), vec!["cups.service", "sshd.service"]);
+    }
+
+    #[test]
+    fn checkservices_keeps_only_service_units() {
+        let s = "systemctl restart 'cups.service'\n  -> 'foo.socket' mentions .service\n'x.service.d' .service\n";
+        assert_eq!(parse_checkservices(s), vec!["cups.service"]);
+    }
+
+    #[test]
+    fn kernel_reboot_for_odd_releases() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir(t.path().join("a")).unwrap();
+        // An empty release would check modules_root itself; a "/" escapes it.
+        assert!(kernel_reboot_needed(t.path(), ""));
+        assert!(kernel_reboot_needed(t.path(), "../tmp"));
+        assert!(kernel_reboot_needed(t.path(), "a/"));
+        assert!(!kernel_reboot_needed(t.path(), "a"));
     }
 
     #[test]

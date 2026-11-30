@@ -307,6 +307,16 @@ fn merge_args(diff_prog: Option<&str>) -> Vec<String> {
     }
 }
 
+/// What to print when `sudo <args>` (the merge) didn't succeed, naming the command.
+fn merge_failure(args: &[String], status: &io::Result<ExitStatus>) -> Option<String> {
+    let cmd = format!("sudo {}", args.join(" "));
+    match status {
+        Ok(s) if s.success() => None,
+        Ok(s) => Some(format!("\n\"{cmd}\" did not finish successfully ({s}).")),
+        Err(e) => Some(format!("\nCouldn't run \"{cmd}\": {e}")),
+    }
+}
+
 const DIFF_NEEDS_ROOT: &str = "Can't read this file without root. Use m to review it with pacdiff.";
 
 /// The text to show for `diff -u`'s result (exit status 0 same, 1 different, 2 trouble).
@@ -933,10 +943,8 @@ impl Tui {
             .kill_on_drop(false)
             .status()
             .await;
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(s) => println!("\npacdiff did not finish successfully ({s})."),
-            Err(e) => println!("\nCouldn't run \"sudo pacdiff\": {e}"),
+        if let Some(msg) = merge_failure(&args, &status) {
+            println!("{msg}");
         }
         wait_for_enter().await;
         self.resume()?;
@@ -1336,6 +1344,19 @@ mod tests {
         assert_eq!(merge_args(Some("meld")), s(&["env", "DIFFPROG=meld", "pacdiff"]));
         // A program with arguments stays one word: pacdiff splits $DIFFPROG itself.
         assert_eq!(merge_args(Some("nvim -d")), s(&["env", "DIFFPROG=nvim -d", "pacdiff"]));
+    }
+
+    #[test]
+    fn merge_failure_names_the_command() {
+        let args = merge_args(Some("meld"));
+        assert_eq!(merge_failure(&args, &Ok(ExitStatus::from_raw(0))), None);
+        assert_eq!(
+            merge_failure(&args, &Ok(ExitStatus::from_raw(1 << 8))).as_deref(),
+            Some("\n\"sudo env DIFFPROG=meld pacdiff\" did not finish successfully (exit status: 1).")
+        );
+        let e = Err(io::Error::from(io::ErrorKind::NotFound));
+        let msg = merge_failure(&args, &e).unwrap();
+        assert!(msg.starts_with("\nCouldn't run \"sudo env DIFFPROG=meld pacdiff\": "), "{msg}");
     }
 
     #[test]
