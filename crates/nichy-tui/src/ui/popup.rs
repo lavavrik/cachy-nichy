@@ -218,9 +218,6 @@ fn services_pick<'a>(
     (l, sel.min(units.len().saturating_sub(1)))
 }
 
-/// Diff lines shown under the list, so a huge diff can't push the list off screen.
-const DIFF_LINES: usize = 20;
-
 fn pacnew_list<'a>(app: &App, sel: usize, diff: Option<&str>) -> (Vec<Line<'a>>, usize) {
     let t = &app.theme;
     let paths = app.pacnew_paths();
@@ -248,7 +245,7 @@ fn pacnew_list<'a>(app: &App, sel: usize, diff: Option<&str>) -> (Vec<Line<'a>>,
                 t.style(Token::Dim),
             )));
         }
-        for s in all.iter().take(DIFF_LINES) {
+        for s in all {
             let tok = match s.chars().next() {
                 Some('+') => Token::Ok,
                 Some('-') => Token::Err,
@@ -257,12 +254,6 @@ fn pacnew_list<'a>(app: &App, sel: usize, diff: Option<&str>) -> (Vec<Line<'a>>,
             l.push(Line::from(Span::styled(
                 display_safe(s).into_owned(),
                 t.style(tok),
-            )));
-        }
-        if all.len() > DIFF_LINES {
-            l.push(Line::from(Span::styled(
-                format!("… {} more lines", all.len() - DIFF_LINES),
-                t.style(Token::Dim),
             )));
         }
     }

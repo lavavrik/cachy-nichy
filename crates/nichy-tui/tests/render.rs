@@ -449,11 +449,11 @@ fn summary_lists_items_with_exact_text() {
         "{t}"
     );
     let mut a = a;
-    post_mut(&mut a).set_state(ItemKind::Cache, ItemState::Done("done".into()));
+    post_mut(&mut a).set_state(ItemKind::Cache, ItemState::Done("Cache cleaned".into()));
     post_mut(&mut a).set_state(ItemKind::Reboot, ItemState::Busy);
     post_mut(&mut a).set_state(ItemKind::Orphans, ItemState::Failed("nope".into()));
     let t = text(&a, 130, 30);
-    assert!(t.contains("(12 packages) · done"), "{t}");
+    assert!(t.contains("(12 packages) · Cache cleaned"), "{t}");
     assert!(t.contains("new kernel · working…"), "{t}");
     assert!(t.contains("bar · nope"), "{t}");
     let mut f = full_facts();
@@ -587,7 +587,9 @@ fn nothing_else_to_do() {
 #[test]
 fn summary_renders_at_20x5() {
     let mut a = post_app(full_facts(), vec!["sshd.service", "iwd.service"]);
-    let _ = render(&a, 20, 5);
+    assert!(text(&a, 20, 5).contains('⟳'));
+    post_mut(&mut a).sel = 1;
+    assert!(text(&a, 20, 5).contains('⚙'));
     for p in [
         Popup::ServicesPick {
             units: vec!["a".into()],
@@ -610,4 +612,61 @@ fn summary_renders_at_20x5() {
         a.popup = Some(p);
         let _ = render(&a, 20, 5);
     }
+}
+
+#[test]
+fn network_note_wraps_instead_of_truncating() {
+    let a = post_app(full_facts(), vec!["sshd.service", "NetworkManager.service", "bluetooth.service"]);
+    let t = text(&a, 80, 30);
+    for w in "Restarting these mid-session can leave you without wifi or Bluetooth, so they pick up the update when you reboot."
+        .split_whitespace()
+    {
+        assert!(t.contains(w), "missing {w:?}\n{t}");
+    }
+    assert!(t.contains("NetworkManager.service, bluetooth.service apply after reboot"), "{t}");
+}
+
+#[test]
+fn selected_block_stays_in_view() {
+    let mut a = post_app(full_facts(), vec!["sshd.service", "cups.service"]);
+    post_mut(&mut a).service_results =
+        (0..5).map(|i| (format!("unit{i}.service"), true, "active".to_string())).collect();
+    post_mut(&mut a).sel = 1;
+    let t = text(&a, 80, 14);
+    for i in 0..5 {
+        assert!(t.contains(&format!("✓ unit{i}.service active")), "{t}");
+    }
+    // Later item selected on a short screen: its line is visible and the clipped rest is flagged.
+    post_mut(&mut a).sel = 5;
+    let t = text(&a, 80, 8);
+    assert!(t.contains("kernel-modules-hook"), "{t}");
+    post_mut(&mut a).sel = 0;
+    let t = text(&a, 80, 8);
+    assert!(t.contains("↓") && t.contains("more"), "{t}");
+}
+
+#[test]
+fn more_than_three_services_show_remainder() {
+    let a = post_app(
+        full_facts(),
+        vec!["a.service", "b.service", "c.service", "d.service", "e.service"],
+    );
+    let t = text(&a, 130, 30);
+    assert!(t.contains("⚙ 5 services use old files: a.service, b.service, c.service, (+2)"), "{t}");
+}
+
+#[test]
+fn pacnew_diff_scrolls_to_the_end() {
+    let mut a = post_app(full_facts(), vec![]);
+    let diff: String = (0..200).map(|i| format!("+line{i}\n")).collect();
+    a.popup = Some(Popup::PacnewList { sel: 0, diff: Some(diff) });
+    let t = text(&a, 80, 24);
+    assert!(t.contains("+line0") && !t.contains("+line199"), "{t}");
+    for _ in 0..40 {
+        a.handle_key(key(crossterm::event::KeyCode::PageDown));
+        let _ = render(&a, 80, 24);
+    }
+    assert!(text(&a, 80, 24).contains("+line199"));
+    a.handle_key(key(crossterm::event::KeyCode::Esc));
+    assert!(matches!(a.popup, Some(Popup::PacnewList { diff: None, .. })));
 }

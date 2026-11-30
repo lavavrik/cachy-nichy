@@ -33,6 +33,9 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     ("esc", "close"),
                 ]
             }
+            Popup::PacnewList { diff: Some(_), .. } => {
+                vec![("↑↓", "scroll"), ("esc", "back to list")]
+            }
             Popup::PacnewList { .. } => vec![
                 ("j/k", "move"),
                 ("d", "diff"),

@@ -472,8 +472,12 @@ impl App {
         let Some(popup) = self.popup.clone() else {
             return Effect::None;
         };
-        let scroll_max = matches!(popup, Popup::Plan { .. } | Popup::News { .. })
-            .then(|| self.popup_max_scroll.get());
+        // A loaded .pacnew diff scrolls with the arrows; Esc then closes the diff.
+        let scroll_max = matches!(
+            popup,
+            Popup::Plan { .. } | Popup::News { .. } | Popup::PacnewList { diff: Some(_), .. }
+        )
+        .then(|| self.popup_max_scroll.get());
         if let Some(max) = scroll_max {
             let delta: i32 = match k.code {
                 KeyCode::Down | KeyCode::Char('j') => 1,
@@ -619,6 +623,10 @@ impl App {
                 let paths = self.pacnew_paths();
                 let cur = paths.get(sel).cloned();
                 match k.code {
+                    KeyCode::Esc if diff.is_some() => {
+                        self.popup_scroll = 0;
+                        self.popup = Some(Popup::PacnewList { sel, diff: None });
+                    }
                     KeyCode::Esc | KeyCode::Char('q') => self.popup = None,
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.popup = Some(Popup::PacnewList { sel: sel.saturating_sub(1), diff: None });
