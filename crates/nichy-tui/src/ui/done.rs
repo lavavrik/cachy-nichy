@@ -25,14 +25,6 @@ pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
         Span::styled(" ✗ Update failed", t.style(Token::Err))
     };
     lines.push(Line::from(head));
-    if let Some(e) = &d.error {
-        for l in e.lines() {
-            lines.push(Line::from(Span::styled(
-                format!(" {}", format::truncate(&display_safe(l), w)),
-                t.style(Token::Err),
-            )));
-        }
-    }
     let failed: Vec<(&StageProg, &str)> = [
         (&d.aur, "✗ AUR build failed"),
         (&d.flatpak, "✗ Flatpak update failed"),
@@ -44,44 +36,89 @@ pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
             .map(|p| (p, head))
     })
     .collect();
-    // The failure block takes at most half the body; the summary keeps the rest.
-    let budget = (usize::from(body.height) / 2 / failed.len().max(1)).max(2);
-    for (p, head) in failed {
-        lines.push(Line::from(Span::styled(
-            format!(" {head}"),
+    let err_line = |s: &str| {
+        Line::from(Span::styled(
+            format!(" {}", format::truncate(&display_safe(s), w)),
             t.style(Token::Err),
-        )));
-        let mut room = budget - 1;
-        if let Some(e) = &p.error {
-            lines.push(Line::from(Span::styled(
-                format!(" {}", format::truncate(&display_safe(e), w)),
-                t.style(Token::Err),
-            )));
-            room = room.saturating_sub(1);
+        ))
+    };
+    let mut run_errors: Vec<&str> = d.error.as_deref().map_or(vec![], |e| e.lines().collect());
+    // One shared budget: with a stage failure, everything above the summary (the head
+    // line included) stays within half the body, so the summary keeps the rest.
+    let rem = std::cell::Cell::new(if failed.is_empty() {
+        usize::MAX
+    } else {
+        (usize::from(body.height) / 2).saturating_sub(1)
+    });
+    let n = failed.len();
+    let take = |want: usize| {
+        let got = want.min(rem.get());
+        rem.set(rem.get() - got);
+        got
+    };
+    // a. headers, merged into one line when they don't all fit.
+    let headers: Vec<String> = if n == 0 || rem.get() == 0 {
+        vec![]
+    } else if rem.get() >= n {
+        take(n);
+        failed.iter().map(|(_, h)| h.to_string()).collect()
+    } else {
+        take(1);
+        vec![
+            failed
+                .iter()
+                .map(|(_, h)| *h)
+                .collect::<Vec<_>>()
+                .join(" · "),
+        ]
+    };
+    // b. stage errors, then the run's own error lines.
+    let stage_errors: Vec<Option<&String>> = failed
+        .iter()
+        .map(|(p, _)| p.error.as_ref().filter(|_| take(1) == 1))
+        .collect();
+    let keep = take(run_errors.len());
+    run_errors.truncate(keep);
+    // c. tails share what is left, evenly; the remainder goes to the first.
+    let left = if failed.is_empty() { 0 } else { rem.get() };
+    for l in &run_errors {
+        lines.push(err_line(l));
+    }
+    let merged = headers.len() == 1 && n > 1;
+    if merged {
+        lines.push(err_line(&headers[0]));
+    }
+    for (i, (p, _)) in failed.iter().enumerate() {
+        if !merged && let Some(h) = headers.get(i) {
+            lines.push(err_line(h));
         }
+        if let Some(e) = stage_errors[i] {
+            lines.push(err_line(e));
+        }
+        let share = left / n.max(1) + usize::from(i < left % n.max(1));
         let tail: Vec<&String> = p
             .tail
             .iter()
             .skip(p.tail.len().saturating_sub(20))
             .collect();
-        let mut room = room.max(1);
-        if tail.len() > room && room >= 2 {
-            let hidden = tail.len() - (room - 1);
-            lines.push(Line::from(Span::styled(
-                format::truncate(
-                    &format!(" … {hidden} earlier lines (l shows the full log)"),
-                    w,
-                ),
-                t.style(Token::Dim),
+        let dim = |s: String| Line::from(Span::styled(s, t.style(Token::Dim)));
+        let shown = if tail.len() <= share {
+            tail.len()
+        } else if share >= 2 {
+            share - 1
+        } else {
+            0
+        };
+        if tail.len() > share && share >= 1 {
+            let hidden = tail.len() - shown;
+            lines.push(dim(format::truncate(
+                &format!(" … {hidden} earlier lines (l shows the full log)"),
+                w,
             )));
-            room -= 1;
         }
-        for l in tail.iter().skip(tail.len().saturating_sub(room)) {
+        for l in tail.iter().skip(tail.len() - shown) {
             // Leading spaces matter (compiler carets): truncate, never wrap.
-            lines.push(Line::from(Span::styled(
-                format::truncate(&format!(" {}", display_safe(l)), w),
-                t.style(Token::Dim),
-            )));
+            lines.push(dim(format::truncate(&format!(" {}", display_safe(l)), w)));
         }
     }
     let summary = d.post.facts.is_some() || !d.post.items.is_empty();

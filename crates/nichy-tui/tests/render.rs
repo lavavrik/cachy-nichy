@@ -1375,3 +1375,84 @@ fn done_failure_tail_is_capped_and_keeps_indentation() {
         assert!(t.contains(s), "{s} {t}");
     }
 }
+
+fn both_failed_app(facts: PostFacts) -> App {
+    use nichy_tui::run_state::StageProg;
+    let mut a = post_app(facts, vec![]);
+    let stage = |tag: &str| StageProg {
+        total: 1,
+        ok: Some(false),
+        error: Some(format!("{tag} stage error")),
+        tail: (0..20).map(|i| format!("{tag} log {i}")).collect(),
+        ..Default::default()
+    };
+    if let Screen::Done(d) = &mut a.screen {
+        d.aur = Some(stage("aur"));
+        d.flatpak = Some(stage("flat"));
+        d.error = Some("run error one\nrun error two".into());
+    }
+    a
+}
+
+fn kernel_only() -> PostFacts {
+    PostFacts {
+        kernel_reboot: true,
+        hook_installed: true,
+        pacnew: Ok(vec![]),
+        cache: Ok(CacheDry {
+            candidates: 0,
+            bytes: 0,
+        }),
+        new_orphans: vec![],
+    }
+}
+
+#[test]
+fn both_failures_never_squeeze_the_summary() {
+    for h in [6u16, 7, 8, 10, 12, 16, 24] {
+        let a = both_failed_app(kernel_only());
+        let rows = render(&a, 80, h);
+        let t = rows.join("\n");
+        // Title row and footer row surround the body.
+        let body = usize::from(h) - 2;
+        let first = rows
+            .iter()
+            .position(|r| r.contains("System updated") || r.contains("Update failed"))
+            .unwrap();
+        let summary_at = rows
+            .iter()
+            .position(|r| r.contains("After the update") || r.contains("Reboot to start"))
+            .unwrap_or_else(|| panic!("no summary at h={h}\n{t}"));
+        assert!(
+            rows[summary_at..]
+                .iter()
+                .any(|r| r.contains("Reboot to start")),
+            "h={h}\n{t}"
+        );
+        assert!(
+            summary_at - first <= body / 2 + usize::from(summary_at - first == 0),
+            "h={h} block {} > {}\n{t}",
+            summary_at - first,
+            body / 2
+        );
+    }
+}
+
+#[test]
+fn both_failures_block_layout_at_80x16() {
+    let a = both_failed_app(kernel_only());
+    let rows = render(&a, 80, 16);
+    let body: Vec<&str> = rows[1..].iter().map(|r| r.trim_end()).collect();
+    let t = body.join("\n");
+    // Body 14, B = 7: head, then 6 shared rows: 2 headers, 2 stage errors, 2 run
+    // errors (priority order); the tails get nothing; the summary pane follows.
+    assert_eq!(body[0], " ✓ System updated: 1 packages", "{t}");
+    assert_eq!(body[1], " run error one", "{t}");
+    assert_eq!(body[2], " run error two", "{t}");
+    assert_eq!(body[3], " ✗ AUR build failed", "{t}");
+    assert_eq!(body[4], " aur stage error", "{t}");
+    assert_eq!(body[5], " ✗ Flatpak update failed", "{t}");
+    assert_eq!(body[6], " flat stage error", "{t}");
+    assert!(body[7].starts_with("┌ After the update"), "{t}");
+    assert!(t.contains("Reboot to start"), "{t}");
+}
