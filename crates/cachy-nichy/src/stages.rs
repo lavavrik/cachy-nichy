@@ -33,14 +33,23 @@ pub fn stages(repo_count: usize, aur: &[String], flatpak: &[String]) -> Vec<RunS
     v
 }
 
-/// An AUR package name that may go into paru's argv.
+/// An AUR package name that may go into paru's argv: the package-base charset
+/// `[A-Za-z0-9@._+-]`, no leading `-` or `.`.
 pub fn valid_pkg_name(name: &str) -> bool {
-    valid_ref(name) && !name.contains('/')
+    !name.is_empty()
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'+' | b'-'))
 }
 
-/// A flatpak ref (`app//branch`) that may go into flatpak's argv.
+/// A flatpak ref (`app//branch`) that may go into flatpak's argv:
+/// `[A-Za-z0-9._/-]`, no leading `-`.
 pub fn valid_flatpak_ref(r: &str) -> bool {
-    valid_ref(r)
+    !r.is_empty()
+        && !r.starts_with('-')
+        && r.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
 }
 
 /// Refuses the whole AUR stage when any name is not a plain package name.
@@ -198,11 +207,6 @@ pub fn flatpak_remaining(rows: &[(FlatpakUpdate, bool)], prog: &StageProg) -> Ve
         .collect()
 }
 
-/// Non-empty, not an option (no leading `-`), no whitespace.
-fn valid_ref(s: &str) -> bool {
-    !s.is_empty() && !s.starts_with('-') && !s.chars().any(char::is_whitespace)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,9 +309,25 @@ mod tests {
     fn package_names_that_could_be_options_or_paths_are_refused() {
         assert!(valid_pkg_name("paru-bin"));
         assert!(valid_pkg_name("lib32-foo+bar_1.2@x"));
-        for bad in ["", "-Syu", "--config", "a/b", "a b", "a\tb", "a\n"] {
+        for bad in [
+            "",
+            "-Syu",
+            "--config",
+            "a/b",
+            "a b",
+            "a\tb",
+            "a\n",
+            ".hidden",
+            "..",
+            "a;b",
+            "a$(x)",
+            "a=b",
+            "ä",
+            "a\u{202e}b",
+        ] {
             assert!(!valid_pkg_name(bad), "{bad:?}");
         }
+        assert!(valid_pkg_name("Foo.Bar"));
         assert_eq!(check_names(&s(&["a", "b"])), Ok(()));
         assert_eq!(
             check_names(&s(&["a", "--asroot", "c d"])),
@@ -318,9 +338,23 @@ mod tests {
     #[test]
     fn flatpak_refs_may_have_slashes_but_not_a_leading_dash() {
         assert!(valid_flatpak_ref("org.gnome.Maps//stable"));
-        for bad in ["", "-y", "--system", "org.x //stable", "org.x\t"] {
+        for bad in [
+            "",
+            "-y",
+            "--system",
+            "org.x //stable",
+            "org.x\t",
+            "org.x//st@ble",
+            "org.x+y//stable",
+            "org.x//$(id)",
+            "org.é//stable",
+        ] {
             assert!(!valid_flatpak_ref(bad), "{bad:?}");
         }
+        assert!(valid_flatpak_ref(
+            "org.freedesktop.Platform.GL.default//24.08extra"
+        ));
+        assert!(valid_flatpak_ref("org.x_y-z.App//stable"));
         assert_eq!(check_refs(&s(&["org.x//stable"])), Ok(()));
         assert_eq!(
             check_refs(&s(&["org.x//stable", "--user"])),
