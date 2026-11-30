@@ -1,4 +1,5 @@
 // Adapted from puppy (MIT OR Apache-2.0), crates/puppy-tui/src/widgets/mod.rs
+// Copyright (c) 2026 lavavrik
 use ratatui::buffer::Buffer;
 use ratatui::style::Style;
 

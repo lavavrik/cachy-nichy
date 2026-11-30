@@ -1,4 +1,5 @@
 // Adapted from puppy (MIT OR Apache-2.0), crates/puppy-tui/src/app/split.rs
+// Copyright (c) 2026 lavavrik
 //! Where the divider between the download list and the detail pane sits: the default
 //! split, or where the user dragged it (or moved it with `<` / `>`), kept per layout as
 //! a share of the body so it scales when the terminal is resized.

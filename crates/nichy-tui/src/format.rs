@@ -1,4 +1,5 @@
 // Adapted from puppy (MIT OR Apache-2.0), crates/puppy-tui/src/format.rs
+// Copyright (c) 2026 lavavrik
 //! Text formatting for the dashboard: sizes, speeds, ETAs, percentages, display-width
 //! truncation, and parsing of user-entered rates.
 

@@ -1,4 +1,5 @@
 // Adapted from puppy (MIT OR Apache-2.0), crates/puppy-tui/src/theme.rs
+// Copyright (c) 2026 lavavrik
 //! Colors: semantic tokens over a dark or light palette, degraded to the 16 ANSI colors
 //! without truecolor support and to modifiers only under `NO_COLOR`.
 //!

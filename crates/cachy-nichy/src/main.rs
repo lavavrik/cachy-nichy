@@ -1,7 +1,7 @@
 //! `cachy-nichy`: the TUI, `--check` for cachy-update's timer, and `--setup`/`--unsetup`.
 //!
 //! The terminal guard (raw mode, alternate screen, panic hook) is adapted from puppy's
-//! `puppy-tui/src/runtime.rs` (MIT OR Apache-2.0).
+//! `puppy-tui/src/runtime.rs` (MIT OR Apache-2.0), Copyright (c) 2026 lavavrik.
 //!
 //! # Input across terminal suspensions
 //!
