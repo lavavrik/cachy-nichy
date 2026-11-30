@@ -25,21 +25,30 @@ makepkg -si
 cachy-nichy --setup
 ```
 
-The package installs `/usr/bin/cachy-nichy` and the root helper at
-`/usr/lib/cachy-nichy/cachy-nichy-helper`. The TUI runs as your user and starts the
-helper only through `sudo`, from that fixed path.
+The package installs `/usr/bin/cachy-nichy`, the root helper at
+`/usr/lib/cachy-nichy/cachy-nichy-helper` and a small launcher script at
+`/usr/lib/cachy-nichy/launch`. The TUI runs as your user and starts the helper only
+through `sudo`, from that fixed path.
+
+The tray and the daily check run cachy-nichy through the launcher. If cachy-nichy can't
+start at all (exit status 127, for example because a pacman update moved libalpm to a
+new major version and the loader fails before cachy-nichy runs), the launcher prints
+`cachy-nichy can't start (libalpm mismatch?); falling back to cachy-update.` and runs
+`arch-update` (or `arch-update --check`) instead. Any other exit status is passed on.
 
 `cachy-nichy --setup` writes two files in your home and reloads the user systemd manager:
 
 - `$XDG_DATA_HOME/applications/arch-update.desktop` (default `~/.local/share/…`):
-  cachy-update's launcher with `Exec=cachy-nichy`, so the tray opens cachy-nichy. If you
+  cachy-update's launcher with `Exec=/usr/lib/cachy-nichy/launch`, so the tray opens
+  cachy-nichy. If you
   already had your own override there, it is kept as
   `arch-update.desktop.cachy-nichy-backup`.
 - `$XDG_CONFIG_HOME/systemd/user/arch-update.service.d/cachy-nichy.conf` (default
-  `~/.config/…`): makes the daily check run `cachy-nichy --check`.
+  `~/.config/…`): makes the daily check run `/usr/lib/cachy-nichy/launch --check`.
 
 `cachy-nichy --unsetup` removes those two files (only if they are still unchanged from
-`--setup`), puts a backed-up override back, and gives cachy-update its own behaviour back.
+`--setup`, including the ones older versions wrote with `cachy-nichy` in place of the
+launcher), puts a backed-up override back, and gives cachy-update its own behaviour back.
 
 ## Usage
 

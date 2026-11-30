@@ -1,5 +1,6 @@
 //! `--setup` / `--unsetup`: the user-level pieces that make cachy-update's tray open
-//! cachy-nichy and its timer run `cachy-nichy --check`.
+//! cachy-nichy and its timer run `cachy-nichy --check`, both through the launcher
+//! (`/usr/lib/cachy-nichy/launch`) that falls back to cachy-update if cachy-nichy can't start.
 
 use std::fs;
 use std::io;
@@ -8,8 +9,17 @@ use std::path::{Path, PathBuf};
 /// The desktop file the tray launches, as shipped by cachy-update.
 pub const SYSTEM_DESKTOP: &str = "/usr/share/applications/arch-update.desktop";
 
+/// The wrapper that runs cachy-nichy and falls back to cachy-update if it can't start.
+pub const LAUNCH: &str = "/usr/lib/cachy-nichy/launch";
+
 /// Contents of the systemd drop-in for `arch-update.service`.
-pub const DROPIN: &str = "[Service]\nExecStart=\nExecStart=/usr/bin/cachy-nichy --check\n";
+pub const DROPIN: &str = "[Service]\nExecStart=\nExecStart=/usr/lib/cachy-nichy/launch --check\n";
+
+/// The drop-in older versions wrote (cachy-nichy without the wrapper); still ours.
+const OLD_DROPIN: &str = "[Service]\nExecStart=\nExecStart=/usr/bin/cachy-nichy --check\n";
+
+/// `Exec=` values of the desktop overrides this and older versions wrote.
+const OUR_EXECS: [&str; 2] = [LAUNCH, "cachy-nichy"];
 
 /// Suffix of the backup of a user's own desktop override.
 pub const BACKUP_SUFFIX: &str = ".cachy-nichy-backup";
@@ -61,7 +71,7 @@ pub fn dropin_path(d: &Dirs) -> PathBuf {
 }
 
 /// `shipped` with the `Exec=` line of the `[Desktop Entry]` section replaced by
-/// `Exec=cachy-nichy`. Every other line (and other sections' `Exec=`) is kept.
+/// `Exec=/usr/lib/cachy-nichy/launch`. Every other line (and other sections' `Exec=`) is kept.
 pub fn rewrite_desktop(shipped: &str) -> String {
     let mut out = String::with_capacity(shipped.len());
     let mut in_entry = false;
@@ -71,7 +81,8 @@ pub fn rewrite_desktop(shipped: &str) -> String {
             in_entry = t == "[Desktop Entry]";
         }
         if in_entry && t.starts_with("Exec=") {
-            out.push_str("Exec=cachy-nichy");
+            out.push_str("Exec=");
+            out.push_str(LAUNCH);
         } else {
             out.push_str(line);
         }
@@ -80,7 +91,8 @@ pub fn rewrite_desktop(shipped: &str) -> String {
     out
 }
 
-/// Whether a desktop file is our override: its `[Desktop Entry]` runs `cachy-nichy`.
+/// Whether a desktop file is our override: its `[Desktop Entry]` runs the launcher, or
+/// `cachy-nichy` directly as older versions wrote.
 pub fn is_our_desktop(content: &str) -> bool {
     let mut in_entry = false;
     for line in content.lines() {
@@ -88,7 +100,7 @@ pub fn is_our_desktop(content: &str) -> bool {
         if t.starts_with('[') {
             in_entry = t == "[Desktop Entry]";
         } else if in_entry && let Some(exec) = t.strip_prefix("Exec=") {
-            return exec.trim() == "cachy-nichy";
+            return OUR_EXECS.contains(&exec.trim());
         }
     }
     false
@@ -113,7 +125,7 @@ fn daemon_reload(systemctl: &dyn Fn(&[&str]) -> io::Result<()>) -> io::Result<()
     systemctl(&["--user", "daemon-reload"])
 }
 
-/// Writes the desktop override (a copy of `system_desktop` with `Exec=cachy-nichy`)
+/// Writes the desktop override (a copy of `system_desktop` with `Exec=` the launcher)
 /// and the drop-in, then runs `systemctl --user daemon-reload`. A desktop override of
 /// the user's own is moved to [`backup_path`] first.
 pub fn setup_from(
@@ -158,7 +170,7 @@ pub fn unsetup(dirs: &Dirs, systemctl: &dyn Fn(&[&str]) -> io::Result<()>) -> io
         fs::rename(&backup, &desktop)?;
     }
     let dropin = dropin_path(dirs);
-    if read_opt(&dropin)?.as_deref() == Some(DROPIN) {
+    if read_opt(&dropin)?.is_some_and(|c| c == DROPIN || c == OLD_DROPIN) {
         fs::remove_file(&dropin)?;
     }
     daemon_reload(systemctl)
@@ -201,15 +213,15 @@ mod tests {
 
         let desktop = fs::read_to_string(desktop_path(&home)).unwrap();
         let lines: Vec<&str> = desktop.lines().collect();
-        assert!(lines.contains(&"Exec=cachy-nichy"), "{desktop}");
+        assert!(lines.contains(&"Exec=/usr/lib/cachy-nichy/launch"), "{desktop}");
         assert!(!lines.contains(&"Exec=arch-update"), "{desktop}");
         assert!(lines.contains(&"Icon=cachy-update-blue"));
         assert!(lines.contains(&"Terminal=true"));
         assert!(lines.contains(&"Name=Cachy-Update"));
-        assert_eq!(desktop, SHIPPED.replace("Exec=arch-update", "Exec=cachy-nichy"));
+        assert_eq!(desktop, SHIPPED.replace("Exec=arch-update", "Exec=/usr/lib/cachy-nichy/launch"));
 
         let dropin = fs::read_to_string(dropin_path(&home)).unwrap();
-        assert_eq!(dropin, "[Service]\nExecStart=\nExecStart=/usr/bin/cachy-nichy --check\n");
+        assert_eq!(dropin, "[Service]\nExecStart=\nExecStart=/usr/lib/cachy-nichy/launch --check\n");
         assert_eq!(*calls.borrow(), vec![vec!["--user".to_string(), "daemon-reload".to_string()]]);
     }
 
@@ -267,7 +279,7 @@ mod tests {
         let shipped = "[Desktop Entry]\nExec=arch-update\n\n[Desktop Action check]\nExec=arch-update --check\n";
         assert_eq!(
             rewrite_desktop(shipped),
-            "[Desktop Entry]\nExec=cachy-nichy\n\n[Desktop Action check]\nExec=arch-update --check\n"
+            "[Desktop Entry]\nExec=/usr/lib/cachy-nichy/launch\n\n[Desktop Action check]\nExec=arch-update --check\n"
         );
     }
 
@@ -314,6 +326,24 @@ mod tests {
         assert!(is_our_desktop(&rewrite_desktop(SHIPPED)));
         assert!(!is_our_desktop(SHIPPED));
         assert!(!is_our_desktop("[Desktop Action a]\nExec=cachy-nichy\n[Desktop Entry]\nExec=x\n"));
+        // Older setups ran cachy-nichy directly.
+        assert!(is_our_desktop(&SHIPPED.replace("Exec=arch-update", "Exec=cachy-nichy")));
+    }
+
+    #[test]
+    fn unsetup_cleans_up_an_older_setup() {
+        let d = tempfile::tempdir().unwrap();
+        let home = Dirs::from_home(&d.path().join("home"));
+        let desktop = desktop_path(&home);
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        fs::write(&desktop, SHIPPED.replace("Exec=arch-update", "Exec=cachy-nichy")).unwrap();
+        fs::create_dir_all(dropin_path(&home).parent().unwrap()).unwrap();
+        fs::write(dropin_path(&home), "[Service]\nExecStart=\nExecStart=/usr/bin/cachy-nichy --check\n")
+            .unwrap();
+        let calls = Calls::default();
+        unsetup(&home, &|a| record(&calls, a)).unwrap();
+        assert!(!desktop.exists());
+        assert!(!dropin_path(&home).exists());
     }
 
     #[test]

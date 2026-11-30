@@ -1,0 +1,23 @@
+#!/bin/sh
+# Installed as /usr/lib/cachy-nichy/launch. The tray's desktop override and the
+# arch-update.service drop-in run this instead of cachy-nichy itself, so that a
+# cachy-nichy that can't start (e.g. after a libalpm soname bump the loader fails
+# with 127) falls back to cachy-update instead of failing.
+#
+# CACHY_NICHY_BIN and ARCH_UPDATE_BIN exist only for the tests; they default to
+# the real paths.
+
+bin="${CACHY_NICHY_BIN:-/usr/bin/cachy-nichy}"
+fallback="${ARCH_UPDATE_BIN:-/usr/bin/arch-update}"
+
+"$bin" "$@"
+code=$?
+if [ "$code" -ne 127 ]; then
+    exit "$code"
+fi
+
+echo "cachy-nichy can't start (libalpm mismatch?); falling back to cachy-update." >&2
+if [ "$1" = "--check" ]; then
+    exec "$fallback" --check
+fi
+exec "$fallback"

@@ -25,5 +25,7 @@ package() {
   # ever starts the helper from this fixed path through sudo.
   install -Dm755 "$srcdir/target/release/cachy-nichy-helper" \
     "$pkgdir/usr/lib/cachy-nichy/cachy-nichy-helper"
+  # Runs cachy-nichy and falls back to cachy-update if it can't start (libalpm bump).
+  install -Dm755 "$startdir/cachy-nichy-launch" "$pkgdir/usr/lib/cachy-nichy/launch"
   install -Dm644 "$startdir/../LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
