@@ -1339,6 +1339,41 @@ mod tests {
     }
 
     #[test]
+    fn scan_slot_finished_never_finishes_a_post_op() {
+        use nichy_core::post::CacheDry;
+        use nichy_tui::summary::{ItemKind, ItemState};
+        let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), Holds::default());
+        app.screen = Screen::Done(DoneState { ok: true, ..Default::default() });
+        app.set_post_facts(PostFacts {
+            kernel_reboot: false,
+            hook_installed: true,
+            pacnew: Ok(vec![]),
+            cache: Ok(CacheDry { candidates: 2, bytes: 9 }),
+            new_orphans: vec![],
+        });
+        // The user starts a cache cleanup while the background scan still runs.
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        let eff = app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        assert!(matches!(eff, Effect::HelperOp(Request::CleanCache { .. })));
+        let busy = |a: &App| {
+            let Screen::Done(d) = &a.screen else { panic!() };
+            d.post.items.iter().find(|(k, _)| *k == ItemKind::Cache).map(|(_, s)| s.clone())
+        };
+        let ok = Event::Finished { ok: true, error: None, upgraded: vec![] };
+        assert_eq!(scan_event(&mut app, ok), Effect::None);
+        assert_eq!(app.post_op, Some(ItemKind::Cache));
+        assert_eq!(busy(&app), Some(ItemState::Busy));
+        let failed = Event::Finished { ok: false, error: Some("boom".into()), upgraded: vec![] };
+        assert_eq!(scan_event(&mut app, failed), Effect::None);
+        assert_eq!(app.post_op, Some(ItemKind::Cache));
+        assert_eq!(app.live_toast(std::time::Instant::now()), Some("Service scan failed: boom"));
+        // Its Services list does reach the summary.
+        scan_event(&mut app, Event::Services { units: vec!["cups.service".into()] });
+        let Screen::Done(d) = &app.screen else { panic!() };
+        assert_eq!(d.post.restartable(), vec!["cups.service".to_string()]);
+    }
+
+    #[test]
     fn merge_command_uses_diff_prog() {
         assert_eq!(merge_args(None), s(&["pacdiff"]));
         assert_eq!(merge_args(Some("meld")), s(&["env", "DIFFPROG=meld", "pacdiff"]));
