@@ -251,14 +251,6 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
-    fn script(dir: &tempfile::TempDir, body: &str) -> String {
-        let p = dir.path().join("fake.sh");
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p.to_str().unwrap().to_string()
-    }
-
     /// Every line up to `Done`, `Started` included.
     async fn collect_all(mut rx: mpsc::Receiver<StageLine>) -> Vec<StageLine> {
         let mut v = Vec::new();
@@ -310,8 +302,8 @@ mod tests {
     #[tokio::test]
     async fn runner_streams_parsed_lines() {
         let d = tempfile::tempdir().unwrap();
-        let p = script(&d, "echo '==> Making package: foo 1-1 (x)'");
-        let v = collect(run_stage(&p, &[], StageKind::Aur).await).await;
+        let p = sh_script(&d, "echo '==> Making package: foo 1-1 (x)'");
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await).await;
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(matches!(&v[0], StageLine::Aur(AurLine::Building(n), _) if n == "foo"));
         assert_eq!(
@@ -326,11 +318,11 @@ mod tests {
     #[tokio::test]
     async fn runner_strips_ansi() {
         let d = tempfile::tempdir().unwrap();
-        let p = script(
+        let p = sh_script(
             &d,
             r"printf '\033[1m\033[32m==>\033[m\033[1m Making package: foo 1-1 (x)\033[m\n'",
         );
-        let v = collect(run_stage(&p, &[], StageKind::Aur).await).await;
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await).await;
         match &v[0] {
             StageLine::Aur(AurLine::Building(n), raw) => {
                 assert_eq!(n, "foo");
@@ -343,17 +335,17 @@ mod tests {
     #[tokio::test]
     async fn runner_merges_stderr() {
         let d = tempfile::tempdir().unwrap();
-        let p = script(&d, "echo oops >&2");
-        let v = collect(run_stage(&p, &[], StageKind::Flatpak).await).await;
+        let p = sh_script(&d, "echo oops >&2");
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Flatpak).await).await;
         assert!(matches!(&v[0], StageLine::Flatpak(_, raw) if raw == "oops"));
     }
 
     #[tokio::test]
     async fn runner_never_waits_for_input() {
         let d = tempfile::tempdir().unwrap();
-        let p = script(&d, "read x; exit 3");
+        let p = sh_script(&d, "read x; exit 3");
         let t = Instant::now();
-        let v = collect(run_stage(&p, &[], StageKind::Aur).await).await;
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await).await;
         assert!(t.elapsed() < Duration::from_secs(2));
         assert_eq!(
             v.last().unwrap(),
@@ -368,7 +360,7 @@ mod tests {
     async fn runner_done_even_if_grandchild_holds_stdout() {
         let d = tempfile::tempdir().unwrap();
         let pidfile = d.path().join("pid");
-        let p = script(
+        let p = sh_script(
             &d,
             &format!(
                 "echo hi; sleep 30 &\necho $! > {}\nexit 0",
@@ -376,7 +368,7 @@ mod tests {
             ),
         );
         let t = Instant::now();
-        let v = collect(run_stage(&p, &[], StageKind::Aur).await).await;
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await).await;
         assert!(t.elapsed() < Duration::from_secs(3));
         assert_eq!(
             v.last().unwrap(),
@@ -394,8 +386,8 @@ mod tests {
     #[tokio::test]
     async fn runner_survives_invalid_utf8_and_cr() {
         let d = tempfile::tempdir().unwrap();
-        let p = script(&d, r"printf 'ok\n\377\376 bad\nafter\n10%%\r20%%\n'");
-        let v = collect(run_stage(&p, &[], StageKind::Flatpak).await).await;
+        let p = sh_script(&d, r"printf 'ok\n\377\376 bad\nafter\n10%%\r20%%\n'");
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Flatpak).await).await;
         let raws: Vec<&str> = v
             .iter()
             .filter_map(|l| match l {
