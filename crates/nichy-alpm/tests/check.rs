@@ -30,3 +30,19 @@ fn sync_times_out_and_reports() {
     let err = sync_temp(&s.conf, tmp.path(), Duration::from_secs(2)).unwrap_err();
     assert!(err.to_string().contains("timed out after 2s"));
 }
+
+/// Network-dependent: compares against the system `checkupdates`.
+#[test]
+#[ignore]
+fn real_system_check_matches_checkupdates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let conf = std::path::Path::new("/etc/pacman.conf");
+    let db = sync_temp(conf, tmp.path(), Duration::from_secs(60)).unwrap();
+    let (alpm, _) = open(&ConfPaths { conf: conf.into(), dbpath_override: Some(db) }).unwrap();
+    let mut ours: Vec<String> = compute(&alpm, &Default::default())
+        .iter().map(|u| format!("{} {} -> {}", u.name, u.old, u.new)).collect();
+    let out = std::process::Command::new("checkupdates").arg("--nocolor").env("LC_ALL", "C").output().unwrap();
+    let mut theirs: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_string).collect();
+    ours.sort(); theirs.sort();
+    assert_eq!(ours, theirs);
+}

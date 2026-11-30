@@ -31,14 +31,8 @@ pub fn sync_temp(conf: &Path, tmp: &Path, timeout: Duration) -> Result<PathBuf> 
     if !local.exists() {
         std::os::unix::fs::symlink(real.join("local"), &local).context("linking local db")?;
     }
-    if let Ok(rd) = std::fs::read_dir(real.join("sync")) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x == "db") {
-                let _ = std::fs::copy(&p, sync.join(e.file_name()));
-            }
-        }
-    }
+    // Do not seed from the real sync dir: a copied .db without a matching .sig makes
+    // libalpm skip the download (not modified) and then fail signature verification.
     let conf = conf.to_path_buf();
     let dbp = db.clone();
     let (tx, rx) = mpsc::channel();
@@ -49,7 +43,18 @@ pub fn sync_temp(conf: &Path, tmp: &Path, timeout: Duration) -> Result<PathBuf> 
             alpm.set_sandbox_user(None::<String>).ok();
             alpm.set_disable_sandbox_filesystem(true);
             alpm.set_disable_sandbox_syscalls(true);
-            alpm.syncdbs_mut().update(false).map_err(|e| anyhow!("syncing databases: {e}"))?;
+            let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let l2 = log.clone();
+            alpm.set_log_cb(l2, |level, msg, l: &mut std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+                if level.intersects(alpm::LogLevel::ERROR | alpm::LogLevel::WARNING) {
+                    l.lock().unwrap().push(msg.trim().to_string());
+                }
+            });
+            let res = alpm.syncdbs_mut().update(false);
+            res.map_err(|e| {
+                let detail = log.lock().unwrap().join("; ");
+                anyhow!("syncing databases: {e} ({})", detail)
+            })?;
             Ok(())
         })();
         let _ = tx.send(r);
