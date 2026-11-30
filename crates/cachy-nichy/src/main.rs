@@ -944,6 +944,17 @@ impl Tui {
                     let l = l.unwrap_or(StageLine::Done { ok: false, code: None });
                     if matches!(l, StageLine::Done { .. }) {
                         self.stage_rx = None;
+                        if self.app.active_foreign_stage() == Some(ForeignStage::Aur) {
+                            // What counts as updated comes from the local db, never
+                            // from paru's output.
+                            let rows = self.app.aur_rows().to_vec();
+                            let updated = tokio::task::spawn_blocking(move || {
+                                stages::aur_updated(&ConfPaths::default(), &rows)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            self.app.set_aur_updated(updated);
+                        }
                     }
                     let eff = self.app.on_stage_line(l);
                     self.apply(eff).await?;
@@ -1510,6 +1521,7 @@ impl Tui {
         self.aur_targets = stages::run_targets(aur, &self.app.picked_aur());
         self.foreign_run = plan.iter().any(|s| *s != RunStage::Repo);
         self.app.begin_run();
+        self.app.set_aur_targets(self.aur_targets.clone());
         self.draw()?;
         if !plan.contains(&RunStage::Repo) {
             // No repo stage: no helper, no sudo for it.

@@ -1281,6 +1281,33 @@ impl App {
             .collect()
     }
 
+    /// The AUR or flatpak stage running now, if any.
+    pub fn active_foreign_stage(&self) -> Option<ForeignStage> {
+        match &self.screen {
+            Screen::Running(rs) => rs.foreign_stage,
+            _ => None,
+        }
+    }
+
+    /// Sets paru's targets (the approved packages the user picked) for the AUR stage.
+    pub fn set_aur_targets(&mut self, targets: Vec<String>) {
+        if let Screen::Running(rs) = &mut self.screen
+            && let Some(p) = &mut rs.aur
+        {
+            p.targets = targets;
+        }
+    }
+
+    /// Records which AUR packages the local db shows updated after the AUR stage. The
+    /// caller reads the db right before passing the stage's `Done`.
+    pub fn set_aur_updated(&mut self, updated: Vec<String>) {
+        if let Screen::Running(rs) = &mut self.screen
+            && let Some(p) = &mut rs.aur
+        {
+            p.updated = updated;
+        }
+    }
+
     /// Marks a foreign stage as the one running now (for the step line).
     pub fn begin_foreign_stage(&mut self, s: ForeignStage) {
         if let Screen::Running(rs) = &mut self.screen {
@@ -3010,11 +3037,18 @@ mod foreign_tests {
     fn aur_failure_offers_terminal_handoff() {
         let mut a = plain(&[], &[], &[]);
         a.aur_pins = vec![("aa".into(), "c-aa".into()), ("ab".into(), "c-ab".into())];
-        a.screen = Screen::Running(RunState::for_run(false, &s(&["aa", "ab"]), &[]));
+        a.screen = Screen::Running(RunState::for_run(false, &s(&["aa", "ab", "dep"]), &[]));
+        // paru's targets: the picked packages; `dep` is only built because they need it.
+        a.set_aur_targets(s(&["aa", "ab"]));
         let aur = |l: AurLine| StageLine::Aur(l, "x".into());
         a.on_stage_line(aur(AurLine::Building("aa".into())));
         a.on_stage_line(aur(AurLine::Built("aa".into())));
+        a.on_stage_line(aur(AurLine::Installing("aa".into())));
         a.on_stage_line(aur(AurLine::Building("ab".into())));
+        a.on_stage_line(aur(AurLine::Built("ab".into())));
+        // After the stage the local db says only `aa` is at its new version: `ab`
+        // was built but never installed.
+        a.set_aur_updated(s(&["aa"]));
         assert_eq!(
             a.on_stage_line(StageLine::Done {
                 ok: false,

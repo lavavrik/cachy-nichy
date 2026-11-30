@@ -316,6 +316,16 @@ pub fn parse_paru_line(line: &str) -> AurLine {
             }
         }
     }
+    // Without a tty on stdout (paru's output is piped) pacman prints `<verb> <pkg>...`.
+    for verb in ["installing ", "upgrading ", "reinstalling ", "downgrading "] {
+        if let Some(r) = l.strip_prefix(verb)
+            && let Some(pkg) = r.strip_suffix("...")
+            && !pkg.is_empty()
+            && !pkg.chars().any(char::is_whitespace)
+        {
+            return AurLine::Installing(pkg.into());
+        }
+    }
     AurLine::Other
 }
 
@@ -533,6 +543,23 @@ org.freedesktop.Platform.VAAPI.nvidia\t\t26.08\tsystem\n";
         );
         assert_eq!(parse_paru_line("(1/2) checking keys"), Other);
         assert_eq!(parse_paru_line("hello"), Other);
+    }
+
+    /// pacman without a tty on stdout (paru's output is piped): `<verb> <pkg>...`.
+    #[test]
+    fn paru_lines_without_a_tty() {
+        use AurLine::*;
+        for verb in ["installing", "upgrading", "reinstalling", "downgrading"] {
+            assert_eq!(
+                parse_paru_line(&format!("{verb} foo-git...")),
+                Installing("foo-git".into()),
+                "{verb}"
+            );
+        }
+        assert_eq!(parse_paru_line("upgrading foo"), Other);
+        assert_eq!(parse_paru_line("upgrading ..."), Other);
+        assert_eq!(parse_paru_line("upgrading foo bar..."), Other);
+        assert_eq!(parse_paru_line("removing foo..."), Other);
     }
 
     #[test]

@@ -97,9 +97,15 @@ pub struct StageProg {
     pub ok: Option<bool>,
     /// What the stage was asked for: AUR names or flatpak refs.
     pub names: Vec<String>,
-    /// AUR packages seen installing (`(i/n) installing <pkgname>`): only these count
-    /// as updated. Always empty for flatpak.
+    /// AUR packages seen installing, for progress display only: what counts as
+    /// updated comes from the local db (`updated`). Always empty for flatpak.
     pub installed: Vec<String>,
+    /// AUR: paru's targets, the approved packages the user picked. Approved
+    /// dependencies are built only because a target needs them.
+    pub targets: Vec<String>,
+    /// AUR: the packages the local db shows at (or above) their new version once the
+    /// stage ended. Empty until then, and when the db couldn't be read.
+    pub updated: Vec<String>,
     /// Why the stage was refused before it started.
     pub error: Option<String>,
     /// The stage's last output lines.
@@ -414,24 +420,21 @@ pub fn finish(rs: &RunState, e: &Event, kernels: &BTreeSet<String>) -> DoneState
     }
 }
 
-/// The packages to finish in the terminal after paru failed: those not built yet, or
-/// all of them when they all were (the install failed). None when paru didn't fail,
-/// or when the stage was refused before it started (they must be reviewed again).
+/// The packages to finish in the terminal after paru failed: the picked targets the
+/// local db doesn't show updated. None when paru didn't fail, when the stage was
+/// refused before it started (they must be reviewed again), or when every target is
+/// updated.
 fn aur_handoff(p: &StageProg) -> Option<Vec<String>> {
     if p.ok != Some(false) || p.error.is_some() {
         return None;
     }
     let rest: Vec<String> = p
-        .names
+        .targets
         .iter()
-        .filter(|n| !p.done.contains(n))
+        .filter(|n| !p.updated.contains(n))
         .cloned()
         .collect();
-    Some(if rest.is_empty() {
-        p.names.clone()
-    } else {
-        rest
-    })
+    (!rest.is_empty()).then_some(rest)
 }
 
 impl Default for RunState {

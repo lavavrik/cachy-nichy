@@ -141,3 +141,24 @@ fn dep_satisfied_checks_versions_and_provides() {
     assert!(dep_satisfied(&alpm, "repolib"));
     assert!(dep_satisfied(&alpm, "virt>=2.0"));
 }
+
+#[test]
+fn installed_at_least_uses_vercmp_on_the_local_db() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("aa", "2.0-1"));
+    s.install_local(&FakePkg::new("bb", "1.10-1"));
+    s.install_local(&FakePkg::new("cc", "1:0.1-1"));
+    let (alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
+    assert!(installed_at_least(&alpm, "aa", "2.0-1"));
+    assert!(installed_at_least(&alpm, "aa", "1.9-3"));
+    assert!(!installed_at_least(&alpm, "aa", "2.0-2"));
+    // vercmp, not string order: 1.10 is newer than 1.9.
+    assert!(installed_at_least(&alpm, "bb", "1.9-1"));
+    // An epoch beats any version without one.
+    assert!(installed_at_least(&alpm, "cc", "9.9-1"));
+    assert!(!installed_at_least(&alpm, "missing", "1-1"));
+}

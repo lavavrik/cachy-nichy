@@ -70,3 +70,10 @@ pub fn dep_satisfied(alpm: &Alpm, dep: &str) -> bool {
     alpm.localdb().pkgs().find_satisfier(dep).is_some()
         || alpm.syncdbs().find_satisfier(dep).is_some()
 }
+
+/// True iff `name` is installed at `version` or newer (by `vercmp`).
+pub fn installed_at_least(alpm: &Alpm, name: &str, version: &str) -> bool {
+    alpm.localdb()
+        .pkg(name)
+        .is_ok_and(|p| alpm::vercmp(p.version().as_str(), version) != std::cmp::Ordering::Less)
+}

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use nichy_alpm::ConfPaths;
 use nichy_core::aur::BuildSet;
 use nichy_core::post::{FlatpakUpdate, ForeignUpdate};
 use nichy_tui::run_state::StageProg;
@@ -147,11 +148,23 @@ pub fn handoff_targets(
     })
 }
 
-/// AUR entries still pending after the AUR stage: all but those seen installing (by
-/// pkgname; a built package base is not yet installed).
+/// The AUR entries the local db shows at (or above) their new version, by `vercmp`.
+/// Read right after the AUR stage; an unreadable db counts nothing as updated.
+pub fn aur_updated(conf: &ConfPaths, rows: &[(ForeignUpdate, bool)]) -> Vec<String> {
+    let Ok((alpm, _)) = nichy_alpm::open(conf) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|(u, _)| nichy_alpm::installed_at_least(&alpm, &u.name, &u.new))
+        .map(|(u, _)| u.name.clone())
+        .collect()
+}
+
+/// AUR entries still pending after the AUR stage: all but those the local db showed
+/// updated when the stage ended (see [`aur_updated`]). Scraped output never counts.
 pub fn aur_remaining(rows: &[(ForeignUpdate, bool)], prog: &StageProg) -> Vec<ForeignUpdate> {
     rows.iter()
-        .filter(|(u, _)| !prog.installed.contains(&u.name))
+        .filter(|(u, _)| !prog.updated.contains(&u.name))
         .map(|(u, _)| u.clone())
         .collect()
 }
@@ -462,31 +475,62 @@ mod tests {
         );
     }
 
+    fn fu_v(name: &str, new: &str) -> ForeignUpdate {
+        ForeignUpdate {
+            name: name.into(),
+            old: "1-1".into(),
+            new: new.into(),
+        }
+    }
+
+    /// A fake system where `aa` was built and installed (now at its new version) and
+    /// `foo` was built but never installed (still the old version).
+    fn after_stage_db() -> nichy_fixtures::FakeSystem {
+        use nichy_fixtures::{FakePkg, FakeSystem};
+        let sys = FakeSystem::new();
+        sys.install_local(&FakePkg::new("aa", "2-1"));
+        sys.install_local(&FakePkg::new("foo", "1-1"));
+        sys.install_local(&FakePkg::new("newer", "3-1"));
+        sys
+    }
+
+    fn conf_of(sys: &nichy_fixtures::FakeSystem) -> nichy_alpm::ConfPaths {
+        nichy_alpm::ConfPaths {
+            conf: sys.conf.clone(),
+            dbpath_override: None,
+        }
+    }
+
     #[test]
-    fn aur_remaining_excludes_built_packages() {
+    fn aur_remaining_comes_from_the_local_db() {
+        let sys = after_stage_db();
         let rows = vec![
-            (fu("aa"), true),
-            (fu("foo-lib"), true),
-            (fu("foo"), true),
-            (fu("held"), false),
+            (fu_v("aa", "2-1"), true),
+            (fu_v("foo", "2-1"), true),
+            (fu_v("newer", "2-1"), true),
+            (fu_v("gone", "2-1"), true),
+            (fu_v("held", "2-1"), false),
         ];
-        let mut p = prog(&["aa", "foo-lib", "foo"], &["aa", "foo"], Some(false));
-        // Built is not installed: only `installing <pkgname>` counts. `foo` is the
-        // split package base (built), but only `foo-lib` was installed.
-        p.installed = s(&["aa", "foo-lib"]);
-        let left = aur_remaining(&rows, &p);
-        assert_eq!(left, vec![fu("foo"), fu("held")]);
-        // Even a successful stage counts only what was seen installing.
-        let mut ok = prog(&["aa", "foo-lib", "foo"], &["aa", "foo"], Some(true));
-        ok.installed = s(&["aa"]);
+        let updated = aur_updated(&conf_of(&sys), &rows);
+        assert_eq!(updated, s(&["aa", "newer"]));
+        // Both were built; only what the local db shows at the new version is removed.
+        let mut p = prog(&["aa", "foo"], &["aa", "foo"], Some(false));
+        p.installed = s(&["aa", "foo"]);
+        p.updated = updated;
         assert_eq!(
-            aur_remaining(&rows, &ok),
-            vec![fu("foo-lib"), fu("foo"), fu("held")]
+            aur_remaining(&rows, &p),
+            vec![fu_v("foo", "2-1"), fu_v("gone", "2-1"), fu_v("held", "2-1")]
         );
-        // Refused before it started: nothing was installed.
+        // Refused before it started: nothing was checked, so everything stays.
         let mut refused = prog(&["aa"], &[], Some(false));
         refused.error = Some("changed".into());
-        assert_eq!(aur_remaining(&rows, &refused).len(), 4);
+        assert_eq!(aur_remaining(&rows, &refused).len(), 5);
+        // An unreadable db updates nothing.
+        let bad = nichy_alpm::ConfPaths {
+            conf: sys.dir.path().join("missing.conf"),
+            dbpath_override: None,
+        };
+        assert!(aur_updated(&bad, &rows).is_empty());
     }
 
     #[test]
