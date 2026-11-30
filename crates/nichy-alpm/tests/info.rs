@@ -51,3 +51,23 @@ fn open_keeps_system_hookdir_and_ignoregroups() {
     let groups: Vec<String> = alpm.ignoregroups().iter().map(|d| d.to_string()).collect();
     assert_eq!(groups, vec!["gnome"]);
 }
+
+#[test]
+fn orphans_match_pacman_qtd() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("lib", "1.0-1").as_dep());
+    s.install_local(&FakePkg::new("libused", "1.0-1").as_dep());
+    s.install_local(&FakePkg::new("app", "1.0-1").dep("libused"));
+    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    let o = orphans(&alpm);
+    assert_eq!(o.into_iter().collect::<Vec<_>>(), vec!["lib".to_string()]);
+}
+
+#[test]
+fn is_installed_checks_localdb() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("app", "1.0-1"));
+    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    assert!(is_installed(&alpm, "app"));
+    assert!(!is_installed(&alpm, "nope"));
+}

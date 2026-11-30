@@ -905,6 +905,7 @@ dependencies = [
  "chrono",
  "nichy-alpm",
  "nichy-fixtures",
+ "nichy-post",
  "nichy-proto",
  "quick-xml",
  "serde",

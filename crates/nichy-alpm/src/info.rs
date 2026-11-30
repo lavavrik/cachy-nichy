@@ -43,3 +43,17 @@ pub fn local_info(alpm: &Alpm, name: &str) -> Option<PkgInfo> {
         is_kernel: is_kernel(&files),
     })
 }
+
+/// Local packages installed as dependencies that nothing requires (`pacman -Qtdq`).
+pub fn orphans(alpm: &Alpm) -> std::collections::BTreeSet<String> {
+    alpm.localdb()
+        .pkgs()
+        .iter()
+        .filter(|p| p.reason() == PackageReason::Depend && p.required_by().is_empty())
+        .map(|p| p.name().to_string())
+        .collect()
+}
+
+pub fn is_installed(alpm: &Alpm, name: &str) -> bool {
+    alpm.localdb().pkg(name).is_ok()
+}

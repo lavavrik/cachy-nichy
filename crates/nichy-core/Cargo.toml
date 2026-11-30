@@ -15,6 +15,7 @@ ureq.workspace = true
 quick-xml.workspace = true
 nichy-proto = { path = "../nichy-proto" }
 nichy-alpm = { path = "../nichy-alpm" }
+nichy-post = { path = "../nichy-post" }
 
 [dev-dependencies]
 tempfile.workspace = true
