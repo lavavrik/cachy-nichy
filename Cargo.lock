@@ -168,6 +168,7 @@ dependencies = [
  "nichy-alpm",
  "nichy-core",
  "nichy-fixtures",
+ "nichy-post",
  "nichy-proto",
  "nichy-tui",
  "ratatui",

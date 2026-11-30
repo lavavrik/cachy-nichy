@@ -146,8 +146,9 @@ pub enum Effect {
     /// Run a post-update helper operation.
     HelperOp(Request),
     Reboot,
-    /// Merge one `.pacnew` (the path of the `.pacnew` file) in the terminal.
-    MergePacnew(String),
+    /// The backup for a merge is made: edit this `.pacnew` (its path) against its
+    /// original in the terminal, then rescan.
+    RunMerge(String),
     /// Read the diff between a `.pacnew` and its original.
     LoadDiff(String),
     /// Send SIGINT to the running AUR or flatpak stage's child; it then ends through
@@ -199,6 +200,8 @@ pub struct App {
     post_op_done: String,
     /// The original and action of the running `.pacnew` op, if any.
     post_op_target: Option<PostTarget>,
+    /// The `.pacnew` to merge once the running backup op finishes ok.
+    merge_after_backup: Option<String>,
 }
 
 /// The file a running `.pacnew` or restore op acts on.
@@ -294,6 +297,7 @@ impl App {
             post_op: None,
             post_op_done: String::new(),
             post_op_target: None,
+            merge_after_backup: None,
         }
     }
 
@@ -1205,7 +1209,24 @@ impl App {
                         if self.post_op.is_some() {
                             return self.busy_toast();
                         }
-                        return Effect::MergePacnew(path);
+                        let done = format!(
+                            "Backed up {}",
+                            crate::format::display_safe(
+                                path.strip_suffix(".pacnew").unwrap_or(&path)
+                            )
+                        );
+                        let eff = self.start_op(
+                            ItemKind::Pacnew,
+                            Request::Pacnew {
+                                path: path.clone(),
+                                action: PacnewAction::Backup,
+                            },
+                            done,
+                        );
+                        if matches!(eff, Effect::HelperOp(_)) {
+                            self.merge_after_backup = Some(path);
+                        }
+                        return eff;
                     }
                     KeyCode::Char('u') => {
                         let orig = match cur.as_deref() {
@@ -1224,7 +1245,10 @@ impl App {
                             );
                             return Effect::None;
                         };
-                        let done = format!("Restored {original} from the backup.");
+                        let done = format!(
+                            "Restored {} from the backup.",
+                            crate::format::display_safe(&original)
+                        );
                         return self.start_op(
                             ItemKind::Pacnew,
                             Request::RestoreConfig { original },
@@ -1552,6 +1576,7 @@ impl App {
         };
         let done = std::mem::take(&mut self.post_op_done);
         let target = self.post_op_target.take();
+        let merge = self.merge_after_backup.take();
         let mut toast = None;
         match &target {
             Some(PostTarget::Pacnew(orig, action)) => {
@@ -1580,6 +1605,15 @@ impl App {
                 toast = Some(done.clone());
             }
             _ => {}
+        }
+        if merge.is_some()
+            && !ok
+            && let Some(e) = &error
+        {
+            toast = Some(format!(
+                "The backup failed, so nothing was merged: {}",
+                crate::format::display_safe(e)
+            ));
         }
         if let Some(t) = toast {
             self.show_toast(t, std::time::Instant::now());
@@ -1610,7 +1644,10 @@ impl App {
             };
             p.set_state(kind, st);
         }
-        Effect::PostScan
+        match merge {
+            Some(path) if ok => Effect::RunMerge(path),
+            _ => Effect::PostScan,
+        }
     }
 
     /// Stores the post-update facts and rebuilds the items; a no-op unless on the Done screen.
@@ -1670,6 +1707,7 @@ impl App {
 
     /// A post-update operation could not run or died: mark its item Failed.
     pub fn post_op_failed(&mut self, msg: String) {
+        self.merge_after_backup = None;
         if let Some(kind) = self.post_op.take()
             && let Some(p) = self.post_mut()
         {
@@ -2437,7 +2475,10 @@ mod tests {
         a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
         assert_eq!(
             a.handle_key(ch('m')),
-            Effect::MergePacnew("/etc/resolv.conf.pacnew".into())
+            Effect::HelperOp(Request::Pacnew {
+                path: "/etc/resolv.conf.pacnew".into(),
+                action: PacnewAction::Backup
+            })
         );
     }
 
@@ -2475,8 +2516,54 @@ mod tests {
         a.handle_key(ch('j'));
         assert_eq!(
             a.handle_key(ch('m')),
-            Effect::MergePacnew("/etc/b.pacnew".into())
+            Effect::HelperOp(Request::Pacnew {
+                path: "/etc/b.pacnew".into(),
+                action: PacnewAction::Backup
+            })
         );
+    }
+
+    fn fin(ok: bool, error: Option<&str>) -> Event {
+        Event::Finished {
+            ok,
+            error: error.map(Into::into),
+            upgraded: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn merge_waits_for_backup_before_editing() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        // The key only starts the backup: nothing edits yet.
+        let e = a.handle_key(ch('m'));
+        assert!(matches!(
+            e,
+            Effect::HelperOp(Request::Pacnew {
+                action: PacnewAction::Backup,
+                ..
+            })
+        ));
+        assert_eq!(a.post_op, Some(ItemKind::Pacnew));
+        // Only the backup's successful end releases the merge.
+        assert_eq!(
+            a.on_event(fin(true, None)),
+            Effect::RunMerge("/etc/a.pacnew".into())
+        );
+        assert!(post(&a).changed_this_session.contains("/etc/a"));
+    }
+
+    #[test]
+    fn failed_backup_does_not_merge() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        a.handle_key(ch('m'));
+        assert_eq!(a.on_event(fin(false, Some("disk full"))), Effect::PostScan);
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("The backup failed, so nothing was merged: disk full")
+        );
+        // The marker is spent: a later op doesn't merge.
+        a.post_op = Some(ItemKind::Pacnew);
+        assert_eq!(a.on_event(fin(true, None)), Effect::PostScan);
     }
 
     #[test]

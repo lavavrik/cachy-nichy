@@ -21,7 +21,7 @@
 mod setup;
 mod stages;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Write};
 use std::panic::{self, PanicHookInfo};
 use std::path::{Path, PathBuf};
@@ -395,13 +395,46 @@ fn upgrade_launch_failed(app: &mut App, err: LaunchError) {
     }
 }
 
-/// Arguments to `sudo` for merging `.pacnew` files: `pacdiff`, with arch-update's
-/// `DiffProg` passed through `env` (sudo resets the environment).
-fn merge_args(diff_prog: Option<&str>) -> Vec<String> {
-    match diff_prog {
-        Some(p) => vec!["env".into(), format!("DIFFPROG={p}"), "pacdiff".into()],
-        None => vec!["pacdiff".into()],
+/// The command (after `sudo`) that merges one `.pacnew`: arch-update's `DiffProg`
+/// split on whitespace (`vim -d` when unset or blank), then the original and the new file.
+fn merge_argv(diff_prog: Option<&str>, original: &str, pacnew: &str) -> Vec<String> {
+    let mut argv: Vec<String> = diff_prog
+        .map(|p| p.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    if argv.is_empty() {
+        argv = vec!["vim".into(), "-d".into()];
     }
+    argv.push(original.into());
+    argv.push(pacnew.into());
+    argv
+}
+
+/// The list suggestion for each pending `.pacnew` path. Files are read with `read` (as
+/// the user); when either can't be read, the suggestion is `review the diff`.
+fn pacnew_suggestions(
+    paths: &[String],
+    read: impl Fn(&str) -> io::Result<String>,
+) -> BTreeMap<String, String> {
+    paths
+        .iter()
+        .map(|p| {
+            let orig = p.strip_suffix(".pacnew").unwrap_or(p);
+            let text = match (read(orig), read(p)) {
+                (Ok(cur), Ok(new)) => nichy_post::pacnew_suggestion(orig, &cur, &new),
+                _ => "review the diff".to_string(),
+            };
+            (p.clone(), text)
+        })
+        .collect()
+}
+
+/// Reads a config file for a suggestion; big files aren't worth reading whole.
+fn read_for_suggestion(path: &str) -> io::Result<String> {
+    const MAX: u64 = 4 << 20;
+    if std::fs::metadata(path)?.len() > MAX {
+        return Err(io::Error::other("too large"));
+    }
+    std::fs::read_to_string(path)
 }
 
 /// What to print when `sudo <args>` (the merge) didn't succeed, naming the command.
@@ -414,7 +447,8 @@ fn merge_failure(args: &[String], status: &io::Result<ExitStatus>) -> Option<Str
     }
 }
 
-const DIFF_NEEDS_ROOT: &str = "Can't read this file without root. Use m to review it with pacdiff.";
+const DIFF_NEEDS_ROOT: &str =
+    "Can't read this file without root. Use m to review it in the merge tool.";
 
 /// The text to show for `diff -u`'s result (exit status 0 same, 1 different, 2 trouble).
 fn diff_text(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
@@ -839,7 +873,7 @@ struct Tui {
     orphans_task: Option<JoinHandle<Option<BTreeSet<String>>>>,
     orphans_before: Option<BTreeSet<String>>,
     /// The running post-update scan, and whether another was asked for meanwhile.
-    post_scan: Option<JoinHandle<PostFacts>>,
+    post_scan: Option<JoinHandle<(PostFacts, BTreeMap<String, String>)>>,
     rescan: bool,
     check: Option<JoinHandle<Result<CheckResult>>>,
     /// The last successful check's synced dbpath (inside `check_dir`, kept alive).
@@ -962,7 +996,10 @@ impl Tui {
                 r = join(&mut self.post_scan), if self.post_scan.is_some() => {
                     self.post_scan = None;
                     match r {
-                        Ok(facts) => self.app.set_post_facts(facts),
+                        Ok((facts, suggestions)) => {
+                            self.app.set_post_facts(facts);
+                            self.app.set_pacnew_suggestions(suggestions);
+                        }
                         Err(e) => self.app.show_toast(format!("The post-update scan failed: {e}"), std::time::Instant::now()),
                     }
                     if std::mem::take(&mut self.rescan) {
@@ -1532,7 +1569,7 @@ impl Tui {
                     }
                     Effect::None
                 }
-                Effect::MergePacnew(_) => self.merge_pacnew().await?,
+                Effect::RunMerge(path) => self.merge_pacnew(&path).await?,
                 Effect::LoadDiff(path) => {
                     let text = load_diff(&path).await;
                     self.app.set_pacnew_diff(&path, text);
@@ -1574,7 +1611,10 @@ impl Tui {
         let conf = self.app.conf.clone();
         let before = self.orphan_baseline().await;
         self.post_scan = Some(tokio::task::spawn_blocking(move || {
-            post_scan(&conf, kernel_updated, before)
+            let facts = post_scan(&conf, kernel_updated, before);
+            let paths = facts.pacnew.as_ref().map(Vec::as_slice).unwrap_or_default();
+            let suggestions = pacnew_suggestions(paths, read_for_suggestion);
+            (facts, suggestions)
         }));
     }
 
@@ -1661,9 +1701,11 @@ impl Tui {
         Ok(())
     }
 
-    /// `sudo pacdiff` over every pending `.pacnew`, in the terminal; then rescan.
-    async fn merge_pacnew(&mut self) -> Result<Effect> {
-        let args = merge_args(self.app.conf.diff_prog.as_deref());
+    /// Merges one `.pacnew` (its backup is already made) with `sudo <diff_prog> <original>
+    /// <pacnew>` in the terminal; then rescans.
+    async fn merge_pacnew(&mut self, pacnew: &str) -> Result<Effect> {
+        let original = pacnew.strip_suffix(".pacnew").unwrap_or(pacnew);
+        let args = merge_argv(self.app.conf.diff_prog.as_deref(), original, pacnew);
         self.suspend();
         println!("Running \"sudo {}\"…\n", args.join(" "));
         let status = tokio::process::Command::new("sudo")
@@ -2289,35 +2331,58 @@ mod tests {
     }
 
     #[test]
-    fn merge_command_uses_diff_prog() {
-        assert_eq!(merge_args(None), s(&["pacdiff"]));
+    fn merge_argv_splits_diffprog() {
+        let m = |p| merge_argv(p, "/etc/a", "/etc/a.pacnew");
+        assert_eq!(m(None), s(&["vim", "-d", "/etc/a", "/etc/a.pacnew"]));
+        assert_eq!(m(Some("meld")), s(&["meld", "/etc/a", "/etc/a.pacnew"]));
         assert_eq!(
-            merge_args(Some("meld")),
-            s(&["env", "DIFFPROG=meld", "pacdiff"])
+            m(Some("nvim -d")),
+            s(&["nvim", "-d", "/etc/a", "/etc/a.pacnew"])
         );
-        // A program with arguments stays one word: pacdiff splits $DIFFPROG itself.
-        assert_eq!(
-            merge_args(Some("nvim -d")),
-            s(&["env", "DIFFPROG=nvim -d", "pacdiff"])
-        );
+        assert_eq!(m(Some("  ")), s(&["vim", "-d", "/etc/a", "/etc/a.pacnew"]));
+        assert_eq!(m(Some("")), s(&["vim", "-d", "/etc/a", "/etc/a.pacnew"]));
     }
 
     #[test]
     fn merge_failure_names_the_command() {
-        let args = merge_args(Some("meld"));
+        let args = merge_argv(Some("meld"), "/etc/a", "/etc/a.pacnew");
         assert_eq!(merge_failure(&args, &Ok(ExitStatus::from_raw(0))), None);
         assert_eq!(
             merge_failure(&args, &Ok(ExitStatus::from_raw(1 << 8))).as_deref(),
             Some(
-                "\n\"sudo env DIFFPROG=meld pacdiff\" did not finish successfully (exit status: 1)."
+                "\n\"sudo meld /etc/a /etc/a.pacnew\" did not finish successfully (exit status: 1)."
             )
         );
         let e = Err(io::Error::from(io::ErrorKind::NotFound));
         let msg = merge_failure(&args, &e).unwrap();
         assert!(
-            msg.starts_with("\nCouldn't run \"sudo env DIFFPROG=meld pacdiff\": "),
+            msg.starts_with("\nCouldn't run \"sudo meld /etc/a /etc/a.pacnew\": "),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn suggestions_use_contents_and_fall_back_when_unreadable() {
+        let read = |p: &str| -> io::Result<String> {
+            match p {
+                "/etc/pacman.d/mirrorlist" => Ok("Server = https://a/$repo\n".into()),
+                "/etc/pacman.d/mirrorlist.pacnew" => Ok("#Server = https://a/$repo\n".into()),
+                "/etc/ok.conf" | "/etc/ok.conf.pacnew" => Ok("x=1\n".into()),
+                _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            }
+        };
+        let paths = s(&[
+            "/etc/pacman.d/mirrorlist.pacnew",
+            "/etc/ok.conf.pacnew",
+            "/etc/secret.pacnew",
+        ]);
+        let m = pacnew_suggestions(&paths, read);
+        assert_eq!(
+            m["/etc/pacman.d/mirrorlist.pacnew"],
+            "keep yours: the new version has no active servers, so its repositories would have no mirrors"
+        );
+        assert_eq!(m["/etc/ok.conf.pacnew"], "review the diff");
+        assert_eq!(m["/etc/secret.pacnew"], "review the diff");
     }
 
     #[test]
@@ -2348,7 +2413,7 @@ mod tests {
                 b"",
                 b"diff: /etc/shadow.pacnew: Permission denied\n"
             ),
-            "Can't read this file without root. Use m to review it with pacdiff."
+            "Can't read this file without root. Use m to review it in the merge tool."
         );
         assert_eq!(
             diff_text(Some(2), b"", b"diff: /etc/x: No such file or directory\n"),
