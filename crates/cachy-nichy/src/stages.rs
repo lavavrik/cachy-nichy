@@ -250,13 +250,6 @@ mod tests {
             missing: vec![],
         }
     }
-    fn fu(name: &str) -> ForeignUpdate {
-        ForeignUpdate {
-            name: name.into(),
-            old: "1".into(),
-            new: "2".into(),
-        }
-    }
     fn fp(app: &str) -> FlatpakUpdate {
         FlatpakUpdate {
             app: app.into(),
