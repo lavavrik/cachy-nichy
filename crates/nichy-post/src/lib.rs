@@ -487,9 +487,168 @@ pub fn pacnew_suggestion(original: &str, current: &str, new: &str) -> String {
     }
 }
 
+/// Display-manager packages, used when the installed one can't be looked up.
+const DM_PACKAGES: &[&str] = &[
+    "sddm",
+    "gdm",
+    "lightdm",
+    "plasma-login",
+    "greetd",
+    "ly",
+    "lxdm",
+    "slim",
+    "xorg-xdm",
+    "nodm",
+    "lemurs",
+];
+
+/// Packages the cleanup view never removes. `display_manager` is the package owning the
+/// enabled `display-manager.service`; without it the fixed display-manager list applies.
+pub fn is_protected(name: &str, display_manager: Option<&str>) -> bool {
+    const EXACT: &[&str] = &[
+        "base",
+        "amd-ucode",
+        "intel-ucode",
+        "mkinitcpio",
+        "grub",
+        "snapper",
+        "snap-pac",
+        "networkmanager",
+        "iwd",
+        "wpa_supplicant",
+        "wireplumber",
+        "sudo",
+        "paru",
+        "cachyos-settings",
+        "cachyos-keyring",
+        "cachyos-mirrorlist",
+        "cachyos-hooks",
+        "systemd",
+    ];
+    const PREFIXES: &[&str] = &[
+        "linux",
+        "limine",
+        "bluez",
+        "pipewire",
+        "pacman",
+        "systemd-boot",
+    ];
+    EXACT.contains(&name)
+        || PREFIXES.iter().any(|p| name.starts_with(p))
+        || name.ends_with("-firmware")
+        || (name.starts_with("cachyos-") && name.ends_with("-mirrorlist"))
+        || match display_manager {
+            Some(dm) => name == dm,
+            None => DM_PACKAGES.contains(&name),
+        }
+}
+
+/// Why a removal is refused when its plan contains a protected package.
+pub fn protected_refusal(pkg: &str) -> String {
+    format!("Refusing to remove {pkg}: it's part of the protected system set.")
+}
+
+/// The ids from `flatpak uninstall --unused` output: the numbered table rows
+/// (`^\s*\d+\.\s+(\S+)`). `Nothing unused to uninstall` has none.
+pub fn parse_flatpak_unused(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim_start();
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let rest = rest[digits..].strip_prefix('.')?;
+            if digits == 0 || !rest.starts_with(char::is_whitespace) {
+                return None;
+            }
+            rest.split_whitespace().next().map(str::to_string)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_names() {
+        for n in [
+            "base",
+            "amd-ucode",
+            "intel-ucode",
+            "mkinitcpio",
+            "grub",
+            "snapper",
+            "snap-pac",
+            "networkmanager",
+            "iwd",
+            "wpa_supplicant",
+            "wireplumber",
+            "sudo",
+            "paru",
+            "cachyos-settings",
+            "cachyos-keyring",
+            "cachyos-mirrorlist",
+            "cachyos-hooks",
+            "systemd",
+        ] {
+            assert!(is_protected(n, None), "{n}");
+        }
+        for n in [
+            "linux-cachyos",
+            "linux",
+            "limine-snapper-sync",
+            "bluez-utils",
+            "pipewire-pulse",
+            "pacman-contrib",
+            "systemd-boot-friend",
+            "linux-firmware",
+            "amd-firmware",
+            "cachyos-v3-mirrorlist",
+            "cachyos-rate-mirrors-mirrorlist",
+            // documented: the `linux` prefix also covers this unrelated package
+            "linuxqq",
+        ] {
+            assert!(is_protected(n, None), "{n}");
+        }
+        for n in [
+            "libx11",
+            "firmware-manager",
+            "firefox",
+            "cachyos-foo",
+            "mirrorlist",
+        ] {
+            assert!(!is_protected(n, None), "{n}");
+        }
+    }
+
+    #[test]
+    fn display_manager_param() {
+        assert!(is_protected("sddm", Some("sddm")));
+        assert!(is_protected("sddm", None));
+        assert!(is_protected("ly", None));
+        assert!(is_protected("gdm", Some("gdm")));
+        assert!(!is_protected("firefox", Some("sddm")));
+    }
+
+    #[test]
+    fn protected_refusal_text() {
+        assert_eq!(
+            protected_refusal("sudo"),
+            "Refusing to remove sudo: it's part of the protected system set."
+        );
+    }
+
+    #[test]
+    fn flatpak_unused_parsing() {
+        let out = "Info: runtime org.x.Platform branch 23.08 is end-of-life\n\n        ID                          Branch   Op\n 1.     org.x.Platform              23.08    r\n 2.     org.y.Locale  \t       stable   r\n\nProceed with these changes to the system installation? [Y/n]: ";
+        assert_eq!(
+            parse_flatpak_unused(out),
+            vec!["org.x.Platform", "org.y.Locale"]
+        );
+        assert!(parse_flatpak_unused("Nothing unused to uninstall\n").is_empty());
+        assert!(parse_flatpak_unused("garbage\n1 no dot\nx. y\n").is_empty());
+        assert!(parse_flatpak_unused("").is_empty());
+    }
 
     #[test]
     fn section_header_with_trailing_comment_counts() {
