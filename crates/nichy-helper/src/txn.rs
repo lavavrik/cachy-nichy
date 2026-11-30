@@ -599,12 +599,18 @@ pub fn run_transaction(
     let lockfile = alpm.lockfile().to_string();
     let _registered = Registered::new(shared, raw);
 
-    // Sync.
-    shared.set_phase(Phase::Syncing);
-    cb.stage(Stage::Sync);
-    let synced = alpm.syncdbs_mut().update(false);
-    shared.set_phase(Phase::Preparing);
-    synced.map_err(|e| describe(&alpm_failure(e, &lockfile), ignore))?;
+    // Sync, for the upgrade only. An install uses the dbs as they are (like `pacman -S`):
+    // the upgrade before it has just synced them, and syncing without upgrading would
+    // make this a partial upgrade (`pacman -Sy pkg`).
+    if let Kind::SysUpgrade { .. } = &kind {
+        shared.set_phase(Phase::Syncing);
+        cb.stage(Stage::Sync);
+        let synced = alpm.syncdbs_mut().update(false);
+        shared.set_phase(Phase::Preparing);
+        synced.map_err(|e| describe(&alpm_failure(e, &lockfile), ignore))?;
+    } else {
+        shared.set_phase(Phase::Preparing);
+    }
 
     // Prepare.
     cb.stage(Stage::Prepare);

@@ -857,6 +857,13 @@ fn install(names: &[&str]) -> impl FnMut(&Event) -> Option<Request> {
     }
 }
 
+/// Syncs the fake system's dbs the way the upgrade before an install does: a SysUpgrade
+/// with nothing to upgrade.
+fn presync(s: &FakeSystem) {
+    let evs = drive(&s.conf, upgrade(&[]));
+    assert!(finished(&evs).0, "{evs:#?}");
+}
+
 fn logged(evs: &[Event], level: LogLevel, text: &str) -> bool {
     evs.iter()
         .any(|e| matches!(e, Event::Log { level: l, line } if *l == level && line == text))
@@ -871,6 +878,7 @@ fn installs_allowed_package_after_plan() {
     );
     let s = FakeSystem::new();
     s.publish("core", &[FakePkg::new(KMH, "1-1")]);
+    presync(&s);
     let evs = drive(&s.conf, install(&[KMH]));
     let plan = plan(&evs).expect("a Plan before installing");
     assert_eq!(
@@ -901,6 +909,7 @@ fn installs_allowed_package_after_plan() {
 fn abort_at_install_plan_changes_nothing() {
     let s = FakeSystem::new();
     s.publish("core", &[FakePkg::new(KMH, "1-1")]);
+    presync(&s);
     let evs = drive(&s.conf, |e| match e {
         Event::Hello { .. } => Some(Request::InstallPackages {
             names: vec![KMH.into()],
@@ -919,6 +928,7 @@ fn installing_an_installed_package_is_a_no_op() {
     let s = FakeSystem::new();
     s.install_local(&FakePkg::new(KMH, "1-1"));
     s.publish("core", &[FakePkg::new(KMH, "1-1")]);
+    presync(&s);
     let evs = drive(&s.conf, install(&[KMH]));
     assert_eq!(finished(&evs), (true, None, vec![]), "{evs:#?}");
     assert!(plan(&evs).is_none());
@@ -963,6 +973,7 @@ fn refuses_other_packages() {
 fn missing_from_repos_reports() {
     let s = FakeSystem::new();
     s.publish("core", &[FakePkg::new("foo", "2.0-1")]);
+    presync(&s);
     let evs = drive(&s.conf, install(&[KMH]));
     assert_eq!(
         finished(&evs),
@@ -974,5 +985,36 @@ fn missing_from_repos_reports() {
     );
     assert!(plan(&evs).is_none());
     assert!(!s.dbpath.join("local/kernel-modules-hook-1-1").exists());
+    assert!(!s.dbpath.join("db.lck").exists());
+}
+
+#[test]
+fn install_uses_the_synced_dbs_without_syncing() {
+    let s = FakeSystem::new();
+    s.publish("core", &[FakePkg::new(KMH, "1-1")]);
+    presync(&s);
+    // The repo moves on after the upgrade's sync; the install must not pick that up
+    // (pacman -S, never -Sy pkg: that would be a partial upgrade).
+    std::thread::sleep(Duration::from_millis(1100));
+    s.publish("core", &[FakePkg::new(KMH, "2-1")]);
+    let evs = drive(&s.conf, install(&[KMH]));
+    assert!(
+        !evs.iter().any(|e| matches!(
+            e,
+            Event::DbSync { .. } | Event::Stage { stage: Stage::Sync }
+        )),
+        "{evs:#?}"
+    );
+    let first_stage = evs.iter().find_map(|e| match e {
+        Event::Stage { stage } => Some(*stage),
+        _ => None,
+    });
+    assert_eq!(first_stage, Some(Stage::Prepare), "{evs:#?}");
+    let plan = plan(&evs).expect("a Plan before installing");
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].new, "1-1");
+    let (ok, error, _) = finished(&evs);
+    assert!(ok, "{error:?} {evs:#?}");
+    assert!(s.dbpath.join("local/kernel-modules-hook-1-1").exists());
     assert!(!s.dbpath.join("db.lck").exists());
 }
