@@ -1529,3 +1529,17 @@ fn confirm_stop_popup_texts() {
     assert!(t.contains("Stop the flatpak update?"), "{t}");
     let _ = render(&a, 20, 5);
 }
+
+#[test]
+fn held_aur_package_pulled_in_as_a_dependency_is_marked() {
+    let mut a = review_app();
+    a.holds.held.insert("libdep".into());
+    a.holds.held.insert("yay-thing".into());
+    let t = text(&a, 120, 24);
+    assert!(
+        t.contains("libdep (held) (new dependency of yay-thing)"),
+        "{t}"
+    );
+    // Only a dependency gets the mark; a picked target's hold is the user's own call.
+    assert!(!t.contains("yay-thing (held)"), "{t}");
+}

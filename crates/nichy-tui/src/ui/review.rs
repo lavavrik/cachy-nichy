@@ -55,14 +55,18 @@ pub(super) fn draw(f: &mut Frame, app: &App, r: &ReviewState, body: Rect) {
     draw_file(f, app, r, inner);
 }
 
-/// The list mark, the text after the name, and the style for one entry.
-fn entry_line(r: &ReviewState, e: &ReviewEntry) -> (Vec<String>, Token) {
+/// The list mark, the text after the name, and the style for one entry. `held`: the
+/// user holds this package back (it can only be here as a new dependency then).
+fn entry_line(r: &ReviewState, e: &ReviewEntry, held: bool) -> (Vec<String>, Token) {
     let mark = match e.decision {
         Some(true) => "[✓]",
         Some(false) => "[✗]",
         None => "[ ]",
     };
     let mut s = format!("{mark} {}", display_safe(&e.info.name));
+    if e.is_dep && held {
+        s.push_str(" (held)");
+    }
     if e.is_dep && !e.needed_by.is_empty() {
         s.push_str(&format!(
             " (new dependency of {})",
@@ -116,7 +120,7 @@ fn draw_list(f: &mut Frame, app: &App, r: &ReviewState, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     let (mut start, mut end) = (0, 0);
     for (i, e) in r.items.iter().enumerate() {
-        let (segs, tok) = entry_line(r, e);
+        let (segs, tok) = entry_line(r, e, app.holds.held.contains(&e.info.name));
         let selected = i == r.sel;
         if selected {
             start = lines.len();
