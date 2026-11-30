@@ -1589,3 +1589,16 @@ fn suggestions_render_in_list() {
     a.popup = Some(Popup::PacnewList { sel: 1, diff: None });
     assert!(!text(&a, 120, 30).contains("u undo"));
 }
+
+#[test]
+fn changed_section_renders_and_is_selectable() {
+    let mut a = post_app(full_facts(), vec![]);
+    post_mut(&mut a)
+        .changed_this_session
+        .insert("/etc/z".to_string());
+    a.popup = Some(Popup::PacnewList { sel: 2, diff: None });
+    let t = text(&a, 120, 30);
+    assert!(t.contains("Changed this session"), "{t}");
+    assert!(t.contains("/etc/z  — changed (u to undo)"), "{t}");
+    assert!(t.contains("u undo"), "{t}");
+}

@@ -44,6 +44,10 @@ fn item_text(post: &PostState, kind: ItemKind) -> String {
             }
         }
         ItemKind::Pacnew => match facts.map(|f| &f.pacnew) {
+            Some(Ok(p)) if p.is_empty() && !post.changed_this_session.is_empty() => format!(
+                "≡ {} .pacnew files changed this session (undo available)",
+                post.changed_this_session.len()
+            ),
             Some(Ok(p)) => format!("≡ {} .pacnew files to review", p.len()),
             Some(Err(e)) => format!("≡ .pacnew check failed: {}", display_safe(e)),
             None => String::new(),

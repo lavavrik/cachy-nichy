@@ -77,7 +77,9 @@ impl PostState {
             kinds.push(ItemKind::Services);
         }
         if let Some(f) = &self.facts {
-            if f.pacnew.as_ref().map_or(true, |p| !p.is_empty()) {
+            if f.pacnew.as_ref().map_or(true, |p| !p.is_empty())
+                || !self.changed_this_session.is_empty()
+            {
                 kinds.push(ItemKind::Pacnew);
             }
             if f.cache.as_ref().map_or(true, |c| c.candidates > 0) {

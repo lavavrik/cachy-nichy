@@ -198,8 +198,15 @@ pub struct App {
     /// The Done message for the running post-update operation.
     post_op_done: String,
     /// The original and action of the running `.pacnew` op, if any.
-    post_op_target: Option<(String, PacnewAction)>,
-    post_op_is_restore: bool,
+    post_op_target: Option<PostTarget>,
+}
+
+/// The file a running `.pacnew` or restore op acts on.
+#[derive(Debug, Clone, PartialEq)]
+enum PostTarget {
+    /// The original path and the action on it.
+    Pacnew(String, PacnewAction),
+    Restore(String),
 }
 
 /// How long a toast stays in the footer.
@@ -287,7 +294,6 @@ impl App {
             post_op: None,
             post_op_done: String::new(),
             post_op_target: None,
-            post_op_is_restore: false,
         }
     }
 
@@ -662,6 +668,24 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// The originals changed in this session, in list order.
+    pub(crate) fn changed_originals(&self) -> Vec<String> {
+        self.post()
+            .map(|p| p.changed_this_session.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The identity of list row `sel`: a pending `.pacnew` path or a changed original.
+    fn pacnew_row_key(&self, sel: usize) -> Option<(bool, String)> {
+        let paths = self.pacnew_paths();
+        if let Some(p) = paths.get(sel) {
+            return Some((false, p.clone()));
+        }
+        self.changed_originals()
+            .get(sel - paths.len())
+            .map(|o| (true, o.clone()))
+    }
+
     fn act_on_item(&mut self) -> Effect {
         if self.post_op.is_some() {
             return self.busy_toast();
@@ -693,8 +717,9 @@ impl App {
                     sel: 0,
                 })
             }
-            ItemKind::Pacnew => facts_ok(|f| f.pacnew.as_ref().is_ok_and(|v| !v.is_empty()))
-                .then_some(Popup::PacnewList { sel: 0, diff: None }),
+            ItemKind::Pacnew => (facts_ok(|f| f.pacnew.as_ref().is_ok_and(|v| !v.is_empty()))
+                || !p.changed_this_session.is_empty())
+            .then_some(Popup::PacnewList { sel: 0, diff: None }),
             ItemKind::Cache => facts_ok(|f| f.cache.is_ok()).then_some(Popup::ConfirmCache),
             ItemKind::ModulesHook => Some(Popup::ConfirmModulesHook),
             ItemKind::Orphans => None,
@@ -719,14 +744,13 @@ impl App {
         }
         self.post_op_done = done;
         self.post_op_target = match &req {
-            Request::Pacnew { path, action } => Some((
+            Request::Pacnew { path, action } => Some(PostTarget::Pacnew(
                 path.strip_suffix(".pacnew").unwrap_or(path).to_string(),
                 action.clone(),
             )),
-            Request::RestoreConfig { original } => Some((original.clone(), PacnewAction::Backup)),
+            Request::RestoreConfig { original } => Some(PostTarget::Restore(original.clone())),
             _ => None,
         };
-        self.post_op_is_restore = matches!(req, Request::RestoreConfig { .. });
         self.post_op = Some(kind);
         if let Some(p) = self.post_mut() {
             p.set_state(kind, ItemState::Busy);
@@ -1103,6 +1127,13 @@ impl App {
             }
             Popup::PacnewList { sel, diff } => {
                 let paths = self.pacnew_paths();
+                let changed_list = self.changed_originals();
+                let total = paths.len() + changed_list.len();
+                // Keys that do not apply to the selected row leave the list open.
+                self.popup = Some(Popup::PacnewList {
+                    sel,
+                    diff: diff.clone(),
+                });
                 let cur = paths.get(sel).cloned();
                 match k.code {
                     KeyCode::Esc if diff.is_some() => {
@@ -1117,7 +1148,7 @@ impl App {
                         });
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        let last = paths.len().saturating_sub(1);
+                        let last = total.saturating_sub(1);
                         self.popup = Some(Popup::PacnewList {
                             sel: (sel + 1).min(last),
                             diff: None,
@@ -1146,7 +1177,9 @@ impl App {
                                     .and_then(|s| s.strip_prefix("keep yours: "))
                             {
                                 let msg = format!(
-                                    "Refusing to replace {orig}: {reason}. Delete the .pacnew to keep yours, or merge it."
+                                    "Refusing to replace {}: {}. Delete the .pacnew to keep yours, or merge it.",
+                                    crate::format::display_safe(orig),
+                                    crate::format::display_safe(reason)
                                 );
                                 self.show_toast(msg, std::time::Instant::now());
                                 return Effect::None;
@@ -1175,14 +1208,15 @@ impl App {
                         return Effect::MergePacnew(path);
                     }
                     KeyCode::Char('u') => {
-                        let orig = cur
-                            .as_deref()
-                            .map(|p| p.strip_suffix(".pacnew").unwrap_or(p).to_string());
-                        let changed = orig.as_ref().filter(|o| {
+                        let orig = match cur.as_deref() {
+                            Some(p) => Some(p.strip_suffix(".pacnew").unwrap_or(p).to_string()),
+                            None => changed_list.get(sel.saturating_sub(paths.len())).cloned(),
+                        };
+                        let changed = orig.filter(|o| {
                             self.post()
-                                .is_some_and(|p| p.changed_this_session.contains(*o))
+                                .is_some_and(|p| p.changed_this_session.contains(o))
                         });
-                        let Some(original) = changed.cloned() else {
+                        let Some(original) = changed else {
                             self.popup = Some(Popup::PacnewList { sel, diff });
                             self.show_toast(
                                 "Nothing to undo for this file.",
@@ -1518,27 +1552,37 @@ impl App {
         };
         let done = std::mem::take(&mut self.post_op_done);
         let target = self.post_op_target.take();
-        let restore = std::mem::take(&mut self.post_op_is_restore);
-        if let Some((orig, action)) = &target {
-            // Replace swapped the file even when a later step failed ("Replaced ...").
-            let changed = match action {
-                PacnewAction::Replace => {
-                    ok || error.as_deref().is_some_and(|e| e.starts_with("Replaced "))
-                }
-                PacnewAction::Backup => ok && !restore,
-                PacnewAction::Remove => false,
-            };
-            if let Some(p) = self.post_mut() {
-                if changed {
+        let mut toast = None;
+        match &target {
+            Some(PostTarget::Pacnew(orig, action)) => {
+                // Replace swapped the file even when a later step failed ("Replaced ...").
+                let changed = match action {
+                    PacnewAction::Replace => {
+                        ok || error.as_deref().is_some_and(|e| e.starts_with("Replaced "))
+                    }
+                    PacnewAction::Backup => ok,
+                    PacnewAction::Remove => false,
+                };
+                if changed && let Some(p) = self.post_mut() {
                     p.changed_this_session.insert(orig.clone());
                 }
-                if restore && ok {
-                    p.changed_this_session.remove(orig);
+                if ok && *action == PacnewAction::Replace {
+                    toast = Some(format!(
+                        "Replaced {}. Press u to undo.",
+                        crate::format::display_safe(orig)
+                    ));
                 }
             }
+            Some(PostTarget::Restore(orig)) if ok => {
+                if let Some(p) = self.post_mut() {
+                    p.changed_this_session.remove(orig);
+                }
+                toast = Some(done.clone());
+            }
+            _ => {}
         }
-        if restore && ok {
-            self.show_toast(done.clone(), std::time::Instant::now());
+        if let Some(t) = toast {
+            self.show_toast(t, std::time::Instant::now());
         }
         if let Some(p) = self.post_mut() {
             let st = if !ok {
@@ -1572,17 +1616,33 @@ impl App {
     /// Stores the post-update facts and rebuilds the items; a no-op unless on the Done screen.
     pub fn set_post_facts(&mut self, f: PostFacts) {
         let old_paths = self.pacnew_paths();
+        let selected = match &self.popup {
+            Some(Popup::PacnewList { sel, .. }) => self.pacnew_row_key(*sel),
+            _ => None,
+        };
         if let Some(p) = self.post_mut() {
             p.facts = Some(f);
             p.rebuild_items();
         }
         let new_paths = self.pacnew_paths();
-        let n = new_paths.len();
+        let changed_list = self.changed_originals();
+        let n = new_paths.len() + changed_list.len();
         let changed = old_paths != new_paths;
+        // Follow the selected row by identity; clamp only when it is gone.
+        let found = selected.and_then(|(is_changed, key)| {
+            if is_changed {
+                changed_list
+                    .iter()
+                    .position(|o| *o == key)
+                    .map(|i| i + new_paths.len())
+            } else {
+                new_paths.iter().position(|p| *p == key)
+            }
+        });
         match &mut self.popup {
             Some(Popup::PacnewList { .. }) if n == 0 => self.popup = None,
             Some(Popup::PacnewList { sel, diff }) => {
-                *sel = (*sel).min(n - 1);
+                *sel = found.unwrap_or((*sel).min(n - 1));
                 if changed {
                     *diff = None;
                 }
@@ -2465,6 +2525,104 @@ mod tests {
             Some("Restored /etc/a from the backup.")
         );
         assert!(!post(&a).changed_this_session.contains("/etc/a"));
+    }
+
+    fn finish_ok(a: &mut App) {
+        a.on_event(Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![],
+        });
+    }
+
+    #[test]
+    fn replace_ok_then_rescan_keeps_undo_reachable() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        a.handle_key(ch('r'));
+        a.handle_key(key(KeyCode::Enter));
+        finish_ok(&mut a);
+        assert!(post(&a).changed_this_session.contains("/etc/a"));
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("Replaced /etc/a. Press u to undo.")
+        );
+        // The rescan no longer lists the .pacnew.
+        a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
+        a.set_post_facts(facts());
+        assert!(matches!(a.popup, Some(Popup::PacnewList { sel: 0, .. })));
+        assert!(post(&a).items.iter().any(|(k, _)| *k == ItemKind::Pacnew));
+        assert_eq!(
+            a.handle_key(ch('u')),
+            Effect::HelperOp(Request::RestoreConfig {
+                original: "/etc/a".into()
+            })
+        );
+        // Closing and reopening the item still works.
+        a.post_op = None;
+        select(&mut a, ItemKind::Pacnew);
+        a.popup = None;
+        a.handle_key(key(KeyCode::Enter));
+        assert!(matches!(a.popup, Some(Popup::PacnewList { .. })));
+    }
+
+    #[test]
+    fn selection_follows_the_path_across_a_rescan() {
+        let mut a = pacnew_app(&["/etc/a.pacnew", "/etc/b.pacnew"]);
+        a.handle_key(ch('j'));
+        let mut f = facts();
+        f.pacnew = Ok(vec!["/etc/b.pacnew".into()]);
+        a.set_pacnew_diff("/etc/b.pacnew", "x".into());
+        a.set_post_facts(f);
+        assert_eq!(
+            a.handle_key(ch('d')),
+            Effect::LoadDiff("/etc/b.pacnew".into())
+        );
+        // A gone path clamps.
+        let mut f = facts();
+        f.pacnew = Ok(vec!["/etc/c.pacnew".into()]);
+        a.set_post_facts(f);
+        assert!(matches!(a.popup, Some(Popup::PacnewList { sel: 0, .. })));
+    }
+
+    #[test]
+    fn backup_ok_marks_changed() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        a.start_op(
+            ItemKind::Pacnew,
+            Request::Pacnew {
+                path: "/etc/a.pacnew".into(),
+                action: PacnewAction::Backup,
+            },
+            String::new(),
+        );
+        finish_ok(&mut a);
+        assert!(post(&a).changed_this_session.contains("/etc/a"));
+    }
+
+    #[test]
+    fn failed_restore_keeps_it_changed() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        post_mut_changed(&mut a, "/etc/a");
+        a.handle_key(ch('u'));
+        a.on_event(Event::Finished {
+            ok: false,
+            error: Some("no backup".into()),
+            upgraded: vec![],
+        });
+        assert!(post(&a).changed_this_session.contains("/etc/a"));
+    }
+
+    #[test]
+    fn failed_replace_without_replaced_prefix_is_not_changed() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        a.handle_key(ch('r'));
+        a.handle_key(key(KeyCode::Enter));
+        a.on_event(Event::Finished {
+            ok: false,
+            error: Some("Refusing".into()),
+            upgraded: vec![],
+        });
+        assert!(post(&a).changed_this_session.is_empty());
     }
 
     fn post_mut_changed(a: &mut App, orig: &str) {

@@ -49,11 +49,17 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     ("x", "delete"),
                     ("m", "merge"),
                 ];
-                let can_undo = app.pacnew_paths().get(*sel).is_some_and(|p| {
-                    let orig = p.strip_suffix(".pacnew").unwrap_or(p);
-                    app.post()
-                        .is_some_and(|po| po.changed_this_session.contains(orig))
-                });
+                let paths = app.pacnew_paths();
+                let changed = app.changed_originals();
+                let can_undo = match paths.get(*sel) {
+                    Some(p) => {
+                        let orig = p.strip_suffix(".pacnew").unwrap_or(p);
+                        changed.iter().any(|c| c == orig)
+                    }
+                    None => sel
+                        .checked_sub(paths.len())
+                        .is_some_and(|i| i < changed.len()),
+                };
                 if can_undo {
                     v.push(("u", "undo"));
                 }

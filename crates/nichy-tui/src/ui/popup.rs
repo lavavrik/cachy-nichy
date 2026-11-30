@@ -309,8 +309,34 @@ fn pacnew_list<'a>(app: &App, sel: usize, diff: Option<&str>) -> (Vec<Line<'a>>,
             Line::from(spans)
         })
         .collect();
-    if l.is_empty() {
+    let changed = app.changed_originals();
+    if l.is_empty() && changed.is_empty() {
         l.push(Line::from("No .pacnew files."));
+    }
+    let mut focus = sel.min(paths.len().saturating_sub(1));
+    if !changed.is_empty() {
+        if !l.is_empty() {
+            l.push(Line::raw(""));
+        }
+        l.push(Line::from(Span::styled(
+            "Changed this session",
+            t.style(Token::Title),
+        )));
+        let start = l.len();
+        for (i, o) in changed.iter().enumerate() {
+            let st = if paths.len() + i == sel {
+                t.style(Token::Selected)
+            } else {
+                t.style(Token::Text)
+            };
+            l.push(Line::from(vec![
+                Span::styled(display_safe(o).into_owned(), st),
+                Span::styled("  — changed (u to undo)", t.style(Token::Dim)),
+            ]));
+        }
+        if sel >= paths.len() {
+            focus = start + (sel - paths.len()).min(changed.len() - 1);
+        }
     }
     if let Some(d) = diff {
         l.push(Line::raw(""));
@@ -333,7 +359,7 @@ fn pacnew_list<'a>(app: &App, sel: usize, diff: Option<&str>) -> (Vec<Line<'a>>,
             )));
         }
     }
-    (l, sel.min(paths.len().saturating_sub(1)))
+    (l, focus)
 }
 
 fn options<'a>(app: &App, opts: &[String], sel: usize) -> Vec<Line<'a>> {
