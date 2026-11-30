@@ -110,11 +110,16 @@ impl RunState {
             }
             Event::Progress { op, pkg, percent, current, howmany } => {
                 self.current = Some((op.clone(), pkg.clone(), *percent));
-                self.pkgs_total = *howmany;
-                self.pkgs_done = if *percent >= 100 { *current } else { current.saturating_sub(1) };
+                // Checks (conflicts, integrity, keys, …) count their own steps: only
+                // package operations move the package count.
+                if matches!(op, Op::Install | Op::Upgrade | Op::Downgrade | Op::Reinstall | Op::Remove) {
+                    self.pkgs_total = *howmany;
+                    self.pkgs_done = if *percent >= 100 { *current } else { current.saturating_sub(1) };
+                }
             }
+            // The stage comes only from `Stage` events: the helper sends `Hooks` for
+            // PostTransaction hooks; PreTransaction hooks run within Install.
             Event::Hook { name, pos, total, .. } => {
-                self.stage = Stage::Hooks;
                 self.hook = Some((name.clone(), *pos, *total));
             }
             Event::Log { line, .. } => {
@@ -214,11 +219,35 @@ mod tests {
     }
 
     #[test]
-    fn hooks_set_stage() {
+    fn only_stage_events_set_the_stage() {
         let mut rs = RunState::new();
+        rs.apply(&Event::Stage { stage: Stage::Install });
+        // A PreTransaction hook runs during Install: the hook shows, the stage stays.
         rs.apply(&Event::Hook { name: "systemd".into(), desc: None, pos: 2, total: 9 });
-        assert_eq!(rs.stage, Stage::Hooks);
+        assert_eq!(rs.stage, Stage::Install);
         assert_eq!(rs.hook, Some(("systemd".into(), 2, 9)));
+        rs.apply(&Event::Stage { stage: Stage::Hooks });
+        assert_eq!(rs.stage, Stage::Hooks);
+    }
+
+    #[test]
+    fn only_package_ops_count_packages() {
+        let mut rs = RunState::new();
+        let p = |op, percent, current, howmany| Event::Progress {
+            op,
+            pkg: "foo".into(),
+            percent,
+            current,
+            howmany,
+        };
+        rs.apply(&p(Op::Upgrade, 40, 2, 5));
+        assert_eq!((rs.pkgs_done, rs.pkgs_total), (1, 5));
+        // Integrity (and other checks) count their own steps, not packages.
+        rs.apply(&p(Op::Integrity, 100, 7, 7));
+        assert_eq!((rs.pkgs_done, rs.pkgs_total), (1, 5));
+        assert_eq!(rs.current, Some((Op::Integrity, "foo".into(), 100)));
+        rs.apply(&p(Op::Remove, 100, 3, 5));
+        assert_eq!((rs.pkgs_done, rs.pkgs_total), (3, 5));
     }
 
     #[test]
