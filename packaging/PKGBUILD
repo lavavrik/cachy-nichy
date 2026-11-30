@@ -12,6 +12,8 @@ depends=('pacman' 'cachy-update' 'sudo' 'glibc' 'gcc-libs')
 makedepends=('cargo')
 optdepends=('xdg-utils: open package and news links in the browser')
 source=()
+# makepkg's LTO compiles C deps (ring) to GCC LTO bytecode, which rust-lld can't link.
+options=('!lto')
 
 build() {
   cd "$startdir/.."
