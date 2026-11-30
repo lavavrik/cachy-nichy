@@ -71,3 +71,13 @@ fn is_installed_checks_localdb() {
     assert!(is_installed(&alpm, "app"));
     assert!(!is_installed(&alpm, "nope"));
 }
+
+#[test]
+fn optional_dependency_is_not_an_orphan() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("opt", "1.0-1").as_dep());
+    s.install_local(&FakePkg::new("lone", "1.0-1").as_dep());
+    s.install_local(&FakePkg::new("app", "1.0-1").optdep("opt: extra"));
+    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    assert_eq!(orphans(&alpm).into_iter().collect::<Vec<_>>(), vec!["lone".to_string()]);
+}

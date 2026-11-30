@@ -9,6 +9,7 @@ pub struct FakePkg {
     pub version: &'static str,
     pub depends: Vec<&'static str>,
     pub provides: Vec<&'static str>,
+    pub optdepends: Vec<&'static str>,
     /// `%URL%`; `Some("")` writes an empty one, as some packages have.
     pub url: Option<&'static str>,
     pub files: Vec<(&'static str, &'static [u8])>,
@@ -26,6 +27,7 @@ impl FakePkg {
             version,
             depends: Vec::new(),
             provides: Vec::new(),
+            optdepends: Vec::new(),
             url: None,
             files: vec![(readme, b"fixture\n".as_slice())],
             explicit: true,
@@ -40,6 +42,11 @@ impl FakePkg {
 
     pub fn provides(mut self, p: &'static str) -> Self {
         self.provides.push(p);
+        self
+    }
+
+    pub fn optdep(mut self, d: &'static str) -> Self {
+        self.optdepends.push(d);
         self
     }
 
@@ -131,6 +138,9 @@ impl FakeSystem {
         }
         if !p.provides.is_empty() {
             desc.push_str(&format!("%PROVIDES%\n{}\n\n", p.provides.join("\n")));
+        }
+        if !p.optdepends.is_empty() {
+            desc.push_str(&format!("%OPTDEPENDS%\n{}\n\n", p.optdepends.join("\n")));
         }
         fs::write(d.join("desc"), desc).unwrap();
         let mut files = String::from("%FILES%\n");

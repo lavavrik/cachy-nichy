@@ -9,6 +9,8 @@ pub trait Runner {
 
 pub struct SystemRunner;
 
+const MISSING_CONTRIB: &str = "pacman-contrib isn't installed";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostFacts {
     pub kernel_reboot: bool,
@@ -32,10 +34,10 @@ impl Runner for SystemRunner {
 }
 
 /// Run a tool, mapping failures to a short human message.
-fn run_checked(r: &dyn Runner, argv: &[&str]) -> Result<String, String> {
+fn run_checked(r: &dyn Runner, argv: &[&str], missing: &str) -> Result<String, String> {
     match r.run(argv) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err("pacman-contrib isn't installed".to_string())
+            Err(missing.to_string())
         }
         Err(e) => Err(e.to_string()),
         Ok(o) if !o.status.success() => {
@@ -62,7 +64,7 @@ pub fn scan(
     orphans_before: &BTreeSet<String>,
     orphans_after: &BTreeSet<String>,
 ) -> PostFacts {
-    let pacnew = run_checked(r, &["pacdiff", "-o"]).map(|out| {
+    let pacnew = run_checked(r, &["pacdiff", "-o"], MISSING_CONTRIB).map(|out| {
         out.lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
@@ -71,8 +73,8 @@ pub fn scan(
     });
     let keep = format!("-dk{}", conf.keep_old);
     let keep_u = format!("-duk{}", conf.keep_uninstalled);
-    let cache = run_checked(r, &["paccache", &keep]).and_then(|a| {
-        let b = run_checked(r, &["paccache", &keep_u])?;
+    let cache = run_checked(r, &["paccache", &keep], MISSING_CONTRIB).and_then(|a| {
+        let b = run_checked(r, &["paccache", &keep_u], MISSING_CONTRIB)?;
         let (a, b) = (parse_paccache_dry(&a), parse_paccache_dry(&b));
         Ok(CacheDry {
             candidates: a.candidates + b.candidates,
@@ -140,6 +142,14 @@ mod tests {
     }
     fn set(v: &[&str]) -> BTreeSet<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn system_runner_sets_lc_all_and_null_stdin() {
+        let o = SystemRunner
+            .run(&["sh", "-c", r#"printf %s "$LC_ALL"; read x || echo EOF"#])
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim_end(), "CEOF");
     }
 
     #[test]
