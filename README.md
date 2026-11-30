@@ -14,6 +14,16 @@ the red icon opens cachy-nichy instead of the chain of y/N prompts.
   popups with pacman's own defaults preselected, except installing an ignored package,
   which defaults to No here (pacman defaults to Yes). Nothing is installed or removed
   before you have seen the full list and confirmed it.
+- AUR updates (through `paru`) and flatpak updates are listed in their own sections,
+  each entry picked by default (`space` toggles it; a held AUR package stays unpicked).
+  They run after the repo update: AUR, then flatpak. Before anything is built you
+  review every AUR package paru will build, including new AUR dependencies: the diff
+  since paru last built it, or all its build files. Each approved package is pinned
+  to the commit you saw; if the AUR has changed it by the time the build starts, or
+  the build now needs an AUR package you haven't seen, nothing is built and you are
+  asked to review again. If paru fails, the summary offers to finish it with paru in
+  the terminal. A failed AUR or flatpak stage is reported and the run goes on. Without
+  `paru` or `flatpak` installed, that section is hidden.
 - If the helper can't start (for example after a pacman update changed libalpm, when
   sudo won't run it, or when it is missing), cachy-nichy offers to run
   `sudo pacman -Syu` in the terminal instead. Holds still apply there: every held
@@ -68,7 +78,7 @@ launcher), puts a backed-up override back, and gives cachy-update its own behavi
 | `cachy-nichy --check` | Run `arch-update --check` (notifications, AUR, flatpak), then leave held packages out of the tray state. Exits with arch-update's status. |
 | `cachy-nichy --setup` / `--unsetup` | See above. |
 
-Keys on the main screen: `u` update, `h` hold, `/` filter, `n` news, `o` open the
+Keys on the main screen: `u` update, `space` pick an AUR or flatpak entry, `h` hold, `/` filter, `n` news, `o` open the
 package's website, `r` check again, `?` help, `q` quit.
 
 ## Development

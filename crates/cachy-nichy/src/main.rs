@@ -19,6 +19,7 @@
 //! after a pause nothing may query the cursor position; see [`Tui::resume`].)
 
 mod setup;
+mod stages;
 
 use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Write};
@@ -26,7 +27,8 @@ use std::panic::{self, PanicHookInfo};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -38,20 +40,25 @@ use crossterm::terminal::{
 use crossterm::{cursor, execute};
 use futures_util::StreamExt;
 use nichy_alpm::{ConfPaths, Update};
+use nichy_core::aur::{self, AurApi, AurInfo, BuildSet, ReviewItem, RpcApi, SystemGit};
 use nichy_core::client::{self, HelperClient};
+use nichy_core::foreign::{self, ForeignLists};
 use nichy_core::holds::Holds;
 use nichy_core::news::{self, NewsItem};
 use nichy_core::paths::Paths;
 use nichy_core::post::{self, ArchUpdateConf, PostFacts, parse_arch_update_conf};
+use nichy_core::runner::{self, StageKind, StageLine};
 use nichy_core::tray;
 use nichy_proto::{Event, LogLevel, Planned, Request};
 use nichy_tui::app::{App, Effect, Popup, Screen};
-use nichy_tui::run_state::DoneState;
+use nichy_tui::run_state::{DoneState, ForeignStage};
 use nichy_tui::theme::{Theme, ThemeChoice};
 use nichy_tui::ui;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use stages::RunStage;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
@@ -61,6 +68,11 @@ const FRAME: Duration = Duration::from_millis(50);
 const TICK: Duration = Duration::from_millis(100);
 /// Timeout for syncing the temporary databases at startup.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout for each of the AUR and flatpak update checks.
+const FOREIGN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Why an AUR build has no reviewed material to check against.
+const NOT_REVIEWED: &str =
+    "These AUR packages weren't reviewed in this session. Review them before building.";
 /// Timeout for `diff -u` on a `.pacnew` file.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
 /// Where kernel modules live; a missing dir for the running kernel means reboot.
@@ -447,14 +459,111 @@ async fn reboot() -> Result<(), String> {
 }
 
 /// The unprivileged update check: sync a private copy of the sync dbs, then compare.
-fn check_updates(tmp: &Path, held: &BTreeSet<String>) -> Result<Vec<Update>> {
+/// Also returns the synced copy's dbpath (the AUR review resolves against it).
+fn check_updates(tmp: &Path, held: &BTreeSet<String>) -> Result<CheckResult> {
     let conf = ConfPaths::default().conf;
     let db = nichy_alpm::sync_temp(&conf, tmp, CHECK_TIMEOUT)?;
     let (alpm, _) = nichy_alpm::open(&ConfPaths {
         conf,
-        dbpath_override: Some(db),
+        dbpath_override: Some(db.clone()),
     })?;
-    Ok(nichy_alpm::compute(&alpm, held))
+    Ok((nichy_alpm::compute(&alpm, held), db))
+}
+
+/// The repo updates and the synced dbpath they were computed from.
+type CheckResult = (Vec<Update>, PathBuf);
+
+/// A result of the background review preparation, tagged with its review generation.
+enum ReviewMsg {
+    BuildSet(u64, BuildSet),
+    Item(u64, String, Result<ReviewItem, String>),
+    Failed(u64, String),
+}
+
+/// The package bases to fetch for review, once each: targets first, then new deps.
+fn review_bases(bs: &BuildSet) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for i in bs.targets.iter().chain(&bs.new_deps) {
+        if !out.contains(&i.base) {
+            out.push(i.base.clone());
+        }
+    }
+    out
+}
+
+/// Resolves what paru will build for `names` against the alpm handle at `dbpath`
+/// (`None`: the real system db), through the AUR RPC.
+fn resolve_build_set(dbpath: Option<PathBuf>, names: &[String]) -> Result<BuildSet> {
+    let (alpm, _) = nichy_alpm::open(&ConfPaths {
+        conf: ConfPaths::default().conf,
+        dbpath_override: dbpath,
+    })?;
+    aur::resolve(&RpcApi, &|d| nichy_alpm::dep_satisfied(&alpm, d), names)
+}
+
+/// Shared state of the background review jobs.
+#[derive(Clone)]
+struct ReviewCtx {
+    tx: mpsc::UnboundedSender<ReviewMsg>,
+    /// Serializes git work on the review clones (a stale job may still be running).
+    git_lock: Arc<Mutex<()>>,
+    /// The newest review generation; older jobs stop fetching.
+    current: Arc<AtomicU64>,
+}
+
+/// Blocking: resolve the build set for `names`, then fetch each base's review material.
+fn review_job(
+    ctx: ReviewCtx,
+    generation: u64,
+    names: Vec<String>,
+    db: Option<PathBuf>,
+    scratch: PathBuf,
+) {
+    let bs = match resolve_build_set(db, &names) {
+        Ok(bs) => bs,
+        Err(e) => {
+            let _ = ctx.tx.send(ReviewMsg::Failed(generation, format!("{e:#}")));
+            return;
+        }
+    };
+    let bases = review_bases(&bs);
+    let _ = ctx.tx.send(ReviewMsg::BuildSet(generation, bs));
+    let clone_root = aur::paru_clone_dir();
+    for base in bases {
+        if ctx.current.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let item = {
+            let _g = ctx.git_lock.lock().unwrap_or_else(|e| e.into_inner());
+            aur::prepare_review(&SystemGit, &clone_root, &scratch, &base)
+                .map_err(|e| format!("{e:#}"))
+        };
+        if ctx
+            .tx
+            .send(ReviewMsg::Item(generation, base, item))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Blocking: the checks right before paru runs (see [`stages::prebuild_check`]).
+/// `approved` are the reviewed packages; `pkgs` (a subset) are the ones to build.
+fn prebuild_job(
+    git_lock: &Mutex<()>,
+    scratch: &Path,
+    pins: &[(String, String)],
+    approved: &[String],
+    pkgs: &[String],
+) -> Result<(), String> {
+    let _g = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+    stages::prebuild_check(
+        || aur::verify_unchanged(&SystemGit, &aur::paru_clone_dir(), scratch, pins),
+        // The real system db: paru (no -y) resolves against it.
+        || resolve_build_set(None, pkgs),
+        approved,
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -587,6 +696,7 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
     terminal.clear()?;
     let mut app = App::new(theme, holds);
     app.conf = load_conf(&paths.arch_update_conf);
+    let (review_tx, review_rx) = mpsc::unbounded_channel();
     let mut tui = Tui {
         app,
         paths,
@@ -599,8 +709,22 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         post_scan: None,
         rescan: false,
         check: None,
+        synced_db: None,
+        foreign_check: None,
+        handoff_recheck: false,
+        aur_info_task: None,
         news: None,
         check_dir: None,
+        review: ReviewCtx {
+            tx: review_tx,
+            git_lock: Arc::new(Mutex::new(())),
+            current: Arc::new(AtomicU64::new(0)),
+        },
+        review_rx,
+        review_scratch: None,
+        prebuild: None,
+        stage_rx: None,
+        foreign_run: false,
         ignored: Vec::new(),
         dirty: true,
         quit: false,
@@ -635,13 +759,32 @@ struct Tui {
     /// The running post-update scan, and whether another was asked for meanwhile.
     post_scan: Option<JoinHandle<PostFacts>>,
     rescan: bool,
-    check: Option<JoinHandle<Result<Vec<Update>>>>,
+    check: Option<JoinHandle<Result<CheckResult>>>,
+    /// The last successful check's synced dbpath (inside `check_dir`, kept alive).
+    synced_db: Option<PathBuf>,
+    /// The AUR and flatpak update checks.
+    foreign_check: Option<JoinHandle<ForeignLists>>,
+    /// The running foreign check follows a paru hand-off: it rewrites the AUR tray list.
+    handoff_recheck: bool,
+    /// AUR details for the detail pane.
+    aur_info_task: Option<JoinHandle<Result<Vec<AurInfo>>>>,
     news: Option<JoinHandle<Result<Vec<NewsItem>>>>,
     /// The running check's temp dir and start time. Removed when the check ends, unless
     /// the sync may have timed out (see `nichy_alpm::sync_temp`): then it is left behind.
     check_dir: Option<(tempfile::TempDir, Instant)>,
     /// Held packages with a pending update when the upgrade started (all holds are ignored).
     ignored: Vec<String>,
+    review: ReviewCtx,
+    review_rx: mpsc::UnboundedReceiver<ReviewMsg>,
+    /// Where packages not in paru's clone dir are fetched for review. Lives for the
+    /// session: the pre-build check fetches there again.
+    review_scratch: Option<tempfile::TempDir>,
+    /// The checks right before paru runs; yields the names to build.
+    prebuild: Option<JoinHandle<Result<Vec<String>, String>>>,
+    /// Output of the running AUR or flatpak stage.
+    stage_rx: Option<mpsc::Receiver<StageLine>>,
+    /// The current run has AUR or flatpak stages whose tray lists are still to be written.
+    foreign_run: bool,
     dirty: bool,
     quit: bool,
 }
@@ -649,6 +792,13 @@ struct Tui {
 async fn next_helper_event(c: &mut Option<HelperClient>) -> Option<Event> {
     match c {
         Some(c) => c.events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_stage_line(rx: &mut Option<mpsc::Receiver<StageLine>>) -> Option<StageLine> {
+    match rx {
+        Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }
@@ -672,6 +822,8 @@ impl Tui {
         let mut ticks: u64 = 0;
         let mut last_draw: Option<Instant> = None;
         while !self.quit {
+            self.advance().await?;
+            self.record_foreign_tray();
             let frame_due = last_draw.map_or_else(Instant::now, |t| t + FRAME);
             tokio::select! {
                 ev = self.input.next() => match ev {
@@ -716,16 +868,72 @@ impl Tui {
                     self.check = None;
                     let failed = !matches!(r, Ok(Ok(_)));
                     match self.check_dir.as_ref() {
+                        // The review resolves against the synced copy: keep it.
+                        _ if !failed => {}
                         Some((_, started)) if must_keep_check_dir(failed, started.elapsed()) => {
                             self.keep_check_dir()
                         }
                         _ => self.check_dir = None,
                     }
                     match r {
-                        Ok(Ok(ups)) => self.app.set_updates(ups),
+                        Ok(Ok((ups, db))) => {
+                            self.synced_db = Some(db);
+                            self.app.set_updates(ups);
+                        }
                         Ok(Err(e)) => self.app.screen = Screen::CheckFailed(format!("{e:#}")),
                         Err(e) => self.app.screen = Screen::CheckFailed(e.to_string()),
                     }
+                    self.dirty = true;
+                }
+                r = join(&mut self.foreign_check), if self.foreign_check.is_some() => {
+                    self.foreign_check = None;
+                    // A crashed check is silent: the sections just don't show.
+                    if let Ok(lists) = r {
+                        self.foreign_checked(lists);
+                        self.dirty = true;
+                    }
+                }
+                r = join(&mut self.aur_info_task), if self.aur_info_task.is_some() => {
+                    self.aur_info_task = None;
+                    // Silent on failure: the detail pane just has less to say.
+                    if let Ok(Ok(infos)) = r {
+                        for i in infos {
+                            self.app.aur_info.insert(i.name.clone(), i);
+                        }
+                        self.dirty = true;
+                    }
+                }
+                Some(m) = self.review_rx.recv() => {
+                    match m {
+                        ReviewMsg::BuildSet(g, bs) => self.app.set_build_set(g, bs),
+                        ReviewMsg::Item(g, base, item) => self.app.set_review_item(g, &base, item),
+                        ReviewMsg::Failed(g, msg) => self.app.review_failed(g, msg),
+                    }
+                    self.dirty = true;
+                }
+                r = join(&mut self.prebuild), if self.prebuild.is_some() => {
+                    self.prebuild = None;
+                    let r = r.unwrap_or_else(|e| Err(format!("The check before building failed: {e}")));
+                    match r {
+                        Ok(names) => {
+                            let args = runner::paru_args(&names, false);
+                            self.stage_rx = Some(runner::run_stage("paru", &args, StageKind::Aur).await);
+                        }
+                        Err(msg) => {
+                            let eff = self.app.foreign_stage_failed(ForeignStage::Aur, msg);
+                            self.apply(eff).await?;
+                        }
+                    }
+                    self.dirty = true;
+                }
+                l = next_stage_line(&mut self.stage_rx), if self.stage_rx.is_some() => {
+                    // A stage always ends with Done; a closed channel without one failed.
+                    let l = l.unwrap_or(StageLine::Done { ok: false, code: None });
+                    if matches!(l, StageLine::Done { .. }) {
+                        self.stage_rx = None;
+                    }
+                    let eff = self.app.on_stage_line(l);
+                    self.apply(eff).await?;
                     self.dirty = true;
                 }
                 r = join(&mut self.news), if self.news.is_some() => {
@@ -776,6 +984,8 @@ impl Tui {
         if self.check.take().is_some() {
             self.keep_check_dir();
         }
+        self.synced_db = None;
+        self.start_foreign_check();
         self.check = Some(
             match tempfile::Builder::new().prefix("cachy-nichy-").tempdir() {
                 Ok(dir) => {
@@ -788,6 +998,232 @@ impl Tui {
                 }),
             },
         );
+    }
+
+    /// Starts the AUR and flatpak update checks (read-only) in the background.
+    fn start_foreign_check(&mut self) {
+        self.foreign_check = Some(tokio::task::spawn_blocking(|| {
+            foreign::check(Arc::new(post::SystemRunner), FOREIGN_TIMEOUT)
+        }));
+    }
+
+    /// The foreign checks finished: show the lists, fetch AUR details, and after a paru
+    /// hand-off rewrite the AUR tray list from what is still outdated.
+    fn foreign_checked(&mut self, lists: ForeignLists) {
+        if std::mem::take(&mut self.handoff_recheck)
+            && let Some(Ok(aur)) = &lists.aur
+            && let Err(e) =
+                tray::after_foreign_stages(&self.paths, Some(aur), None, &self.app.holds.held)
+        {
+            self.app.show_toast(
+                format!("Couldn't update the tray state: {e:#}"),
+                std::time::Instant::now(),
+            );
+        }
+        let names: Vec<String> = match &lists.aur {
+            Some(Ok(v)) => v.iter().map(|u| u.name.clone()).collect(),
+            _ => Vec::new(),
+        };
+        self.app.set_foreign(lists);
+        if !names.is_empty() {
+            self.aur_info_task = Some(tokio::task::spawn_blocking(move || RpcApi.info(&names)));
+        }
+    }
+
+    /// The review scratch dir, created on first use.
+    fn review_scratch(&mut self) -> io::Result<PathBuf> {
+        if self.review_scratch.is_none() {
+            self.review_scratch = Some(
+                tempfile::Builder::new()
+                    .prefix("cachy-nichy-review-")
+                    .tempdir()?,
+            );
+        }
+        Ok(self.review_scratch.as_ref().unwrap().path().to_path_buf())
+    }
+
+    /// Resolves and fetches the review material in the background.
+    fn prepare_review(&mut self, generation: u64, names: Vec<String>) {
+        let scratch = match self.review_scratch() {
+            Ok(p) => p,
+            Err(e) => {
+                self.app.review_failed(
+                    generation,
+                    format!("Couldn't create a temporary directory: {e}"),
+                );
+                return;
+            }
+        };
+        self.review.current.store(generation, Ordering::SeqCst);
+        let ctx = self.review.clone();
+        let db = self.synced_db.clone();
+        tokio::task::spawn_blocking(move || review_job(ctx, generation, names, db, scratch));
+    }
+
+    /// Starts the next AUR or flatpak stage once the stage before it has ended. A stage
+    /// refused before it starts is marked failed and the run goes on.
+    async fn advance(&mut self) -> Result<()> {
+        loop {
+            if self.prebuild.is_some() || self.stage_rx.is_some() {
+                return Ok(());
+            }
+            let Screen::Running(rs) = &self.app.screen else {
+                return Ok(());
+            };
+            if rs.repo && rs.repo_finished.is_none() {
+                return Ok(());
+            }
+            let Some(stage) = rs.pending_foreign() else {
+                return Ok(());
+            };
+            let names = rs.prog(stage).map(|p| p.names.clone()).unwrap_or_default();
+            // Before anything else: a stray Done is ignored unless its stage is active.
+            self.app.begin_foreign_stage(stage);
+            self.dirty = true;
+            let refused = match stage {
+                ForeignStage::Aur => self.start_aur(names).await?,
+                ForeignStage::Flatpak => self.start_flatpak(names).await,
+            };
+            if let Some(msg) = refused {
+                let eff = self.app.foreign_stage_failed(stage, msg);
+                self.apply(eff).await?;
+            }
+        }
+    }
+
+    /// The AUR stage: sudo first (asking for the password if needed), then in the
+    /// background the reviewed commits are verified and the build set re-resolved;
+    /// paru starts when that passes. Returns why the stage was refused.
+    async fn start_aur(&mut self, names: Vec<String>) -> Result<Option<String>> {
+        if let Err(msg) = stages::check_names(&names) {
+            return Ok(Some(msg));
+        }
+        let pins = self.app.aur_pins.clone();
+        let scratch = match &self.review_scratch {
+            Some(d) if !pins.is_empty() => d.path().to_path_buf(),
+            _ => return Ok(Some(NOT_REVIEWED.into())),
+        };
+        self.draw()?;
+        if !self
+            .sudo_session("Authenticating to build the AUR packages…")
+            .await?
+        {
+            return Ok(Some(
+                "Authentication failed, so the AUR packages weren't built.".into(),
+            ));
+        }
+        let lock = self.review.git_lock.clone();
+        self.prebuild = Some(tokio::task::spawn_blocking(move || {
+            prebuild_job(&lock, &scratch, &pins, &names, &names).map(|()| names)
+        }));
+        Ok(None)
+    }
+
+    /// The flatpak stage. Returns why it was refused.
+    async fn start_flatpak(&mut self, refs: Vec<String>) -> Option<String> {
+        if let Err(msg) = stages::check_refs(&refs) {
+            return Some(msg);
+        }
+        let args = runner::flatpak_args(&refs);
+        self.stage_rx = Some(runner::run_stage("flatpak", &args, StageKind::Flatpak).await);
+        None
+    }
+
+    /// Once a run with AUR or flatpak stages is on Done: rewrite their tray lists with
+    /// the entries still pending. Runs after `RecordSuccess` (which rebuilds the
+    /// combined list from the old lists).
+    fn record_foreign_tray(&mut self) {
+        if !self.foreign_run {
+            return;
+        }
+        let Screen::Done(done) = &self.app.screen else {
+            return;
+        };
+        self.foreign_run = false;
+        let ended =
+            |p: &Option<nichy_tui::run_state::StageProg>| p.clone().filter(|p| p.ok.is_some());
+        let aur = ended(&done.aur).map(|p| stages::aur_remaining(self.app.aur_rows(), &p));
+        let flatpak =
+            ended(&done.flatpak).map(|p| stages::flatpak_remaining(self.app.flatpak_rows(), &p));
+        if aur.is_none() && flatpak.is_none() {
+            return;
+        }
+        let r = tray::after_foreign_stages(
+            &self.paths,
+            aur.as_deref(),
+            flatpak.as_deref(),
+            &self.app.holds.held,
+        );
+        if let (Err(e), Screen::Done(done)) = (r, &mut self.app.screen) {
+            done.log_tail
+                .push(format!("Couldn't update the tray state: {e:#}"));
+        }
+        self.dirty = true;
+    }
+
+    /// The failed AUR packages, finished with paru in the terminal. The reviewed commits
+    /// are verified and the build set re-resolved first; any doubt refuses with a toast.
+    async fn run_paru_interactive(
+        &mut self,
+        pkgs: Vec<String>,
+        pins: Vec<(String, String)>,
+    ) -> Result<Effect> {
+        let now = std::time::Instant::now;
+        if let Err(msg) = stages::check_names(&pkgs) {
+            self.app.show_toast(msg, now());
+            return Ok(Effect::None);
+        }
+        let scratch = match &self.review_scratch {
+            Some(d) if !pins.is_empty() && !pkgs.is_empty() => d.path().to_path_buf(),
+            _ => {
+                self.app.show_toast(NOT_REVIEWED, now());
+                return Ok(Effect::None);
+            }
+        };
+        // Everything the run approved was reviewed (a dependency may be built but not
+        // installed: paru builds it again).
+        let mut approved = match &self.app.screen {
+            Screen::Done(d) => d.aur.as_ref().map(|p| p.names.clone()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        approved.extend(pkgs.iter().cloned());
+        if !self.sudo_session("Authenticating to run paru…").await? {
+            self.app.show_toast("Authentication failed", now());
+            return Ok(Effect::None);
+        }
+        self.app
+            .show_toast("Checking the AUR packages again…", now());
+        self.draw()?;
+        let lock = self.review.git_lock.clone();
+        let names = pkgs.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            prebuild_job(&lock, &scratch, &pins, &approved, &names)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("The check before building failed: {e}")));
+        self.app.toast = None;
+        if let Err(msg) = check {
+            self.app.show_toast(msg, now());
+            return Ok(Effect::None);
+        }
+        let args = runner::paru_args(&pkgs, true);
+        self.suspend();
+        println!("Running \"paru {}\"…\n", args.join(" "));
+        let status = tokio::process::Command::new("paru")
+            .args(&args)
+            .kill_on_drop(false)
+            .status()
+            .await;
+        match &status {
+            Ok(s) if s.success() => {}
+            Ok(s) => println!("\n\"paru\" did not finish successfully ({s})."),
+            Err(e) => println!("\nCouldn't run paru: {e}"),
+        }
+        wait_for_enter().await;
+        self.resume()?;
+        self.handoff_recheck = true;
+        self.start_foreign_check();
+        Ok(Effect::PostScan)
     }
 
     /// Leaves the current check's temp dir on disk (a sync thread may still use it).
@@ -852,11 +1288,19 @@ impl Tui {
                     self.send(req).await;
                     Effect::None
                 }
-                // The AUR and flatpak stages are wired in Task 8.
-                Effect::StartUpgrade { ignore, .. } => self.start_upgrade(ignore).await?,
+                Effect::StartUpgrade {
+                    ignore,
+                    aur,
+                    flatpak,
+                } => self.start_upgrade(ignore, &aur, &flatpak).await?,
                 Effect::RunFallback => self.run_fallback().await?,
-                // Wired in Task 8.
-                Effect::PrepareReview { .. } | Effect::RunParuInteractive { .. } => Effect::None,
+                Effect::PrepareReview { generation, names } => {
+                    self.prepare_review(generation, names);
+                    Effect::None
+                }
+                Effect::RunParuInteractive { pkgs, pins } => {
+                    self.run_paru_interactive(pkgs, pins).await?
+                }
                 Effect::RecordSuccess => {
                     let today = chrono::Local::now().date_naive();
                     if let Screen::Done(done) = &mut self.app.screen {
@@ -941,6 +1385,22 @@ impl Tui {
         Ok(matches!(auth, Ok(Ok(true))))
     }
 
+    /// Makes sure sudo runs without a password (paru's own sudo calls), authenticating
+    /// in the terminal first if it wants one. False if that was refused.
+    async fn sudo_session(&mut self, why: &str) -> Result<bool> {
+        let r = launch_authenticated(
+            async || {
+                tokio::task::spawn_blocking(client::sudo_ready)
+                    .await
+                    .unwrap_or(false)
+            },
+            async || self.reauthenticate(why).await,
+            async || Ok::<(), std::convert::Infallible>(()),
+        )
+        .await?;
+        Ok(r.is_ok())
+    }
+
     /// Starts the helper, authenticating first if sudo wants a password (`why` is
     /// printed then). The inner error is why it didn't start.
     async fn launch_helper(&mut self, why: &str) -> Result<Result<HelperClient, LaunchError>> {
@@ -1017,11 +1477,25 @@ impl Tui {
         Ok(Effect::PostScan)
     }
 
-    async fn start_upgrade(&mut self, ignore: Vec<String>) -> Result<Effect> {
+    /// Starts a run: the repo stage through the helper when it has updates. The AUR and
+    /// flatpak stages follow from the main loop ([`Tui::advance`]).
+    async fn start_upgrade(
+        &mut self,
+        ignore: Vec<String>,
+        aur: &[String],
+        flatpak: &[String],
+    ) -> Result<Effect> {
         // The post-update summary's orphan baseline must predate the transaction.
         self.orphan_baseline().await;
+        let plan = stages::stages(self.app.repo_count(), aur, flatpak);
+        self.foreign_run = plan.iter().any(|s| *s != RunStage::Repo);
         self.app.begin_run();
         self.draw()?;
+        if !plan.contains(&RunStage::Repo) {
+            // No repo stage: no helper, no sudo for it.
+            self.ignored = self.app.pending_held();
+            return Ok(Effect::None);
+        }
         // Asks for the password only if sudo wants one. Refused authentication goes back
         // to the list; only other failures offer the fallback.
         match self
@@ -1034,13 +1508,18 @@ impl Tui {
                 self.client = Some(c);
                 self.send(Request::SysUpgrade { ignore }).await;
             }
-            Err(err) => upgrade_launch_failed(&mut self.app, err),
+            Err(err) => {
+                self.foreign_run = false;
+                upgrade_launch_failed(&mut self.app, err);
+            }
         }
         Ok(Effect::None)
     }
 
     async fn run_fallback(&mut self) -> Result<Effect> {
         let args = fallback_args(&self.app.ignore_list());
+        // The fallback is pacman only: no AUR or flatpak stages.
+        self.foreign_run = false;
         self.orphan_baseline().await;
         self.suspend();
         println!("Running \"sudo {}\"…\n", args.join(" "));
@@ -1620,6 +2099,87 @@ mod tests {
         let after: BTreeSet<String> = ["a".to_string()].into();
         assert_eq!(orphan_baseline_or(None, &after), after);
         assert!(orphan_baseline_or(Some(BTreeSet::new()), &after).is_empty());
+    }
+
+    #[test]
+    fn verify_failure_skips_aur_without_handoff() {
+        use nichy_tui::run_state::RunState;
+        let changed =
+            "aa changed on the AUR after you reviewed it. Review it again before building.";
+        let mut app = App::new(
+            Theme::detect(ThemeChoice::Dark, &|_| None),
+            Holds::default(),
+        );
+        app.screen = Screen::Running(RunState::for_run(
+            false,
+            &s(&["aa"]),
+            &s(&["org.x//stable"]),
+        ));
+        let msg = stages::prebuild_check(
+            || Err(changed.to_string()),
+            || panic!("resolved after a failed verify"),
+            &s(&["aa"]),
+        )
+        .unwrap_err();
+        app.begin_foreign_stage(ForeignStage::Aur);
+        // The AUR stage is refused; the flatpak stage still runs.
+        assert_eq!(
+            app.foreign_stage_failed(ForeignStage::Aur, msg),
+            Effect::None
+        );
+        let Screen::Running(rs) = &app.screen else {
+            panic!()
+        };
+        assert_eq!(rs.pending_foreign(), Some(ForeignStage::Flatpak));
+        app.begin_foreign_stage(ForeignStage::Flatpak);
+        let eff = app.on_stage_line(StageLine::Done {
+            ok: true,
+            code: Some(0),
+        });
+        assert_eq!(eff, Effect::PostScan, "no repo stage: no RecordSuccess");
+        let Screen::Done(d) = &app.screen else {
+            panic!()
+        };
+        // No terminal hand-off: the user must review again.
+        assert_eq!(d.aur_failed, None);
+        assert_eq!(d.post.run_paru, None);
+        assert_eq!(d.aur.as_ref().unwrap().error.as_deref(), Some(changed));
+        // Nothing was built: every AUR entry stays in the tray list.
+        let rows = vec![(
+            post::ForeignUpdate {
+                name: "aa".into(),
+                old: "1".into(),
+                new: "2".into(),
+            },
+            true,
+        )];
+        assert_eq!(
+            stages::aur_remaining(&rows, d.aur.as_ref().unwrap()).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn review_fetches_each_base_once() {
+        let info = |name: &str, base: &str| AurInfo {
+            name: name.into(),
+            base: base.into(),
+            version: "1".into(),
+            desc: None,
+            url: None,
+            depends: vec![],
+            make_depends: vec![],
+            check_depends: vec![],
+            maintainer: None,
+            last_modified: 0,
+        };
+        let bs = BuildSet {
+            targets: vec![info("a", "a"), info("a-lib", "a")],
+            new_deps: vec![info("dep", "dep-base"), info("a2", "a")],
+            needed_by: Default::default(),
+            missing: vec!["gone".into()],
+        };
+        assert_eq!(review_bases(&bs), s(&["a", "dep-base"]));
     }
 
     #[test]
