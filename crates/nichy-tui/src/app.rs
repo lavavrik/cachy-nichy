@@ -15,8 +15,8 @@ use nichy_proto::{Answer, Event, Planned, Question, Request, Stage};
 pub const REMOVE_PKGS_WARNING: &str =
     "Skipping these leaves a partial upgrade, which can break your system.";
 
-/// Shown in the CantStop popup.
-pub const CANT_STOP_MESSAGE: &str = "Can't stop now: packages are being installed. Stopping here could leave the system broken.";
+/// Shown in the CantStop popup; the same text as the helper's refusal log line.
+pub const CANT_STOP_MESSAGE: &str = nichy_proto::CANT_STOP;
 
 #[derive(Debug, Clone)]
 pub enum Screen {
@@ -497,6 +497,15 @@ impl App {
                 self.popup = None;
                 return if ok { Effect::RecordSuccess } else { Effect::None };
             }
+            Event::Log { line, .. } => {
+                if let Screen::Running(rs) = &mut self.screen {
+                    rs.apply(&e);
+                    // The helper refused a Cancel sent before its Install stage reached us.
+                    if line == CANT_STOP_MESSAGE && self.popup.is_none() {
+                        self.popup = Some(Popup::CantStop);
+                    }
+                }
+            }
             _ => {
                 if let Screen::Running(rs) = &mut self.screen {
                     rs.apply(&e);
@@ -531,6 +540,7 @@ mod tests {
     use super::*;
     use crate::theme::{Theme, ThemeChoice};
     use nichy_alpm::PkgInfo;
+    use nichy_proto::LogLevel;
 
     fn key(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
@@ -669,6 +679,27 @@ mod tests {
         assert!(a.popup.is_none());
         assert_eq!(a.handle_key(ch('q')), Effect::None);
         assert!(matches!(a.popup, Some(Popup::CantStop)));
+    }
+
+    #[test]
+    fn helpers_cant_stop_line_opens_the_popup() {
+        // A Cancel sent during the lag before the helper's Install stage is refused
+        // by the helper with this log line.
+        let mut a = running(Stage::Download);
+        let refusal = Event::Log { level: LogLevel::Warning, line: CANT_STOP_MESSAGE.into() };
+        assert_eq!(a.on_event(refusal.clone()), Effect::None);
+        assert!(matches!(a.popup, Some(Popup::CantStop)));
+        let Screen::Running(rs) = &a.screen else { panic!() };
+        assert_eq!(rs.log.back().map(String::as_str), Some(CANT_STOP_MESSAGE));
+        // An open question is not replaced.
+        let mut a = running(Stage::Download);
+        a.on_event(Event::Question { id: 1, q: Question::RemovePkgs { pkgs: vec!["x".into()] } });
+        a.on_event(refusal);
+        assert!(matches!(a.popup, Some(Popup::Question { .. })));
+        // Other lines don't open it.
+        let mut a = running(Stage::Download);
+        a.on_event(Event::Log { level: LogLevel::Warning, line: "something".into() });
+        assert!(a.popup.is_none());
     }
 
     #[test]

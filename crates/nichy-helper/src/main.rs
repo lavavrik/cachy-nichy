@@ -14,11 +14,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nichy_proto::{Event, LogLevel, PROTO_VERSION, Planned, Request, read_line, write_line};
+use nichy_proto::{CANT_STOP, Event, LogLevel, PROTO_VERSION, Planned, Request, read_line, write_line};
 
 pub(crate) const CANCELLED: &str = "Cancelled";
-const CANT_STOP: &str =
-    "Can't stop now: packages are being installed. Stopping here could leave the system broken.";
 
 /// Locks, ignoring poisoning: a panic elsewhere must not stop us reporting `Finished`.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

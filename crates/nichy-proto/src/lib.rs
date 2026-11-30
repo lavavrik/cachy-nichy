@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const PROTO_VERSION: u32 = 1;
 
+/// The helper's Warning log line when it refuses a Cancel because packages are being
+/// installed. The TUI recognises it and shows its Can't stop popup.
+pub const CANT_STOP: &str =
+    "Can't stop now: packages are being installed. Stopping here could leave the system broken.";
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
