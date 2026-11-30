@@ -53,6 +53,8 @@ pub struct RunState {
     pub current: Option<(Op, String, u8)>,
     pub hook: Option<(String, usize, usize)>,
     pub log: VecDeque<String>,
+    /// The post-upgrade service scan; it arrives before `Finished`.
+    pub services: Option<Vec<String>>,
 }
 
 impl RunState {
@@ -70,6 +72,7 @@ impl RunState {
             current: None,
             hook: None,
             log: VecDeque::new(),
+            services: None,
         }
     }
 }
@@ -130,8 +133,9 @@ impl RunState {
                 self.log.push_back(line.clone());
             }
             Event::Hello { .. } | Event::Question { .. } | Event::Finished { .. } => {}
-            // Post-update events are routed by `App::on_event` into `PostState`.
-            Event::Services { .. } | Event::ServiceResult { .. } => {}
+            Event::Services { units } => self.services = Some(units.clone()),
+            // Restart results only come on the Done screen (routed by `App::on_event`).
+            Event::ServiceResult { .. } => {}
         }
     }
 }
@@ -144,13 +148,15 @@ pub fn finish(rs: &RunState, e: &Event, kernels: &BTreeSet<String>) -> DoneState
     };
     let kernel_updated = upgraded.iter().any(|p| kernels.contains(&p.name));
     let skip = rs.log.len().saturating_sub(TAIL_LEN);
+    let mut post = PostState { services: rs.services.clone(), ..Default::default() };
+    post.rebuild_items();
     DoneState {
         ok,
         error,
         upgraded,
         kernel_updated,
         log_tail: rs.log.iter().skip(skip).cloned().collect(),
-        post: PostState::default(),
+        post,
     }
 }
 

@@ -737,6 +737,10 @@ impl App {
                 self.popup = Some(Popup::Question { id, q, sel });
             }
             Event::Services { units } => {
+                // The post-upgrade scan comes before Finished; `finish` carries it over.
+                if let Screen::Running(rs) = &mut self.screen {
+                    rs.apply(&e);
+                }
                 if let Some(p) = self.post_mut() {
                     p.services = Some(units);
                     p.rebuild_items();
@@ -1439,6 +1443,17 @@ mod tests {
         b.handle_key(key(KeyCode::Enter));
         b.on_event(Event::Finished { ok: true, error: None, upgraded: vec![] });
         assert_eq!(post(&b).items[0].1, ItemState::Done("No services needed restarting".into()));
+    }
+
+    #[test]
+    fn services_before_finished_reach_the_summary() {
+        // The helper scans right after the upgrade, before its Finished: still Running.
+        let mut a = running(Stage::Done);
+        a.on_event(Event::Services { units: vec!["cups.service".into()] });
+        a.on_event(Event::Finished { ok: true, error: None, upgraded: vec![] });
+        a.set_post_facts(facts());
+        assert!(post(&a).items.iter().any(|(k, _)| *k == ItemKind::Services), "{:?}", post(&a).items);
+        assert_eq!(post(&a).restartable(), vec!["cups.service".to_string()]);
     }
 
     #[test]

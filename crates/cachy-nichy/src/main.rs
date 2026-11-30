@@ -344,6 +344,20 @@ fn post_scan(conf: &ArchUpdateConf, kernel_updated: bool, before: Option<BTreeSe
     )
 }
 
+/// An event from the background service scan's helper. It is not a post-update
+/// operation: its `Finished` never reaches the app (it would end a running operation).
+fn scan_event(app: &mut App, ev: Event) -> Effect {
+    match ev {
+        Event::Finished { ok: false, error, .. } => {
+            let why = error.unwrap_or_else(|| "the helper failed".into());
+            app.show_toast(format!("Service scan failed: {why}"), std::time::Instant::now());
+            Effect::None
+        }
+        Event::Finished { .. } => Effect::None,
+        ev => app.on_event(ev),
+    }
+}
+
 /// `diff -u <original> <path.pacnew>` as the user, for the pacnew list's diff view.
 async fn load_diff(pacnew: &str) -> String {
     let orig = pacnew.strip_suffix(".pacnew").unwrap_or(pacnew);
@@ -614,15 +628,8 @@ impl Tui {
                     None => self.client = None,
                 },
                 ev = next_helper_event(&mut self.scan_client), if self.scan_client.is_some() => match ev {
-                    // Not a post-update operation: Finished must not reach the app.
-                    Some(Event::Finished { ok: false, error, .. }) => {
-                        let why = error.unwrap_or_else(|| "the helper failed".into());
-                        self.app.show_toast(format!("Service scan failed: {why}"), std::time::Instant::now());
-                        self.dirty = true;
-                    }
-                    Some(Event::Finished { .. }) => {}
                     Some(ev) => {
-                        let eff = self.app.on_event(ev);
+                        let eff = scan_event(&mut self.app, ev);
                         self.apply(eff).await?;
                         self.dirty = true;
                     }
@@ -1288,6 +1295,41 @@ mod tests {
         .await;
         assert_eq!(r, Ok(Err("authentication failed".into())));
         assert_eq!((calls, validates), (1, 1));
+    }
+
+    #[test]
+    fn scan_slot_finished_never_finishes_a_post_op() {
+        use nichy_core::post::CacheDry;
+        use nichy_tui::summary::{ItemKind, ItemState};
+        let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), Holds::default());
+        app.screen = Screen::Done(DoneState { ok: true, ..Default::default() });
+        app.set_post_facts(PostFacts {
+            kernel_reboot: false,
+            hook_installed: true,
+            pacnew: Ok(vec![]),
+            cache: Ok(CacheDry { candidates: 2, bytes: 9 }),
+            new_orphans: vec![],
+        });
+        // The user starts a cache cleanup while the background scan still runs.
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        let eff = app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        assert!(matches!(eff, Effect::HelperOp(Request::CleanCache { .. })));
+        let busy = |a: &App| {
+            let Screen::Done(d) = &a.screen else { panic!() };
+            d.post.items.iter().find(|(k, _)| *k == ItemKind::Cache).map(|(_, s)| s.clone())
+        };
+        let ok = Event::Finished { ok: true, error: None, upgraded: vec![] };
+        assert_eq!(scan_event(&mut app, ok), Effect::None);
+        assert_eq!(app.post_op, Some(ItemKind::Cache));
+        assert_eq!(busy(&app), Some(ItemState::Busy));
+        let failed = Event::Finished { ok: false, error: Some("boom".into()), upgraded: vec![] };
+        assert_eq!(scan_event(&mut app, failed), Effect::None);
+        assert_eq!(app.post_op, Some(ItemKind::Cache));
+        assert_eq!(app.live_toast(std::time::Instant::now()), Some("Service scan failed: boom"));
+        // Its Services list does reach the summary.
+        scan_event(&mut app, Event::Services { units: vec!["cups.service".into()] });
+        let Screen::Done(d) = &app.screen else { panic!() };
+        assert_eq!(d.post.restartable(), vec!["cups.service".to_string()]);
     }
 
     #[test]
