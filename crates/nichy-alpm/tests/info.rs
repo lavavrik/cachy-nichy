@@ -23,3 +23,19 @@ fn kernel_detection() {
 fn libalpm_is_16() {
     assert!(libalpm_version().starts_with("16."));
 }
+#[test]
+fn open_keeps_system_hookdir_and_ignoregroups() {
+    // pacman adds <root>/usr/share/libalpm/hooks/ itself (snap-pac, mkinitcpio, dkms live
+    // there); a handle built from pacman.conf must not lose it.
+    let s = FakeSystem::new();
+    let mut text = std::fs::read_to_string(&s.conf).unwrap();
+    text = text.replacen("[options]\n", "[options]\nIgnoreGroup = gnome\n", 1);
+    std::fs::write(&s.conf, text).unwrap();
+    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    let dirs: Vec<String> = alpm.hookdirs().iter().map(|d| d.to_string()).collect();
+    let sys = format!("{}/usr/share/libalpm/hooks/", s.root.display());
+    let user = format!("{}/hooks/", s.dir.path().display());
+    assert_eq!(dirs, vec![sys, user]);
+    let groups: Vec<String> = alpm.ignoregroups().iter().map(|d| d.to_string()).collect();
+    assert_eq!(groups, vec!["gnome"]);
+}
