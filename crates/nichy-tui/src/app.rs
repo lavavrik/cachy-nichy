@@ -1265,11 +1265,19 @@ impl App {
                             return Effect::None;
                         };
                         let orig = path.strip_suffix(".pacnew").unwrap_or(&path);
-                        if (self.original_probe)(orig) == OriginalKind::Symlink {
-                            self.show_toast(
-                                symlink_refusal(&crate::format::display_safe(orig)),
-                                std::time::Instant::now(),
-                            );
+                        let refusal = match (self.original_probe)(orig) {
+                            OriginalKind::Symlink => {
+                                Some(symlink_refusal(&crate::format::display_safe(orig)))
+                            }
+                            // Nothing to merge with (and nothing to back up).
+                            OriginalKind::Missing => Some(format!(
+                                "{} doesn't exist yet. Press r to put the new version in place.",
+                                crate::format::display_safe(orig)
+                            )),
+                            OriginalKind::File => None,
+                        };
+                        if let Some(msg) = refusal {
+                            self.show_toast(msg, std::time::Instant::now());
                             return Effect::None;
                         }
                         self.popup = None;
@@ -2622,6 +2630,22 @@ mod tests {
                 "{k}"
             );
         }
+    }
+
+    #[test]
+    fn merge_with_a_missing_original_points_to_replace() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        a.original_probe = |_| OriginalKind::Missing;
+        assert_eq!(a.handle_key(ch('m')), Effect::None);
+        assert!(matches!(a.popup, Some(Popup::PacnewList { .. })));
+        assert_eq!(a.post_op, None);
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("/etc/a doesn't exist yet. Press r to put the new version in place.")
+        );
+        // r still offers to put it in place.
+        a.handle_key(ch('r'));
+        assert!(matches!(a.popup, Some(Popup::ConfirmPacnew { .. })));
     }
 
     #[test]
