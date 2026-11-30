@@ -490,7 +490,7 @@ fn pacnew_in(
             match std::fs::symlink_metadata(original) {
                 Ok(m) if m.file_type().is_symlink() => {
                     return Err(format!(
-                        "Refusing to replace {original}: it's a symlink. Use m to merge it with pacdiff."
+                        "Refusing to replace {original}: it's a symlink. Use m to merge it."
                     ));
                 }
                 Ok(_) => {}
@@ -970,7 +970,7 @@ mod tests {
             assert_eq!(
                 pacnew(&sys, &nobk(), &p, PacnewAction::Replace),
                 Err(format!(
-                    "Refusing to replace {original}: it holds your user accounts. Use m to merge it with pacdiff."
+                    "Refusing to replace {original}: it holds your user accounts. Use m to merge it."
                 ))
             );
             // Remove is still allowed: it gets past the checks (and fails here only
@@ -1000,7 +1000,7 @@ mod tests {
         assert_eq!(
             pacnew(&sys, &nobk(), p, PacnewAction::Replace),
             Err(format!(
-                "Refusing to replace {o}: it's a symlink. Use m to merge it with pacdiff."
+                "Refusing to replace {o}: it's a symlink. Use m to merge it."
             ))
         );
         assert!(orig.symlink_metadata().unwrap().file_type().is_symlink());

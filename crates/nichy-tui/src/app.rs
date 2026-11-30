@@ -731,6 +731,13 @@ impl App {
         Effect::None
     }
 
+    fn already_changed_toast(&mut self) {
+        self.show_toast(
+            "This file was already changed; press u to undo it.",
+            std::time::Instant::now(),
+        );
+    }
+
     /// One post-update operation at a time.
     fn busy_toast(&mut self) -> Effect {
         self.show_toast(
@@ -1158,11 +1165,10 @@ impl App {
                             diff: None,
                         });
                     }
-                    KeyCode::Char('d') => {
-                        if let Some(path) = cur {
-                            return Effect::LoadDiff(path);
-                        }
-                    }
+                    KeyCode::Char('d') => match cur {
+                        Some(path) => return Effect::LoadDiff(path),
+                        None => self.already_changed_toast(),
+                    },
                     KeyCode::Char('r') | KeyCode::Char('x') => {
                         if let Some(path) = cur {
                             let orig = path.strip_suffix(".pacnew").unwrap_or(&path);
@@ -1198,11 +1204,14 @@ impl App {
                                 action,
                                 sensitive,
                             });
+                        } else {
+                            self.already_changed_toast();
                         }
                     }
                     KeyCode::Char('m') => {
                         let Some(path) = cur else {
                             self.popup = Some(Popup::PacnewList { sel, diff });
+                            self.already_changed_toast();
                             return Effect::None;
                         };
                         self.popup = None;
@@ -1606,14 +1615,19 @@ impl App {
             }
             _ => {}
         }
-        if merge.is_some()
+        if let Some(path) = merge.as_deref()
             && !ok
-            && let Some(e) = &error
         {
-            toast = Some(format!(
-                "The backup failed, so nothing was merged: {}",
-                crate::format::display_safe(e)
-            ));
+            toast = Some(match &error {
+                Some(e) => format!(
+                    "The backup failed, so nothing was merged: {}",
+                    crate::format::display_safe(e)
+                ),
+                None => format!(
+                    "Couldn't back up {}; nothing was merged.",
+                    crate::format::display_safe(path.strip_suffix(".pacnew").unwrap_or(path))
+                ),
+            });
         }
         if let Some(t) = toast {
             self.show_toast(t, std::time::Instant::now());
@@ -1645,7 +1659,20 @@ impl App {
             p.set_state(kind, st);
         }
         match merge {
-            Some(path) if ok => Effect::RunMerge(path),
+            Some(path) if ok => {
+                if self.pacnew_paths().contains(&path) {
+                    Effect::RunMerge(path)
+                } else {
+                    self.show_toast(
+                        format!(
+                            "{} is no longer pending; nothing to merge.",
+                            crate::format::display_safe(&path)
+                        ),
+                        std::time::Instant::now(),
+                    );
+                    Effect::PostScan
+                }
+            }
             _ => Effect::PostScan,
         }
     }
@@ -2553,6 +2580,46 @@ mod tests {
     }
 
     #[test]
+    fn merge_skipped_when_file_no_longer_pending() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        a.handle_key(ch('m'));
+        let mut f = facts();
+        f.pacnew = Ok(vec![]);
+        a.set_post_facts(f);
+        assert_eq!(a.on_event(fin(true, None)), Effect::PostScan);
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("/etc/a.pacnew is no longer pending; nothing to merge.")
+        );
+    }
+
+    #[test]
+    fn failed_backup_without_error_names_the_file() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        a.handle_key(ch('m'));
+        assert_eq!(a.on_event(fin(false, None)), Effect::PostScan);
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("Couldn't back up /etc/a; nothing was merged.")
+        );
+    }
+
+    #[test]
+    fn keys_on_a_changed_row_explain_themselves() {
+        for k in ['d', 'r', 'x', 'm'] {
+            let mut a = pacnew_app(&[]);
+            post_mut_changed(&mut a, "/etc/a");
+            a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
+            assert_eq!(a.handle_key(ch(k)), Effect::None, "{k}");
+            assert_eq!(
+                a.live_toast(std::time::Instant::now()),
+                Some("This file was already changed; press u to undo it."),
+                "{k}"
+            );
+        }
+    }
+
+    #[test]
     fn failed_backup_does_not_merge() {
         let mut a = pacnew_app(&["/etc/a.pacnew"]);
         a.handle_key(ch('m'));
@@ -3056,7 +3123,7 @@ mod tests {
         assert_eq!(
             a.live_toast(std::time::Instant::now()),
             Some(
-                "Refusing to replace /etc/shadow: it holds your user accounts. Use m to merge it with pacdiff."
+                "Refusing to replace /etc/shadow: it holds your user accounts. Use m to merge it."
             )
         );
         // Delete still asks.

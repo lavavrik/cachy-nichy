@@ -36,8 +36,9 @@ the red icon opens cachy-nichy instead of the chain of y/N prompts.
   suggests `keep yours` when replacing would be risky (a mirrorlist with no active
   servers, a `pacman.conf` that drops repositories, a generated file), and refuses such
   a replace. Before replacing or merging, the original is backed up under
-  `/var/lib/cachy-nichy/backups/`; `u` restores it for files changed this session. Then clean the package cache (keeping arch-update's
-  `KeepOldPackages`/`KeepUninstalledPackages`), new orphans (only reported), and
+  `/var/lib/cachy-nichy/backups/`, and `u` restores it for files changed this session),
+  clean the package cache (keeping arch-update's `KeepOldPackages` and
+  `KeepUninstalledPackages`), new orphans (only reported), and
   installing `kernel-modules-hook`. Nothing runs unless you confirm it. If sudo's
   timestamp has expired by then, cachy-nichy asks for your password once in the terminal.
 
