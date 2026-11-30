@@ -1,0 +1,145 @@
+//! Drives the real helper binary (built on demand with `cargo build -p nichy-helper`
+//! into the same target profile directory as this test) and small shell-script fakes.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Once;
+use std::time::Duration;
+
+use nichy_core::client::{ClientError, HelperClient, Launch};
+use nichy_fixtures::{FakePkg, FakeSystem};
+use nichy_proto::{Event, Request};
+
+fn helper_bin() -> PathBuf {
+    // target/<profile>/deps/client-<hash> -> target/<profile>
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
+    static BUILD: Once = Once::new();
+    BUILD.call_once(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.args(["build", "-p", "nichy-helper"]);
+        if dir.file_name().unwrap() == "release" {
+            cmd.arg("--release");
+        }
+        assert!(cmd.status().unwrap().success(), "building helper failed");
+    });
+    dir.join("cachy-nichy-helper")
+}
+
+fn script(dir: &tempfile::TempDir, body: &str) -> PathBuf {
+    let p = dir.path().join("fake-helper.sh");
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+fn major() -> String {
+    nichy_alpm::libalpm_version().split('.').next().unwrap().to_string()
+}
+
+async fn next(c: &mut HelperClient) -> Option<Event> {
+    tokio::time::timeout(Duration::from_secs(60), c.events.recv())
+        .await
+        .expect("timed out waiting for event")
+}
+
+#[tokio::test]
+async fn client_runs_a_full_upgrade() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("foo", "1.0-1"));
+    s.publish("core", &[FakePkg::new("foo", "2.0-1")]);
+    let mut c = HelperClient::start(
+        Launch::Direct(helper_bin()),
+        &["--config".into(), s.conf.to_string_lossy().into_owned()],
+    )
+    .await
+    .unwrap();
+    c.send(Request::SysUpgrade { ignore: vec![] }).await.unwrap();
+    let mut last = None;
+    while let Some(e) = next(&mut c).await {
+        if matches!(e, Event::Plan { .. }) {
+            c.send(Request::Proceed).await.unwrap();
+        }
+        last = Some(e);
+    }
+    match last {
+        Some(Event::Finished { ok, error, .. }) => assert!(ok, "{error:?}"),
+        other => panic!("expected Finished last, got {other:?}"),
+    }
+    assert!(s.dbpath.join("local/foo-2.0-1").exists());
+    // The helper has exited; sending now errors instead of panicking.
+    // (It may take a moment to actually exit after Finished.)
+    let mut errored = false;
+    for _ in 0..50 {
+        if c.send(Request::Abort).await.is_err() {
+            errored = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(errored, "send never failed after helper exit");
+}
+
+#[tokio::test]
+async fn mismatch_is_reported() {
+    let d = tempfile::tempdir().unwrap();
+    let p = script(
+        &d,
+        "echo '{\"type\":\"hello\",\"proto\":99,\"helper_version\":\"x\",\"libalpm\":\"1.0\"}'; sleep 5",
+    );
+    match HelperClient::start(Launch::Direct(p), &[]).await {
+        Err(ClientError::Mismatch { .. }) => {}
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(_) => panic!("expected mismatch"),
+    }
+}
+
+#[tokio::test]
+async fn spawn_failure_is_reported() {
+    let r = HelperClient::start(Launch::Direct("/nonexistent/helper".into()), &[]).await;
+    assert!(matches!(r, Err(ClientError::Spawn(_))));
+}
+
+#[tokio::test]
+async fn helper_crash_synthesizes_failure() {
+    let d = tempfile::tempdir().unwrap();
+    let p = script(
+        &d,
+        &format!(
+            "echo '{{\"type\":\"hello\",\"proto\":1,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; echo oops >&2; exit 3",
+            major()
+        ),
+    );
+    let mut c = HelperClient::start(Launch::Direct(p), &[]).await.unwrap();
+    let mut evs = vec![];
+    while let Some(e) = next(&mut c).await {
+        evs.push(e);
+    }
+    match evs.last() {
+        Some(Event::Finished { ok: false, error: Some(m), .. }) => {
+            assert!(m.contains("exit status 3"), "{m}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(evs.iter().any(|e| matches!(e, Event::Log { line, .. } if line == "oops")));
+}
+
+#[tokio::test]
+async fn open_stdout_after_exit_does_not_hang() {
+    // A background child inherits stdout and outlives the helper.
+    let d = tempfile::tempdir().unwrap();
+    let p = script(
+        &d,
+        &format!(
+            "echo '{{\"type\":\"hello\",\"proto\":1,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; sleep 20 &\nexit 0",
+            major()
+        ),
+    );
+    let mut c = HelperClient::start(Launch::Direct(p), &[]).await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(10), c.events.recv())
+        .await
+        .expect("hung on open stdout");
+    assert!(matches!(e, Some(Event::Finished { ok: false, .. })));
+    assert!(next(&mut c).await.is_none());
+}

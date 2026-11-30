@@ -9,6 +9,10 @@ version.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 toml.workspace = true
+tokio.workspace = true
+nichy-proto = { path = "../nichy-proto" }
+nichy-alpm = { path = "../nichy-alpm" }
 
 [dev-dependencies]
 tempfile.workspace = true
+nichy-fixtures = { path = "../nichy-fixtures" }
