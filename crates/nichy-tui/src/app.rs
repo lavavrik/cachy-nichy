@@ -534,15 +534,21 @@ impl App {
     }
 
     pub fn handle_key(&mut self, k: KeyEvent) -> Effect {
+        self.handle_key_at(k, std::time::Instant::now())
+    }
+
+    /// [`Self::handle_key`] at `now` (the stop popups check the time since the last
+    /// AUR install line).
+    pub fn handle_key_at(&mut self, k: KeyEvent, now: std::time::Instant) -> Effect {
         let before = popup_id(&self.popup);
-        let e = self.handle_key_inner(k);
+        let e = self.handle_key_inner(k, now);
         if popup_id(&self.popup) != before {
             self.popup_scroll = 0;
         }
         e
     }
 
-    fn handle_key_inner(&mut self, k: KeyEvent) -> Effect {
+    fn handle_key_inner(&mut self, k: KeyEvent, now: std::time::Instant) -> Effect {
         if k.kind == KeyEventKind::Release {
             return Effect::None;
         }
@@ -556,7 +562,7 @@ impl App {
                 }
                 if let Some(fs) = rs.foreign_stage {
                     // pacman may be mid-transaction right after an AUR install line.
-                    self.popup = Some(if rs.installing_recently(std::time::Instant::now()) {
+                    self.popup = Some(if rs.installing_recently(now) {
                         Popup::CantStop
                     } else {
                         Popup::ConfirmStop { stage: fs }
@@ -572,7 +578,7 @@ impl App {
             }
         }
         if self.popup.is_some() {
-            return self.popup_key(k);
+            return self.popup_key(k, now);
         }
         if ctrl_c {
             return Effect::Quit;
@@ -877,7 +883,7 @@ impl App {
         Effect::SaveHolds
     }
 
-    fn popup_key(&mut self, k: KeyEvent) -> Effect {
+    fn popup_key(&mut self, k: KeyEvent, now: std::time::Instant) -> Effect {
         let Some(popup) = self.popup.clone() else {
             return Effect::None;
         };
@@ -1185,6 +1191,13 @@ impl App {
             }
             Popup::ConfirmStop { stage } => {
                 if k.code == KeyCode::Char('y') {
+                    // An AUR install line may have come in since the popup opened.
+                    if let Screen::Running(rs) = &self.screen
+                        && rs.installing_recently(now)
+                    {
+                        self.popup = Some(Popup::CantStop);
+                        return Effect::None;
+                    }
                     self.popup = None;
                     return Effect::StopForeignStage(stage);
                 }
@@ -1348,7 +1361,14 @@ impl App {
         let Screen::Running(rs) = &mut self.screen else {
             return Effect::None;
         };
-        if rs.apply_stage_line(l) {
+        let ended = rs.apply_stage_line(l);
+        // pacman may now be mid-transaction: the open stop question can't be granted.
+        if matches!(self.popup, Some(Popup::ConfirmStop { .. }))
+            && rs.installing_recently(std::time::Instant::now())
+        {
+            self.popup = Some(Popup::CantStop);
+        }
+        if ended {
             return self.finish_run();
         }
         Effect::None
@@ -1777,6 +1797,56 @@ mod tests {
                 stage: ForeignStage::Aur
             })
         ));
+    }
+
+    fn aur_running() -> App {
+        let mut a = running(Stage::Sync);
+        a.screen = Screen::Running(RunState::for_run(false, &["a".to_string()], &[]));
+        a
+    }
+
+    #[test]
+    fn an_install_line_while_asking_to_stop_turns_into_cant_stop() {
+        let mut a = aur_running();
+        a.handle_key(ch('q'));
+        assert!(matches!(
+            a.popup,
+            Some(Popup::ConfirmStop {
+                stage: ForeignStage::Aur
+            })
+        ));
+        a.on_stage_line(StageLine::Aur(
+            nichy_core::post::AurLine::Installing("a".into()),
+            "upgrading a...".into(),
+        ));
+        assert!(matches!(a.popup, Some(Popup::CantStop)), "{:?}", a.popup);
+        assert_eq!(a.handle_key(ch('y')), Effect::None);
+    }
+
+    #[test]
+    fn yes_rechecks_the_install_window_when_pressed() {
+        let mut a = aur_running();
+        a.handle_key(ch('q'));
+        assert!(matches!(a.popup, Some(Popup::ConfirmStop { .. })));
+        // An install line reached the run state after the popup opened.
+        let t0 = std::time::Instant::now();
+        if let Screen::Running(rs) = &mut a.screen {
+            rs.last_install = Some(t0);
+        }
+        assert_eq!(
+            a.handle_key_at(ch('y'), t0 + Duration::from_secs(10)),
+            Effect::None
+        );
+        assert!(matches!(a.popup, Some(Popup::CantStop)), "{:?}", a.popup);
+        // Once the 30 s have passed, yes stops the stage.
+        a.popup = Some(Popup::ConfirmStop {
+            stage: ForeignStage::Aur,
+        });
+        assert_eq!(
+            a.handle_key_at(ch('y'), t0 + Duration::from_secs(31)),
+            Effect::StopForeignStage(ForeignStage::Aur)
+        );
+        assert!(a.popup.is_none());
     }
 
     #[test]
