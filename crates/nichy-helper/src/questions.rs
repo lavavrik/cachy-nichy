@@ -40,7 +40,9 @@ pub fn to_proto(q: &AnyQuestion) -> Question {
     }
 }
 
-/// pacman's own default for each question (the same table the TUI preselects).
+/// The default answer for each question (the same table the TUI preselects). These are
+/// pacman's own defaults except `InstallIgnorepkg`: pacman defaults to Yes there, but a
+/// held package must stay held, so ours is No.
 pub fn default_answer(q: &Question) -> Answer {
     match q {
         Question::InstallIgnorepkg { .. } => Answer::No,
@@ -54,7 +56,7 @@ pub fn default_answer(q: &Question) -> Answer {
 }
 
 /// Writes the answer into libalpm's question. An answer of the wrong shape (a choice for
-/// a yes/no question or the reverse, or an out-of-range choice) gets pacman's default.
+/// a yes/no question or the reverse, or an out-of-range choice) gets [`default_answer`].
 pub fn apply(q: &mut AnyQuestion, a: &Answer) {
     let a = match (to_proto(q), a) {
         (Question::SelectProvider { providers, .. }, Answer::Choice(i)) if *i < providers.len() => {
@@ -84,7 +86,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_match_pacman() {
+    fn defaults_are_pacmans_except_ignorepkg_no() {
         let d = |q| default_answer(&q);
         assert_eq!(
             d(Question::InstallIgnorepkg { pkg: "a".into() }),

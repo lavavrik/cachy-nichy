@@ -11,8 +11,9 @@ the red icon opens cachy-nichy instead of the chain of y/N prompts.
   tray icon's count. Holds live in `~/.config/cachy-nichy/holds.toml`.
 - The update runs through libalpm in a small root helper, with live progress for
   downloads, installs and hooks. Questions (conflicts, replacements, keys) appear as
-  popups with pacman's own defaults. Nothing is installed or removed before you have
-  seen the full list and confirmed it.
+  popups with pacman's own defaults preselected, except installing an ignored package,
+  which defaults to No here (pacman defaults to Yes). Nothing is installed or removed
+  before you have seen the full list and confirmed it.
 - If the helper doesn't match the system (for example after a pacman update changed
   libalpm), cachy-nichy offers to run `sudo pacman -Syu` in the terminal instead. Holds
   still apply there: held packages are passed to `--ignore`.

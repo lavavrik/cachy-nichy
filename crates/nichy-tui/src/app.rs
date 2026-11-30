@@ -82,7 +82,9 @@ pub struct App {
 /// How long a toast stays in the footer.
 pub const TOAST_TTL: std::time::Duration = std::time::Duration::from_secs(4);
 
-/// pacman's default answer for a question, as the initial popup selection.
+/// The default answer for a question, as the initial popup selection (the helper's
+/// `default_answer` table). These are pacman's defaults except `InstallIgnorepkg`, which
+/// pacman defaults to Yes; ours is No, the safer choice for a held package.
 /// For yes/no questions 0 is Yes and 1 is No.
 fn default_sel(q: &Question) -> usize {
     match q {
@@ -613,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn question_defaults_match_pacman() {
+    fn question_defaults_are_pacmans_except_ignorepkg_no() {
         use Answer::*;
         let s = |x: &str| x.to_string();
         let cases: Vec<(Question, Answer)> = vec![
