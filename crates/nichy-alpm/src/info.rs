@@ -1,0 +1,45 @@
+use alpm::{Alpm, PackageReason};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkgInfo {
+    pub name: String,
+    pub version: String,
+    pub desc: String,
+    pub url: Option<String>,
+    pub explicit: bool,
+    pub required_by: Vec<String>,
+    pub optional_for: Vec<String>,
+    pub installed_size: u64,
+    pub is_kernel: bool,
+}
+
+/// True iff some path is `usr/lib/modules/<version>/vmlinuz`.
+pub fn is_kernel(files: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    files.into_iter().any(|f| {
+        f.as_ref()
+            .strip_prefix("usr/lib/modules/")
+            .and_then(|r| r.strip_suffix("/vmlinuz"))
+            .is_some_and(|mid| !mid.is_empty() && !mid.contains('/'))
+    })
+}
+
+pub fn local_info(alpm: &Alpm, name: &str) -> Option<PkgInfo> {
+    let pkg = alpm.localdb().pkg(name).ok()?;
+    let files: Vec<String> = pkg
+        .files()
+        .files()
+        .iter()
+        .map(|f| String::from_utf8_lossy(f.name()).into_owned())
+        .collect();
+    Some(PkgInfo {
+        name: pkg.name().to_string(),
+        version: pkg.version().to_string(),
+        desc: pkg.desc().unwrap_or_default().to_string(),
+        url: pkg.url().map(str::to_string),
+        explicit: pkg.reason() == PackageReason::Explicit,
+        required_by: pkg.required_by().iter().map(str::to_string).collect(),
+        optional_for: pkg.optional_for().iter().map(str::to_string).collect(),
+        installed_size: pkg.isize().max(0) as u64,
+        is_kernel: is_kernel(&files),
+    })
+}
