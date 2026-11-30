@@ -99,11 +99,11 @@ impl RunState {
             }
             Event::DownloadDone { file, ok } => {
                 if *ok {
-                    if let Some(d) = self.downloads.get_mut(file) {
-                        if d.1 > d.0 {
-                            self.speed.record(now, d.1 - d.0);
-                            d.0 = d.1;
-                        }
+                    if let Some(d) = self.downloads.get_mut(file)
+                        && d.1 > d.0
+                    {
+                        self.speed.record(now, d.1 - d.0);
+                        d.0 = d.1;
                     }
                     self.downloaded = self.downloads.values().map(|d| d.0).sum();
                 }

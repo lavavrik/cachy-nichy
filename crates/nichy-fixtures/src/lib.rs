@@ -162,7 +162,7 @@ impl FakeSystem {
             return;
         }
         let mut f = fs::OpenOptions::new().append(true).open(&self.conf).unwrap();
-        write!(f, "{header}Server = {url}\n").unwrap();
+        writeln!(f, "{header}Server = {url}").unwrap();
     }
 }
 
