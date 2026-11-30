@@ -573,7 +573,7 @@ fn restore_in(prefix: &str, backups_root: &Path, original: &str) -> Result<(), S
             "Refusing to restore {original}: its folder is a symlink."
         ));
     }
-    match std::fs::symlink_metadata(path) {
+    let exists = match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
             return Err(format!("Refusing to restore {original}: it's a symlink"));
         }
@@ -582,15 +582,57 @@ fn restore_in(prefix: &str, backups_root: &Path, original: &str) -> Result<(), S
                 "Refusing to restore {original}: it isn't a regular file"
             ));
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(format!("Couldn't restore {original}: {e}")),
-    }
+    };
     let Some(saved) = Backups::latest(backups_root, path) else {
         return Err(format!("No backup of {original} was found."));
     };
-    copy_preserving(&saved, path, Place::Replace, &|_| {})
-        .map_err(|e| format!("Couldn't restore {original} from {}: {e}", saved.display()))
+    // Undoing a Replace: keep the version being replaced (usually the upstream one) as
+    // the .pacnew, so it is pending again and can be merged later.
+    let kept = if exists {
+        keep_as_pacnew(original, &saved)?
+    } else {
+        None
+    };
+    copy_preserving(&saved, path, Place::Replace, &|_| {}).map_err(|e| {
+        // The original is untouched: drop the extra name it was given.
+        if let Some(p) = &kept {
+            let _ = std::fs::remove_file(p);
+        }
+        format!("Couldn't restore {original} from {}: {e}", saved.display())
+    })
+}
+
+/// Before restoring `saved` over `original`: if the current file differs from it, gives
+/// the current file the name `<original>.pacnew` too (hard_link(), so an existing
+/// `.pacnew` is never overwritten; then it is skipped). The restore's rename then takes
+/// the original name away from it, so the current file ends up only at the `.pacnew`.
+/// Returns the `.pacnew` path if it was made.
+fn keep_as_pacnew(original: &str, saved: &Path) -> Result<Option<String>, String> {
+    let read = |p: &Path| {
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)
+            .and_then(|mut f| {
+                let mut b = Vec::new();
+                io::Read::read_to_end(&mut f, &mut b).map(|_| b)
+            })
+            .map_err(|e| format!("Couldn't restore {original}: {e}"))
+    };
+    if read(Path::new(original))? == read(saved)? {
+        return Ok(None);
+    }
+    let pending = format!("{original}.pacnew");
+    match std::fs::hard_link(original, &pending) {
+        Ok(()) => Ok(Some(pending)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(format!(
+            "Couldn't restore {original}: couldn't keep the current version as {pending}: {e}"
+        )),
+    }
 }
 
 /// After installing kernel-modules-hook: enable the unit that removes the old kernel's
@@ -1287,19 +1329,57 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "newer");
         assert_eq!(mode(&orig), 0o600);
         assert_eq!(mtime(&orig), OLD_TIME);
-        // The backups are kept, and no temp file is left behind.
+        // The backups are kept, and no temp file is left behind (the replaced version
+        // is kept as the .pacnew).
         assert!(backup_path(&root, "20261130-110000", &orig).exists());
         assert!(backup_path(&root, "20261130-100000", &orig).exists());
-        let left: Vec<_> = std::fs::read_dir(orig.parent().unwrap())
+        let mut left: Vec<_> = std::fs::read_dir(orig.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(left, vec![std::ffi::OsString::from("a.conf")]);
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                std::ffi::OsString::from("a.conf"),
+                std::ffi::OsString::from("a.conf.pacnew")
+            ]
+        );
+        std::fs::remove_file(dir.path().join("etc/app/a.conf.pacnew")).unwrap();
 
         // A missing original is restored too.
         std::fs::remove_file(&orig).unwrap();
         assert_eq!(restore_in(&prefix, &root, o), Ok(()));
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "newer");
+    }
+
+    #[test]
+    fn restore_keeps_the_replaced_version_as_pacnew() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!("{}/etc/", dir.path().display());
+        let root = dir.path().join("backups");
+        let orig = dir.path().join("etc/a.conf");
+        let pending = dir.path().join("etc/a.conf.pacnew");
+        let o = orig.to_str().unwrap();
+        write_file(&backup_path(&root, STAMP, &orig), "mine", 0o644);
+        write_file(&orig, "upstream", 0o640);
+        assert_eq!(restore_in(&prefix, &root, o), Ok(()));
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "mine");
+        // The upstream version is pending again, as it was.
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), "upstream");
+        assert_eq!(mode(&pending), 0o640);
+
+        // Same content as the backup: nothing to keep.
+        std::fs::remove_file(&pending).unwrap();
+        assert_eq!(restore_in(&prefix, &root, o), Ok(()));
+        assert!(!pending.exists());
+
+        // An existing .pacnew is never overwritten; the restore still happens.
+        write_file(&orig, "upstream", 0o644);
+        write_file(&pending, "newer upstream", 0o644);
+        assert_eq!(restore_in(&prefix, &root, o), Ok(()));
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), "newer upstream");
     }
 
     #[test]
