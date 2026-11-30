@@ -1,6 +1,6 @@
 //! The detail pane for the selected update.
 
-use crate::app::App;
+use crate::app::{App, Row};
 use crate::format::{self, display_safe};
 use crate::theme::Token;
 use ratatui::Frame;
@@ -10,8 +10,11 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 pub(super) fn draw(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
-    let Some(i) = app.selected() else {
-        return;
+    let i = match app.selected_row() {
+        Some(Row::Repo(i)) => i,
+        Some(Row::Aur(i)) => return draw_aur(f, app, i, area),
+        Some(Row::Flatpak(i)) => return draw_flatpak(f, app, i, area),
+        _ => return,
     };
     let u = &app.updates[i];
     let info = &u.info;
@@ -72,6 +75,75 @@ pub(super) fn draw(f: &mut Frame, app: &App, area: Rect) {
             t.style(Token::Warn),
         )));
     }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_aur(f: &mut Frame, app: &App, i: usize, area: Rect) {
+    let t = &app.theme;
+    let Some((u, _)) = app.aur_rows().get(i) else {
+        return;
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(display_safe(&u.name).into_owned(), t.style(Token::Title)),
+        Span::raw(format!(
+            "  {} → {}",
+            display_safe(&u.old),
+            display_safe(&u.new)
+        )),
+    ])];
+    if let Some(info) = app.aur_info.get(&u.name) {
+        lines.push(Line::from(
+            display_safe(info.desc.as_deref().unwrap_or(format::NONE)).into_owned(),
+        ));
+        lines.push(Line::raw(""));
+        let who = match &info.maintainer {
+            Some(m) => format!("maintainer {}", display_safe(m)),
+            None => "orphaned".to_string(),
+        };
+        lines.push(Line::from(format!("From the AUR · {who}")));
+        if let Some(d) = chrono::DateTime::from_timestamp(info.last_modified, 0) {
+            lines.push(Line::from(format!("Last updated {}", d.format("%Y-%m-%d"))));
+        }
+        lines.push(Line::from(format!(
+            "Upstream: {}",
+            display_safe(info.url.as_deref().unwrap_or(format::NONE))
+        )));
+    } else {
+        lines.push(Line::raw(""));
+        lines.push(Line::from("From the AUR"));
+    }
+    if app.holds.held.contains(&u.name) {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "⏸ Held back. Release with h.",
+            t.style(Token::Warn),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_flatpak(f: &mut Frame, app: &App, i: usize, area: Rect) {
+    let t = &app.theme;
+    let Some((u, _)) = app.flatpak_rows().get(i) else {
+        return;
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(display_safe(&u.app).into_owned(), t.style(Token::Title)),
+            Span::raw(format!(
+                "  {} → {}",
+                display_safe(&u.old),
+                display_safe(&u.new)
+            )),
+        ]),
+        Line::raw(""),
+        Line::from(format!(
+            "Branch {} · from {} · {} install",
+            display_safe(&u.branch),
+            display_safe(&u.origin),
+            display_safe(&u.installation)
+        )),
+    ];
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 

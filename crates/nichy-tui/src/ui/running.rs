@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::format::{self, display_safe};
 use crate::progress::ProgressBar;
-use crate::run_state::RunState;
+use crate::run_state::{ForeignStage, RunState, StageProg};
 use crate::theme::Token;
 use nichy_proto::Stage;
 use ratatui::Frame;
@@ -26,33 +26,48 @@ fn step(s: Stage) -> usize {
 
 pub(super) fn draw(f: &mut Frame, app: &App, rs: &RunState, body: Rect, now: Instant, tick: u64) {
     let t = &app.theme;
+    let foreign = rs.foreign_stage;
     let cur = step(rs.stage);
-    let label = if rs.stage == Stage::Prepare {
-        "preparing"
-    } else {
-        STAGES[cur]
+    let label = match foreign {
+        Some(s) => s.step().1,
+        None if rs.stage == Stage::Prepare => "preparing",
+        None if !rs.repo => "starting",
+        None => STAGES[cur],
+    };
+    // The repo stage is over once a foreign stage runs.
+    let cur = if foreign.is_some() { STAGES.len() } else { cur };
+    let (n, of) = match foreign {
+        Some(s) => (s.step().0, 6),
+        None if rs.aur.is_some() || rs.flatpak.is_some() => (cur + 1, 6),
+        None => (cur + 1, 4),
     };
     let stage_h = if app.log_expanded { 0 } else { 3 };
-    let [head, s0, s1, s2, s3, log] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(stage_h),
-        Constraint::Length(stage_h),
-        Constraint::Length(stage_h),
-        Constraint::Length(stage_h),
-        Constraint::Min(0),
-    ])
-    .areas(body);
+    let repo_h = if rs.repo { stage_h } else { 0 };
+    let mut cons = vec![Constraint::Length(1)];
+    cons.extend([Constraint::Length(repo_h); 4]);
+    cons.push(Constraint::Length(if rs.aur.is_some() {
+        stage_h
+    } else {
+        0
+    }));
+    cons.push(Constraint::Length(if rs.flatpak.is_some() {
+        stage_h
+    } else {
+        0
+    }));
+    cons.push(Constraint::Min(0));
+    let areas = Layout::vertical(cons).split(body);
     f.render_widget(
         Paragraph::new(Span::styled(
-            format!(" Updating · step {} of 4: {label}", cur + 1),
+            format!(" Updating · step {n} of {of}: {label}"),
             t.style(Token::Title),
         )),
-        head,
+        areas[0],
     );
-    for (i, area) in [s0, s1, s2, s3]
-        .into_iter()
+    for (i, area) in areas[1..5]
+        .iter()
         .enumerate()
-        .filter(|_| !app.log_expanded)
+        .filter(|_| !app.log_expanded && rs.repo)
     {
         let (ratio, text) = progress_for(rs, i, cur, now);
         let tok = if i < cur {
@@ -64,8 +79,8 @@ pub(super) fn draw(f: &mut Frame, app: &App, rs: &RunState, body: Rect, now: Ins
         };
         let title = format!(" {} {} ", i + 1, STAGES[i]);
         let block = super::pane(t, &title, i == cur).border_style(t.style(tok));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+        let inner = block.inner(*area);
+        f.render_widget(block, *area);
         f.render_widget(
             ProgressBar {
                 ratio,
@@ -76,14 +91,29 @@ pub(super) fn draw(f: &mut Frame, app: &App, rs: &RunState, body: Rect, now: Ins
             inner,
         );
     }
+    if !app.log_expanded {
+        for (s, name, area) in [
+            (ForeignStage::Aur, "AUR", areas[5]),
+            (ForeignStage::Flatpak, "Flatpak", areas[6]),
+        ] {
+            if let Some(p) = rs.prog(s) {
+                foreign_pane(f, app, p, name, foreign == Some(s), area, tick);
+            }
+        }
+    }
+    let log = areas[7];
     let block = super::pane(t, " Log ", false);
     let inner = block.inner(log);
     f.render_widget(block, log);
     let h = inner.height as usize;
     let w = inner.width as usize;
-    let skip = rs.log.len().saturating_sub(h);
-    let lines: Vec<Line> = rs
-        .log
+    // A foreign stage's own output, while it runs.
+    let lines_src: &std::collections::VecDeque<String> = match foreign.and_then(|s| rs.prog(s)) {
+        Some(p) if !p.tail.is_empty() => &p.tail,
+        _ => &rs.log,
+    };
+    let skip = lines_src.len().saturating_sub(h);
+    let lines: Vec<Line> = lines_src
         .iter()
         .skip(skip)
         .map(|l| {
@@ -94,6 +124,71 @@ pub(super) fn draw(f: &mut Frame, app: &App, rs: &RunState, body: Rect, now: Ins
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// One AUR or flatpak stage: `┌ AUR ─ 1/3 ─ building foo`, with ✓ or ✗ when it ended.
+fn foreign_pane(
+    f: &mut Frame,
+    app: &App,
+    p: &StageProg,
+    name: &str,
+    active: bool,
+    area: Rect,
+    tick: u64,
+) {
+    let t = &app.theme;
+    let (done, total) = (p.done.len(), p.total);
+    let status = match (p.ok, &p.current) {
+        (Some(true), _) => "✓".to_string(),
+        (Some(false), _) => format!(
+            "✗ {}",
+            if name == "AUR" {
+                "AUR build failed"
+            } else {
+                "flatpak update failed"
+            }
+        ),
+        (None, Some(c)) => {
+            let verb = if name == "AUR" {
+                "building"
+            } else {
+                "updating"
+            };
+            format!("{verb} {}", display_safe(c))
+        }
+        (None, None) if active => "starting".to_string(),
+        (None, None) => "waiting".to_string(),
+    };
+    let tok = match p.ok {
+        Some(true) => Token::Ok,
+        Some(false) => Token::Err,
+        None if active => Token::Accent,
+        None => Token::Dim,
+    };
+    let title = format!(" {name} ─ {done}/{total} ─ {status} ");
+    let block = super::pane(t, &title, active).border_style(t.style(tok));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let text = match (&p.error, p.ok) {
+        (Some(e), _) => display_safe(e).into_owned(),
+        (None, Some(true)) => "done".to_string(),
+        (None, Some(false)) => "see the log below".to_string(),
+        (None, None) if active => p
+            .current
+            .as_deref()
+            .map_or("starting", |_| "working")
+            .to_string(),
+        (None, None) => "waiting".to_string(),
+    };
+    f.render_widget(
+        ProgressBar {
+            ratio: format::percent(done as u64, Some(total as u64)),
+            label: Some(&format::truncate(&text, inner.width as usize)),
+            theme: t,
+            tick,
+        },
+        inner,
+    );
 }
 
 fn progress_for(rs: &RunState, i: usize, cur: usize, now: Instant) -> (Option<f64>, String) {

@@ -213,7 +213,7 @@ fn popups_render() {
     a.popup = Some(Popup::ConfirmUpdate);
     let t = text(&a, 100, 30);
     assert!(
-        t.contains("Update 2 packages?") && t.contains("(held: mesa)"),
+        t.contains("Update 2 repo packages?") && t.contains("(held: mesa)"),
         "{t}"
     );
     a.popup = Some(Popup::CantStop);
@@ -840,4 +840,459 @@ fn pacnew_diff_scrolls_to_the_end() {
         a.popup,
         Some(Popup::PacnewList { diff: None, .. })
     ));
+}
+
+// ---- AUR and flatpak ----
+
+use nichy_core::aur::{AurInfo, BuildSet, ReviewItem, ReviewKind};
+use nichy_core::post::{FlatpakUpdate, ForeignUpdate};
+use nichy_tui::review::ReviewState;
+
+fn aur_upd(name: &str) -> ForeignUpdate {
+    ForeignUpdate {
+        name: name.into(),
+        old: "1.0-1".into(),
+        new: "1.2-1".into(),
+    }
+}
+
+fn flat_upd(app: &str) -> FlatpakUpdate {
+    FlatpakUpdate {
+        app: app.into(),
+        branch: "stable".into(),
+        origin: "flathub".into(),
+        old: "1.0".into(),
+        new: "1.1".into(),
+        installation: "system".into(),
+    }
+}
+
+fn aur_info(name: &str) -> AurInfo {
+    AurInfo {
+        name: name.into(),
+        base: name.into(),
+        version: "1.2-1".into(),
+        desc: Some(format!("{name} from the aur")),
+        url: Some(format!("https://aur.example/{name}")),
+        depends: vec![],
+        make_depends: vec![],
+        check_depends: vec![],
+        maintainer: Some("alice".into()),
+        // 2024-03-05 00:00:00 UTC
+        last_modified: 1_709_596_800,
+    }
+}
+
+fn foreign_app() -> App {
+    let mut a = sample();
+    a.aur = Some(Ok(vec![
+        (aur_upd("yay-thing"), true),
+        (aur_upd("paru-bin"), false),
+    ]));
+    a.flatpak = Some(Ok(vec![(flat_upd("org.gimp.GIMP"), true)]));
+    a.aur_info.insert("yay-thing".into(), aur_info("yay-thing"));
+    a
+}
+
+#[test]
+fn aur_and_flatpak_sections() {
+    let mut a = foreign_app();
+    let t = text(&a, 120, 30);
+    assert!(t.contains("── AUR (2) ──"), "{t}");
+    assert!(t.contains("── Flatpak (1) ──"), "{t}");
+    assert!(t.contains("[x] yay-thing  1.0-1 → 1.2-1"), "{t}");
+    assert!(t.contains("[ ] paru-bin  1.0-1 → 1.2-1"), "{t}");
+    assert!(t.contains("[x] org.gimp.GIMP (stable)  1.0 → 1.1"), "{t}");
+    // Detail pane of the selected AUR row.
+    a.sel = 4; // 3 repo + AUR header, then the first AUR row
+    let t = text(&a, 120, 30);
+    assert!(t.contains("yay-thing  1.0-1 → 1.2-1"), "{t}");
+    assert!(t.contains("yay-thing from the aur"), "{t}");
+    assert!(t.contains("From the AUR · maintainer alice"), "{t}");
+    assert!(t.contains("Last updated 2024-03-05"), "{t}");
+    assert!(t.contains("Upstream: https://aur.example/yay-thing"), "{t}");
+    // Detail pane of the flatpak row.
+    a.sel = 7;
+    let t = text(&a, 120, 30);
+    assert!(t.contains("org.gimp.GIMP  1.0 → 1.1"), "{t}");
+    assert!(
+        t.contains("Branch stable · from flathub · system install"),
+        "{t}"
+    );
+}
+
+#[test]
+fn orphaned_and_held_aur_rows() {
+    let mut a = foreign_app();
+    a.holds.held.insert("paru-bin".into());
+    let mut info = aur_info("yay-thing");
+    info.maintainer = None;
+    a.aur_info.insert("yay-thing".into(), info);
+    a.sel = 4;
+    let t = text(&a, 120, 30);
+    assert!(t.contains("⏸ paru-bin  1.0-1 → 1.2-1"), "{t}");
+    assert!(t.contains("From the AUR · orphaned"), "{t}");
+}
+
+#[test]
+fn check_error_in_header() {
+    let mut a = sample();
+    a.aur = Some(Err("paru exploded".into()));
+    a.flatpak = Some(Err("timed out after 60s".into()));
+    let t = text(&a, 120, 30);
+    assert!(t.contains("── AUR (0) ──"), "{t}");
+    assert!(
+        t.contains("Couldn't check AUR updates: paru exploded"),
+        "{t}"
+    );
+    assert!(
+        t.contains("Couldn't check flatpak updates: timed out after 60s"),
+        "{t}"
+    );
+    // Repo rows still work.
+    assert!(t.contains("★ linux-cachyos"), "{t}");
+}
+
+fn review_item(base: &str, kind: ReviewKind, files: &[(&str, &str)]) -> ReviewItem {
+    ReviewItem {
+        base: base.into(),
+        commit: "abc123".into(),
+        kind,
+        files: files
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect(),
+        warning: None,
+    }
+}
+
+fn review_app() -> App {
+    let mut a = foreign_app();
+    let mut r = ReviewState::new();
+    let mut bs = BuildSet {
+        targets: vec![aur_info("yay-thing")],
+        new_deps: vec![aur_info("libdep")],
+        needed_by: Default::default(),
+        missing: vec![],
+    };
+    bs.needed_by
+        .insert("libdep".into(), vec!["yay-thing".into()]);
+    r.set_build_set(bs);
+    a.screen = Screen::Review(r);
+    a
+}
+
+fn review_mut(a: &mut App) -> &mut ReviewState {
+    match &mut a.screen {
+        Screen::Review(r) => r,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn review_screen_diff_colours_and_footer() {
+    let mut a = review_app();
+    {
+        let r = review_mut(&mut a);
+        r.set_item(
+            "yay-thing",
+            Ok(review_item(
+                "yay-thing",
+                ReviewKind::Diff,
+                &[("diff", "@@ -1 +1 @@\n-old line\n+new line\n context")],
+            )),
+        );
+        r.set_item(
+            "libdep",
+            Ok(review_item(
+                "libdep",
+                ReviewKind::Full,
+                &[("PKGBUILD", "x")],
+            )),
+        );
+        r.approve(1).unwrap();
+        r.drop_pkg(0);
+    }
+    let t = text(&a, 100, 24);
+    assert!(t.contains(" Review AUR build files "), "{t}");
+    assert!(t.contains("[✗] yay-thing"), "{t}");
+    assert!(t.contains("[✓] libdep"), "{t}");
+    assert!(t.contains("+new line"), "{t}");
+    assert!(
+        t.contains("a approve  x drop  A approve all  tab next file  enter build  esc back"),
+        "{t}"
+    );
+    // Colours: `+` lines Ok, `-` lines Err.
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| draw_at(f, &a, SystemTime::now(), Instant::now(), 0))
+        .unwrap();
+    let buf = term.backend().buffer().clone();
+    let row_of = |needle: &str| {
+        (0..24u16)
+            .find(|&y| {
+                (0..100u16)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+            .unwrap()
+    };
+    let col_of = |y: u16, needle: &str| {
+        let line: Vec<String> = (0..100u16)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect();
+        (0..100usize)
+            .find(|&x| line[x..].concat().starts_with(needle))
+            .unwrap() as u16
+    };
+    let (ym, yp) = (row_of("-old line"), row_of("+new line"));
+    let fg = |y, n: &str| buf[(col_of(y, n), y)].fg;
+    assert_eq!(
+        fg(yp, "+new line"),
+        a.theme.style(nichy_tui::theme::Token::Ok).fg.unwrap()
+    );
+    assert_eq!(
+        fg(ym, "-old line"),
+        a.theme.style(nichy_tui::theme::Token::Err).fg.unwrap()
+    );
+}
+
+#[test]
+fn review_shows_dependency_note() {
+    let a = review_app();
+    let t = text(&a, 100, 24);
+    assert!(t.contains("libdep (new dependency of yay-thing)"), "{t}");
+    assert!(t.contains("Fetching build files…"), "{t}");
+}
+
+#[test]
+fn review_fetch_error_and_unneeded_approved_dep() {
+    let mut a = review_app();
+    {
+        let r = review_mut(&mut a);
+        r.set_item("yay-thing", Err("network down".into()));
+        r.set_item(
+            "libdep",
+            Ok(review_item(
+                "libdep",
+                ReviewKind::Full,
+                &[("PKGBUILD", "pkgname=libdep")],
+            )),
+        );
+        r.approve(1).unwrap();
+        r.drop_pkg(0);
+        // drop_pkg(0) cascades only to dependents; libdep stays approved.
+    }
+    let t = text(&a, 120, 24);
+    assert!(
+        t.contains("(approved, but nothing that needs it is being built)"),
+        "{t}"
+    );
+    review_mut(&mut a).sel = 0;
+    let t = text(&a, 120, 24);
+    assert!(
+        t.contains("Couldn't fetch build files: network down"),
+        "{t}"
+    );
+}
+
+#[test]
+fn review_warning_and_file_tabs() {
+    let mut a = review_app();
+    {
+        let r = review_mut(&mut a);
+        let mut it = review_item(
+            "yay-thing",
+            ReviewKind::Full,
+            &[
+                ("PKGBUILD", "pkgname=yay-thing"),
+                ("foo.install", "post_install() {}"),
+            ],
+        );
+        it.warning = Some("This repo has a .gitattributes that changes checkout.".into());
+        r.set_item("yay-thing", Ok(it));
+        r.file_idx = 1;
+    }
+    let t = text(&a, 120, 24);
+    assert!(t.contains("This repo has a .gitattributes"), "{t}");
+    assert!(t.contains("PKGBUILD"), "{t}");
+    assert!(t.contains("post_install() {}"), "{t}");
+    assert!(!t.contains("pkgname=yay-thing"), "{t}");
+}
+
+#[test]
+fn review_text_is_sanitised() {
+    let mut a = review_app();
+    {
+        let r = review_mut(&mut a);
+        let mut it = review_item(
+            "yay-thing",
+            ReviewKind::Diff,
+            &[("di\x1bff", "+evil \x1b[2J here\x07\n-gone\x1b[31m")],
+        );
+        it.warning = Some("warn\x1b[2J".into());
+        r.set_item("yay-thing", Ok(it));
+    }
+    a.aur_info.get_mut("yay-thing").unwrap().desc = Some("d\x1b[2Jesc".into());
+    let t = text(&a, 100, 24);
+    assert!(t.contains("evil"), "{t}");
+    assert!(!t.contains('\x1b') && !t.contains('\x07'), "{t:?}");
+}
+
+#[test]
+fn aur_detail_text_is_sanitised() {
+    let mut a = foreign_app();
+    let mut info = aur_info("yay-thing");
+    info.desc = Some("d\x1b[2Jesc\x07".into());
+    info.maintainer = Some("m\x1b[31m".into());
+    info.url = Some("u\x1b[0m".into());
+    a.aur_info.insert("yay-thing".into(), info);
+    a.sel = 4;
+    let t = text(&a, 120, 30);
+    assert!(t.contains("d [2Jesc"), "{t}");
+    assert!(t.contains("maintainer m [31m"), "{t}");
+    assert!(!t.contains('\x1b') && !t.contains('\x07'), "{t:?}");
+}
+
+#[test]
+fn review_long_lines_wrap_not_hide() {
+    let mut a = review_app();
+    let long = format!("{}TAILMARK", "x".repeat(76));
+    review_mut(&mut a).set_item(
+        "yay-thing",
+        Ok(review_item(
+            "yay-thing",
+            ReviewKind::Full,
+            &[("PKGBUILD", &long)],
+        )),
+    );
+    let t = text(&a, 80, 24);
+    assert!(t.contains("TAILMARK"), "{t}");
+}
+
+#[test]
+fn running_shows_aur_and_flatpak_rows() {
+    let mut a = foreign_app();
+    let mut rs = RunState::for_run(
+        false,
+        &["a".to_string(), "b".to_string()],
+        &["x//y".to_string()],
+    );
+    {
+        let p = rs.aur.as_mut().unwrap();
+        p.done.push("a".into());
+        p.current = Some("b".into());
+        p.tail.push_back("building b\x1b[2J".into());
+    }
+    a.screen = Screen::Running(rs);
+    let t = text(&a, 100, 30);
+    assert!(t.contains("AUR ─ 1/2 ─ building b"), "{t}");
+    assert!(t.contains("Flatpak ─ 0/1"), "{t}");
+    assert!(t.contains("building b"), "{t}");
+    assert!(!t.contains('\x1b'), "{t:?}");
+    assert!(t.contains("step 5 of 6: building AUR packages"), "{t}");
+    // Finished stages get a mark.
+    if let Screen::Running(rs) = &mut a.screen {
+        rs.aur.as_mut().unwrap().ok = Some(false);
+        rs.aur.as_mut().unwrap().current = None;
+        rs.flatpak.as_mut().unwrap().ok = Some(true);
+        rs.flatpak.as_mut().unwrap().done.push("x".into());
+    }
+    let t = text(&a, 100, 30);
+    assert!(t.contains("✗"), "{t}");
+    assert!(t.contains("✓"), "{t}");
+}
+
+#[test]
+fn repo_only_run_has_no_foreign_rows() {
+    let mut a = sample();
+    a.screen = Screen::Running(RunState::new());
+    let t = text(&a, 100, 30);
+    assert!(!t.contains("AUR ─") && !t.contains("Flatpak ─"), "{t}");
+    assert!(t.contains("of 4"), "{t}");
+}
+
+#[test]
+fn run_paru_item() {
+    let mut a = sample();
+    let mut post = PostState {
+        run_paru: Some(vec!["foo".into(), "bar".into()]),
+        ..Default::default()
+    };
+    post.rebuild_items();
+    a.screen = Screen::Done(DoneState {
+        ok: true,
+        post,
+        ..Default::default()
+    });
+    let t = text(&a, 100, 24);
+    assert!(
+        t.contains("▶ Run paru in the terminal to finish foo bar"),
+        "{t}"
+    );
+}
+
+#[test]
+fn confirm_popup_names_every_source() {
+    let mut a = foreign_app();
+    a.popup = Some(Popup::ConfirmUpdate);
+    let t = text(&a, 100, 24);
+    assert!(
+        t.contains("Update 2 repo packages, 1 AUR, 1 flatpak?"),
+        "{t}"
+    );
+}
+
+#[test]
+fn cant_stop_text_follows_the_stage() {
+    let mut rs = RunState::for_run(false, &["a".to_string()], &["x//y".to_string()]);
+    assert_eq!(
+        rs.cant_stop_text(),
+        "Can't stop now: AUR packages are being built. Wait for this step to finish."
+    );
+    rs.foreign_stage = Some(nichy_tui::run_state::ForeignStage::Flatpak);
+    assert_eq!(
+        rs.cant_stop_text(),
+        "Can't stop now: flatpaks are being updated. Wait for this step to finish."
+    );
+    rs.foreign_stage = None;
+    assert_eq!(rs.cant_stop_text(), CANT_STOP_MESSAGE);
+
+    let mut a = foreign_app();
+    let mut rs = RunState::for_run(false, &["a".to_string()], &[]);
+    rs.stage = Stage::Done;
+    a.screen = Screen::Running(rs);
+    a.popup = Some(Popup::CantStop);
+    let t = text(&a, 100, 24);
+    assert!(t.contains("AUR packages are being built"), "{t}");
+    assert!(!t.contains(CANT_STOP_MESSAGE), "{t}");
+}
+
+#[test]
+fn renders_small() {
+    let mut a = foreign_app();
+    for sel in [0, 3, 4, 7] {
+        a.sel = sel;
+        let _ = render(&a, 20, 5);
+        let _ = render(&a, 1, 1);
+        let _ = render(&a, 60, 12);
+    }
+    let mut r = review_app();
+    review_mut(&mut r).set_item(
+        "yay-thing",
+        Ok(review_item(
+            "yay-thing",
+            ReviewKind::Full,
+            &[("PKGBUILD", "a\nb\nc")],
+        )),
+    );
+    for (w, h) in [(20, 5), (1, 1), (60, 12), (30, 8), (120, 40)] {
+        let _ = render(&r, w, h);
+    }
+    let mut rs = RunState::for_run(true, &["a".to_string()], &["x//y".to_string()]);
+    rs.aur.as_mut().unwrap().current = Some("a".into());
+    a.screen = Screen::Running(rs);
+    for (w, h) in [(20, 5), (1, 1), (60, 12), (100, 40)] {
+        let _ = render(&a, w, h);
+    }
 }

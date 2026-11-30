@@ -74,7 +74,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("?", "help"),
             ("q", "quit"),
         ],
-        Screen::Running(rs) if rs.stage >= Stage::Install => {
+        Screen::Running(rs) if rs.stage >= Stage::Install || rs.foreign_stage.is_some() => {
             vec![("l", "log"), ("q", "can't stop now")]
         }
         Screen::Running(_) => vec![("l", "log"), ("q", "cancel")],
@@ -87,7 +87,14 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ]
         }
         Screen::Done(_) => vec![("l", "log"), ("q", "quit")],
-        Screen::Review(_) => vec![],
+        Screen::Review(_) => vec![
+            ("a", "approve"),
+            ("x", "drop"),
+            ("A", "approve all"),
+            ("tab", "next file"),
+            ("enter", "build"),
+            ("esc", "back"),
+        ],
     }
 }
 

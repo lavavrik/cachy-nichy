@@ -12,7 +12,16 @@ use unicode_width::UnicodeWidthStr;
 
 pub(super) fn draw(f: &mut Frame, app: &App, body: Rect) {
     let t = &app.theme;
-    if app.updates.is_empty() {
+    let foreign_empty = |r: Option<&Result<usize, ()>>| r.is_none_or(|r| matches!(r, Ok(0)));
+    let aur_n = app
+        .aur
+        .as_ref()
+        .map(|r| r.as_ref().map(Vec::len).map_err(|_| ()));
+    let flat_n = app
+        .flatpak
+        .as_ref()
+        .map(|r| r.as_ref().map(Vec::len).map_err(|_| ()));
+    if app.updates.is_empty() && foreign_empty(aur_n.as_ref()) && foreign_empty(flat_n.as_ref()) {
         super::centered_msg(
             f,
             app,
@@ -72,10 +81,93 @@ fn draw_rows(f: &mut Frame, app: &App, area: Rect) {
     let vis = app.visible();
     let mut lines: Vec<Line> = Vec::with_capacity(vis.len() + 4);
     let (mut sel_start, mut sel_end) = (0usize, 0usize);
+    let sel_line = |selected: bool, s: String, tok: Token| {
+        if selected {
+            let pad = w.saturating_sub(s.width());
+            Line::from(Span::styled(s + &" ".repeat(pad), t.style(Token::Selected)))
+        } else {
+            Line::from(Span::styled(s, t.style(tok)))
+        }
+    };
     for (pos, row) in vis.iter().enumerate() {
-        // AUR and flatpak rows are drawn in Task 7.
-        let Row::Repo(i) = *row else {
-            continue;
+        let selected = pos == app.sel;
+        let i = match *row {
+            Row::Repo(i) => i,
+            Row::AurHeader | Row::FlatpakHeader => {
+                let (name, n, err, what) = if *row == Row::AurHeader {
+                    (
+                        "AUR",
+                        app.aur_rows().len(),
+                        app.aur.as_ref().and_then(|r| r.as_ref().err()),
+                        "AUR",
+                    )
+                } else {
+                    (
+                        "Flatpak",
+                        app.flatpak_rows().len(),
+                        app.flatpak.as_ref().and_then(|r| r.as_ref().err()),
+                        "flatpak",
+                    )
+                };
+                if pos > 0 {
+                    lines.push(Line::raw(""));
+                }
+                lines.push(Line::from(Span::styled(
+                    format::truncate(&format!("── {name} ({n}) ──"), w),
+                    t.style(Token::Title),
+                )));
+                if let Some(e) = err {
+                    lines.push(Line::from(Span::styled(
+                        format::truncate(
+                            &format!(
+                                " Couldn't check {what} updates: {}",
+                                format::display_safe(e)
+                            ),
+                            w,
+                        ),
+                        t.style(Token::Err),
+                    )));
+                }
+                continue;
+            }
+            Row::Aur(i) => {
+                let (u, picked) = &app.aur_rows()[i];
+                let held = app.holds.held.contains(&u.name);
+                let mark = if held {
+                    "⏸".to_string()
+                } else if *picked {
+                    "[x]".to_string()
+                } else {
+                    "[ ]".to_string()
+                };
+                let text = foreign_row(&mark, &u.name, "", &u.old, &u.new, w);
+                if selected {
+                    sel_start = lines.len();
+                }
+                lines.push(sel_line(
+                    selected,
+                    text,
+                    if held { Token::Dim } else { Token::Text },
+                ));
+                if selected {
+                    sel_end = lines.len();
+                }
+                continue;
+            }
+            Row::Flatpak(i) => {
+                let (u, picked) = &app.flatpak_rows()[i];
+                let mark = if *picked { "[x]" } else { "[ ]" };
+                let text =
+                    foreign_row(mark, &u.app, &format!(" ({})", u.branch), &u.old, &u.new, w);
+                if selected {
+                    sel_start = lines.len();
+                }
+                lines.push(sel_line(selected, text, Token::Text));
+                if selected {
+                    sel_end = lines.len();
+                }
+                continue;
+            }
         };
         let u = &app.updates[i];
         let marker = if u.held {
@@ -93,22 +185,14 @@ fn draw_rows(f: &mut Frame, app: &App, area: Rect) {
         let name_w = w.saturating_sub(2 + 2 + vers.width()).max(1);
         let name = format::truncate(&format::display_safe(&u.name), name_w);
         let text = format::truncate(&format!("{marker} {name}  {vers}"), w);
-        let selected = pos == app.sel;
         if selected {
             sel_start = lines.len();
         }
         let tok = if u.held { Token::Dim } else { Token::Text };
-        let mk = |s: String, tok: Token| {
-            if selected {
-                let pad = w.saturating_sub(s.width());
-                Line::from(Span::styled(s + &" ".repeat(pad), t.style(Token::Selected)))
-            } else {
-                Line::from(Span::styled(s, t.style(tok)))
-            }
-        };
-        lines.push(mk(text, tok));
+        lines.push(sel_line(selected, text, tok));
         if u.info.is_kernel {
-            lines.push(mk(
+            lines.push(sel_line(
+                selected,
                 format::truncate("  ⚠ kernel: reboot after", w),
                 Token::Warn,
             ));
@@ -130,4 +214,16 @@ fn draw_rows(f: &mut Frame, app: &App, area: Rect) {
         .take(area.height as usize)
         .collect();
     f.render_widget(Paragraph::new(shown), area);
+}
+
+/// `[x] name (branch)  old → new`, with the name shortened to fit `w` columns.
+fn foreign_row(mark: &str, name: &str, suffix: &str, old: &str, new: &str, w: usize) -> String {
+    let vers = format!(
+        "{} → {}",
+        format::display_safe(old),
+        format::display_safe(new)
+    );
+    let fixed = mark.width() + 1 + 2 + vers.width() + suffix.width();
+    let name = format::truncate(&format::display_safe(name), w.saturating_sub(fixed).max(1));
+    format::truncate(&format!("{mark} {name}{suffix}  {vers}"), w)
 }

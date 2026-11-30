@@ -308,14 +308,14 @@ impl App {
         self.fix_sel();
     }
 
-    fn aur_rows(&self) -> &[(ForeignUpdate, bool)] {
+    pub fn aur_rows(&self) -> &[(ForeignUpdate, bool)] {
         match &self.aur {
             Some(Ok(v)) => v,
             _ => &[],
         }
     }
 
-    fn flatpak_rows(&self) -> &[(FlatpakUpdate, bool)] {
+    pub fn flatpak_rows(&self) -> &[(FlatpakUpdate, bool)] {
         match &self.flatpak {
             Some(Ok(v)) => v,
             _ => &[],
@@ -546,7 +546,7 @@ impl App {
                 if self.popup.is_some() && !matches!(self.popup, Some(Popup::CantStop)) {
                     return Effect::None;
                 }
-                return if stage >= Stage::Install {
+                return if stage >= Stage::Install || rs.foreign_stage.is_some() {
                     self.popup = Some(Popup::CantStop);
                     Effect::None
                 } else {
@@ -1655,6 +1655,14 @@ mod tests {
         assert!(matches!(a.popup, Some(Popup::CantStop)));
         a.handle_key(key(KeyCode::Enter));
         assert!(a.popup.is_none());
+        assert_eq!(a.handle_key(ch('q')), Effect::None);
+        assert!(matches!(a.popup, Some(Popup::CantStop)));
+    }
+
+    #[test]
+    fn quit_during_a_foreign_stage_cannot_stop() {
+        let mut a = running(Stage::Sync);
+        a.screen = Screen::Running(RunState::for_run(false, &["a".to_string()], &[]));
         assert_eq!(a.handle_key(ch('q')), Effect::None);
         assert!(matches!(a.popup, Some(Popup::CantStop)));
     }

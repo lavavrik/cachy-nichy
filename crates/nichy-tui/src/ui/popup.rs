@@ -1,6 +1,6 @@
 //! Centered popups.
 
-use crate::app::{App, CANT_STOP_MESSAGE, Popup, REMOVE_PKGS_WARNING};
+use crate::app::{App, CANT_STOP_MESSAGE, Popup, REMOVE_PKGS_WARNING, Screen};
 use crate::format::{self, display_safe};
 use crate::theme::Token;
 use nichy_proto::{PacnewAction, Planned, Question};
@@ -21,16 +21,19 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
     let mut focus: Option<usize> = None;
     let (title, lines): (String, Vec<Line>) = match p {
         Popup::ConfirmUpdate => {
-            let held: Vec<&str> = app
+            let mut held: Vec<&str> = app
                 .updates
                 .iter()
                 .filter(|u| u.held)
                 .map(|u| u.name.as_str())
                 .collect();
-            let mut l = vec![Line::from(format!(
-                "Update {} packages?",
-                app.updates.len().saturating_sub(held.len())
-            ))];
+            held.extend(
+                app.aur_rows()
+                    .iter()
+                    .filter(|(u, _)| app.holds.held.contains(&u.name))
+                    .map(|(u, _)| u.name.as_str()),
+            );
+            let mut l = vec![Line::from(app.confirm_text())];
             if !held.is_empty() {
                 l.push(dim(format!("(held: {})", display_safe(&held.join(", ")))));
             }
@@ -69,7 +72,13 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             remove,
             download_total,
         } => plan(app, install, remove, *download_total),
-        Popup::CantStop => (" Can't stop ".into(), vec![Line::from(CANT_STOP_MESSAGE)]),
+        Popup::CantStop => {
+            let msg = match &app.screen {
+                Screen::Running(rs) => rs.cant_stop_text(),
+                _ => CANT_STOP_MESSAGE.to_string(),
+            };
+            (" Can't stop ".into(), vec![Line::from(msg)])
+        }
         Popup::Fallback { reason } => (
             " Fallback ".into(),
             vec![

@@ -69,7 +69,7 @@ fn item_text(post: &PostState, kind: ItemKind) -> String {
 
 /// Greedy word wrap to `w` columns; words wider than a row are split. Continuation rows are
 /// indented two columns past the text's own indent.
-fn wrap(text: &str, w: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, w: usize) -> Vec<String> {
     let w = w.max(1);
     let indent = text
         .chars()

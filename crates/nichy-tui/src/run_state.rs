@@ -166,6 +166,19 @@ impl RunState {
         rs
     }
 
+    /// What the "can't stop" popup says: the stage running now decides.
+    pub fn cant_stop_text(&self) -> String {
+        match self.foreign_stage {
+            Some(ForeignStage::Aur) => {
+                "Can't stop now: AUR packages are being built. Wait for this step to finish.".into()
+            }
+            Some(ForeignStage::Flatpak) => {
+                "Can't stop now: flatpaks are being updated. Wait for this step to finish.".into()
+            }
+            None => crate::app::CANT_STOP_MESSAGE.into(),
+        }
+    }
+
     pub fn prog(&self, s: ForeignStage) -> Option<&StageProg> {
         match s {
             ForeignStage::Aur => self.aur.as_ref(),

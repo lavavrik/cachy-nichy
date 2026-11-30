@@ -4,6 +4,7 @@ mod detail;
 mod done;
 mod footer;
 mod popup;
+mod review;
 mod running;
 mod summary;
 mod updates;
@@ -54,8 +55,7 @@ pub fn draw_at(f: &mut Frame, app: &App, now: SystemTime, inst: Instant, tick: u
             centered_msg(f, app, body, &msg, Some(Token::Err), tick);
         }
         Screen::Updates => updates::draw(f, app, body),
-        // Drawn in Task 7's review view.
-        Screen::Review(_) => {}
+        Screen::Review(r) => review::draw(f, app, r, body),
         Screen::Running(rs) => running::draw(f, app, rs, body, inst, tick),
         Screen::Done(d) => done::draw(f, app, d, body),
     }
@@ -77,6 +77,12 @@ fn draw_title(f: &mut Frame, app: &App, area: Rect, now: SystemTime) {
         Screen::Updates => {
             let held = app.updates.iter().filter(|u| u.held).count();
             let mut s = format!(" Updates · {} repo", app.updates.len());
+            if !app.aur_rows().is_empty() {
+                s.push_str(&format!(" · {} AUR", app.aur_rows().len()));
+            }
+            if !app.flatpak_rows().is_empty() {
+                s.push_str(&format!(" · {} flatpak", app.flatpak_rows().len()));
+            }
             if held > 0 {
                 s.push_str(&format!(" · {held} held"));
             }
