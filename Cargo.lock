@@ -909,6 +909,7 @@ dependencies = [
  "nichy-proto",
  "quick-xml",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",

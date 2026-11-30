@@ -114,3 +114,30 @@ fn optional_dependency_is_not_an_orphan() {
         vec!["lone".to_string()]
     );
 }
+
+#[test]
+fn dep_satisfied_checks_versions_and_provides() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("glibc", "2.40-1"));
+    s.install_local(&FakePkg::new("sh-impl", "1.0-1").provides("sh"));
+    s.publish(
+        "extra",
+        &[FakePkg::new("repolib", "3.0-1").provides("virt=3.0")],
+    );
+    // Stand in for `pacman -Sy`: place the published db where libalpm looks for it.
+    std::fs::create_dir_all(s.dbpath.join("sync")).unwrap();
+    std::fs::copy(s.repo_dir.join("extra.db"), s.dbpath.join("sync/extra.db")).unwrap();
+    let (alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
+    assert!(dep_satisfied(&alpm, "glibc"));
+    assert!(dep_satisfied(&alpm, "glibc>=2.0"));
+    assert!(!dep_satisfied(&alpm, "glibc>=3.0"));
+    assert!(dep_satisfied(&alpm, "sh"));
+    assert!(!dep_satisfied(&alpm, "nonexistent"));
+    // Sync-db only package (and its provides) count too.
+    assert!(dep_satisfied(&alpm, "repolib"));
+    assert!(dep_satisfied(&alpm, "virt>=2.0"));
+}

@@ -1,3 +1,4 @@
+pub mod aur;
 pub mod client;
 pub mod holds;
 pub mod news;
