@@ -188,7 +188,7 @@ fn popups_render() {
     assert!(text(&a, 100, 30).contains("dep1"));
     a.popup = Some(Popup::Fallback { reason: "helper missing".into() });
     let t = text(&a, 100, 30);
-    assert!(t.contains("The updater helper doesn't match this system (helper missing)."), "{t}");
+    assert!(t.contains("The updater helper couldn't start (helper missing)."), "{t}");
     assert!(t.contains("Run a plain \"sudo pacman -Syu\" in the terminal instead?"), "{t}");
     a.popup = Some(Popup::Help);
     assert!(text(&a, 100, 30).contains("Keys"));

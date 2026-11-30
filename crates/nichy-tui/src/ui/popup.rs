@@ -50,7 +50,7 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             " Fallback ".into(),
             vec![
                 Line::from(format!(
-                    "The updater helper doesn't match this system ({}).",
+                    "The updater helper couldn't start ({}).",
                     display_safe(reason)
                 )),
                 Line::from("Run a plain \"sudo pacman -Syu\" in the terminal instead?"),
