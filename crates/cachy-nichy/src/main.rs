@@ -254,9 +254,18 @@ fn must_keep_check_dir(failed: bool, elapsed: Duration) -> bool {
     failed && elapsed >= CHECK_TIMEOUT
 }
 
-/// The Done screen after the fallback `sudo pacman -Syu`.
-fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneState {
-    match status {
+/// Shown on Done when the fallback ran instead of a run that had AUR or flatpak work.
+const FALLBACK_SKIPPED_FOREIGN: &str =
+    "AUR and flatpak updates were skipped because the updater fell back to plain pacman.";
+
+/// The Done screen after the fallback `sudo pacman -Syu`. `skipped_foreign`: the run
+/// had AUR or flatpak stages, which the fallback doesn't run.
+fn fallback_done(
+    status: &io::Result<ExitStatus>,
+    kernel_pending: bool,
+    skipped_foreign: bool,
+) -> DoneState {
+    let mut done = match status {
         Ok(s) if s.success() => DoneState {
             ok: true,
             kernel_updated: kernel_pending,
@@ -275,7 +284,11 @@ fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneS
             error: Some(format!("Couldn't run \"sudo pacman -Syu\": {e}")),
             ..Default::default()
         },
+    };
+    if skipped_foreign {
+        done.notes.push(FALLBACK_SKIPPED_FOREIGN.into());
     }
+    done
 }
 
 /// `arch-update.conf`'s cache keep counts and diff program. A missing or unreadable file
@@ -733,6 +746,7 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         stage_rx: None,
         stage_pid: None,
         stop_requested: false,
+        planned_foreign: false,
         foreign_run: false,
         aur_targets: Vec::new(),
         ignored: Vec::new(),
@@ -798,6 +812,9 @@ struct Tui {
     stage_pid: Option<u32>,
     /// A stop was confirmed while the AUR checks ran (no child yet): paru won't start.
     stop_requested: bool,
+    /// The last run started had AUR or flatpak stages (the fallback then says it
+    /// skipped them).
+    planned_foreign: bool,
     /// The current run has AUR or flatpak stages whose tray lists are still to be written.
     foreign_run: bool,
     /// The approved AUR packages the user picked (not dependencies): paru's targets.
@@ -1566,6 +1583,7 @@ impl Tui {
         let plan = stages::stages(self.app.repo_count(), aur, flatpak);
         self.aur_targets = stages::run_targets(aur, &self.app.picked_aur());
         self.foreign_run = plan.iter().any(|s| *s != RunStage::Repo);
+        self.planned_foreign = self.foreign_run;
         self.app.begin_run();
         self.app.set_aur_targets(self.aur_targets.clone());
         self.draw()?;
@@ -1609,7 +1627,7 @@ impl Tui {
         wait_for_enter().await;
         self.resume()?;
         let kernel_pending = self.app.updates.iter().any(|u| u.info.is_kernel);
-        let done = fallback_done(&status, kernel_pending);
+        let done = fallback_done(&status, kernel_pending, self.planned_foreign);
         let ok = done.ok;
         self.app.screen = Screen::Done(done);
         self.app.popup = None;
@@ -1801,13 +1819,26 @@ mod tests {
 
     #[test]
     fn fallback_done_from_exit_status() {
-        let ok = fallback_done(&Ok(ExitStatus::from_raw(0)), true);
+        let ok = fallback_done(&Ok(ExitStatus::from_raw(0)), true, false);
         assert!(ok.ok && ok.kernel_updated && ok.error.is_none());
-        let failed = fallback_done(&Ok(ExitStatus::from_raw(1 << 8)), true);
+        assert!(ok.notes.is_empty());
+        let failed = fallback_done(&Ok(ExitStatus::from_raw(1 << 8)), true, false);
         assert!(!failed.ok && !failed.kernel_updated);
         assert!(failed.error.unwrap().contains("exit status: 1"));
-        let missing = fallback_done(&Err(io::Error::from(io::ErrorKind::NotFound)), false);
+        let missing = fallback_done(&Err(io::Error::from(io::ErrorKind::NotFound)), false, false);
         assert!(!missing.ok && missing.error.unwrap().starts_with("Couldn't run"));
+    }
+
+    #[test]
+    fn fallback_says_the_foreign_stages_were_skipped() {
+        let note =
+            "AUR and flatpak updates were skipped because the updater fell back to plain pacman.";
+        for status in [
+            Ok(ExitStatus::from_raw(0)),
+            Ok(ExitStatus::from_raw(1 << 8)),
+        ] {
+            assert_eq!(fallback_done(&status, false, true).notes, s(&[note]));
+        }
     }
 
     #[test]
