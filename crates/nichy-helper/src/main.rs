@@ -1,9 +1,11 @@
-//! cachy-nichy-helper: runs the full system upgrade through libalpm as root.
+//! cachy-nichy-helper: runs the full system upgrade through libalpm as root, and the
+//! post-update operations (service restarts, cache cleanup, .pacnew files).
 //!
 //! Protocol: JSON lines (nichy-proto). Events go to stdout, requests come from stdin.
 //! The alpm handle lives on the main thread; a reader thread forwards requests over a
 //! channel and handles Cancel itself (see `cancel`).
 
+mod ops;
 mod questions;
 mod txn;
 
@@ -79,16 +81,20 @@ impl Out {
 /// Where the main thread is, as far as Cancel is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Phase {
-    /// Waiting for SysUpgrade; Cancel is forwarded to the main thread.
+    /// Waiting for the first request; Cancel is forwarded to the main thread.
     Idle,
     /// Downloading sync dbs. Cancel stops the process (like Ctrl-C in `pacman -Sy`).
     Syncing,
+    /// Running the read-only service scan (ScanServices). Cancel stops the process, as
+    /// in Syncing; nothing on the system changes.
+    Scanning,
     /// trans_init/prepare and waiting for Proceed; Cancel is forwarded (= Abort).
     Preparing,
     /// Inside trans_commit, before anything is checked or installed. Cancel stops the
     /// process; nothing on the system has changed yet.
     Downloading,
     /// Inside trans_commit after the downloads: integrity checks, hooks, installing.
+    /// Also restarting services, cleaning the cache and replacing/removing a .pacnew.
     /// Cancel is refused.
     Committing,
     /// The transaction is over (or being released). Cancel is ignored.
@@ -172,7 +178,7 @@ enum StopRequest {
 fn stop(out: &Out, shared: &Shared, tx: &Sender<Msg>, why: Stop) {
     let g = lock(&shared.gate);
     match g.phase {
-        Phase::Syncing | Phase::Downloading => {
+        Phase::Syncing | Phase::Scanning | Phase::Downloading => {
             out.finish(false, Some(CANCELLED.into()), vec![]);
             if !g.handle.is_null() {
                 // Only removes the lock file if this handle holds it (lockfd >= 0).
@@ -289,14 +295,23 @@ fn parse_args() -> Result<PathBuf, String> {
     Ok(conf)
 }
 
-fn run(conf: &std::path::Path, out: &Arc<Out>, shared: &Arc<Shared>, rx: Receiver<Msg>) -> bool {
-    let ignore = loop {
+/// Waits for the request that decides what this run does. Cancel/Abort before it, or
+/// stdin closing, end the run (with `Finished`) and return None.
+fn first_request(out: &Out, rx: &Receiver<Msg>) -> Option<Request> {
+    loop {
         match rx.recv() {
-            Ok(Msg::Req(Request::SysUpgrade { ignore })) => break ignore,
             Ok(Msg::Req(Request::Abort | Request::Cancel)) => {
                 out.finish(false, Some(CANCELLED.into()), vec![]);
-                return false;
+                return None;
             }
+            Ok(Msg::Req(
+                r @ (Request::SysUpgrade { .. }
+                | Request::InstallPackages { .. }
+                | Request::ScanServices
+                | Request::RestartServices { .. }
+                | Request::CleanCache { .. }
+                | Request::Pacnew { .. }),
+            )) => return Some(r),
             Ok(Msg::Req(other)) => out.log(
                 LogLevel::Warning,
                 format!("Ignoring unexpected request: {other:?}"),
@@ -307,13 +322,27 @@ fn run(conf: &std::path::Path, out: &Arc<Out>, shared: &Arc<Shared>, rx: Receive
                     Some("Input closed before an update was requested".into()),
                     vec![],
                 );
-                return false;
+                return None;
             }
         }
+    }
+}
+
+fn run(conf: &std::path::Path, out: &Arc<Out>, shared: &Arc<Shared>, rx: Receiver<Msg>) -> bool {
+    let Some(req) = first_request(out, &rx) else {
+        return false;
     };
     let rx = Rc::new(rx);
-    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        txn::sysupgrade(conf, &ignore, out, shared, &rx)
+    let res = std::panic::catch_unwind(AssertUnwindSafe(|| match req {
+        Request::SysUpgrade { ignore } => {
+            let up = txn::sysupgrade(conf, &ignore, out, shared, &rx)?;
+            shared.set_phase(Phase::Done);
+            post_upgrade_scan(out);
+            Ok(up)
+        }
+        // Task 5.
+        Request::InstallPackages { .. } => Err("not implemented yet".to_string()),
+        other => post_op(other, out, shared, &rx).map(|()| vec![]),
     }));
     shared.set_phase(Phase::Done);
     let (ok, error, upgraded) = match res {
@@ -327,6 +356,59 @@ fn run(conf: &std::path::Path, out: &Arc<Out>, shared: &Arc<Shared>, rx: Receive
     };
     // If a Cancel already reported Finished, the process is exiting; report failure.
     out.finish(ok, error, upgraded) && ok
+}
+
+/// After a successful upgrade: which services now run outdated code. Needs root
+/// (checkservices reads every process's maps), so it is skipped otherwise. A failed scan
+/// doesn't fail the upgrade. Runs in phase Done: the upgrade is over, nothing to cancel.
+fn post_upgrade_scan(out: &Out) {
+    if unsafe { libc::geteuid() } != 0 {
+        out.log(LogLevel::Info, "service scan skipped (not root)");
+        return;
+    }
+    match ops::scan_services(&ops::RealSys) {
+        Ok(units) => out.send(&Event::Services { units }),
+        Err(e) => out.log(LogLevel::Warning, format!("Service scan failed: {e}")),
+    }
+}
+
+/// Runs a post-update operation. ScanServices only reads, so Cancel and signals stop it
+/// (phase Scanning). The others change the system and can't be interrupted halfway, so
+/// they run in phase Committing, where stop requests are refused.
+fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Result<(), String> {
+    let sys = ops::RealSys;
+    let emit = |e: Event| out.send(&e);
+    if let Request::ScanServices = req {
+        shared.set_phase(Phase::Scanning);
+        // A Cancel that arrived while we were still Idle was queued, not acted on.
+        while let Ok(m) = rx.try_recv() {
+            if let Msg::Req(Request::Cancel | Request::Abort) = m {
+                return Err(CANCELLED.into());
+            }
+        }
+        let units = ops::scan_services(&sys)?;
+        // Holding the gate while leaving Scanning: a racing Cancel either already exited
+        // the process or will now be ignored, never both reported and ignored.
+        shared.set_phase(Phase::Done);
+        out.send(&Event::Services { units });
+        return Ok(());
+    }
+    shared.set_phase(Phase::Committing);
+    match req {
+        Request::RestartServices { units } => {
+            if ops::restart_services(&sys, &units, &emit)? {
+                Ok(())
+            } else {
+                Err("Some services aren't running after the restart".into())
+            }
+        }
+        Request::CleanCache {
+            keep_old,
+            keep_uninstalled,
+        } => ops::clean_cache(&sys, keep_old, keep_uninstalled, &emit),
+        Request::Pacnew { path, action } => ops::pacnew(&sys, &path, action),
+        other => Err(format!("Unexpected request: {other:?}")),
+    }
 }
 
 fn main() {

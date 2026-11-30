@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 nichy-proto = { path = "../nichy-proto" }
 nichy-alpm = { path = "../nichy-alpm" }
+nichy-post = { path = "../nichy-post" }
 alpm.workspace = true
 alpm-sys = { version = "5.0.0", default-features = false }
 pacmanconf.workspace = true
@@ -21,3 +22,4 @@ libc = "0.2"
 
 [dev-dependencies]
 nichy-fixtures = { path = "../nichy-fixtures" }
+tempfile.workspace = true

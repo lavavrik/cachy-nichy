@@ -8,7 +8,10 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use nichy_fixtures::{FakePkg, FakeSystem};
-use nichy_proto::{Answer, Event, Op, Planned, Question, Request, Stage, read_line, write_line};
+use nichy_proto::{
+    Answer, Event, LogLevel, Op, PacnewAction, Planned, Question, Request, Stage, read_line,
+    write_line,
+};
 
 enum Act {
     Nothing,
@@ -779,4 +782,67 @@ fn question_round_trip_applies_matching_answer_only() {
     ));
     assert!(s.dbpath.join("local/app-1.0-1").exists());
     assert!(s.dbpath.join("local/libbar-1.0-1").exists());
+}
+
+#[test]
+fn upgrade_skips_service_scan_when_not_root() {
+    assert_ne!(unsafe { libc::geteuid() }, 0, "run the tests as a normal user");
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("foo", "1.0-1"));
+    s.publish("core", &[FakePkg::new("foo", "2.0-1")]);
+    let evs = drive(&s.conf, upgrade(&[]));
+    assert!(finished(&evs).0, "{evs:#?}");
+    assert!(evs.iter().any(
+        |e| matches!(e, Event::Log { level: LogLevel::Info, line } if line == "service scan skipped (not root)")
+    ));
+    assert!(!evs.iter().any(|e| matches!(e, Event::Services { .. })));
+}
+
+/// Runs one post-update request (no SysUpgrade) and returns the events.
+fn post_op(r: Request) -> Vec<Event> {
+    let s = FakeSystem::new();
+    let mut r = Some(r);
+    drive(&s.conf, move |e| match e {
+        Event::Hello { .. } => r.take(),
+        _ => None,
+    })
+}
+
+#[test]
+fn clean_cache_rejects_bad_count_before_running_anything() {
+    let evs = post_op(Request::CleanCache {
+        keep_old: 3,
+        keep_uninstalled: 1000,
+    });
+    assert_eq!(
+        finished(&evs),
+        (false, Some("Invalid keep count".into()), vec![])
+    );
+}
+
+#[test]
+fn pacnew_refuses_a_path_that_is_not_a_pacnew() {
+    let evs = post_op(Request::Pacnew {
+        path: "/etc/passwd".into(),
+        action: PacnewAction::Remove,
+    });
+    assert_eq!(
+        finished(&evs),
+        (
+            false,
+            Some("Refusing: /etc/passwd isn't a pending .pacnew file".into()),
+            vec![]
+        )
+    );
+}
+
+#[test]
+fn install_packages_is_not_implemented_yet() {
+    let evs = post_op(Request::InstallPackages {
+        names: vec!["kernel-modules-hook".into()],
+    });
+    assert_eq!(
+        finished(&evs),
+        (false, Some("not implemented yet".into()), vec![])
+    );
 }

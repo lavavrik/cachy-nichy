@@ -935,8 +935,10 @@ dependencies = [
  "libc",
  "nichy-alpm",
  "nichy-fixtures",
+ "nichy-post",
  "nichy-proto",
  "pacmanconf",
+ "tempfile",
 ]
 
 [[package]]
