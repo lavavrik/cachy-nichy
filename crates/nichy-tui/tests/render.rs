@@ -1351,3 +1351,27 @@ fn review_keys_switch_files_and_scroll_clamps() {
     assert!(!t.contains("line59"), "{t}");
     assert_eq!(review_mut(&mut a).scroll, 0);
 }
+
+#[test]
+fn done_failure_tail_is_capped_and_keeps_indentation() {
+    use nichy_tui::run_state::StageProg;
+    let mut a = post_app(full_facts(), vec![]);
+    let mut tail: Vec<String> = (0..19).map(|i| format!("log line {i}")).collect();
+    tail.push("   |     ^^^^ expected".into());
+    if let Screen::Done(d) = &mut a.screen {
+        d.aur = Some(StageProg {
+            total: 1,
+            ok: Some(false),
+            tail: tail.into(),
+            ..Default::default()
+        });
+    }
+    let t = text(&a, 80, 16);
+    assert!(t.contains("✗ AUR build failed"), "{t}");
+    assert!(t.contains("earlier lines (l shows the full log)"), "{t}");
+    assert!(t.contains("   |     ^^^^ expected"), "{t}");
+    assert!(!t.contains("log line 0 "), "{t}");
+    for s in ["Reboot to start", ".pacnew", "Package cache"] {
+        assert!(t.contains(s), "{s} {t}");
+    }
+}
