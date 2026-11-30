@@ -31,16 +31,18 @@ the red icon opens cachy-nichy instead of the chain of y/N prompts.
 - After a successful update, a summary lists what still needs doing, each item acted on
   with Enter: reboot (after a kernel update; network and Bluetooth services wait for it
   too), restart services that run outdated code, review `.pacnew` files (view a diff,
-  replace or delete one, or `m` to merge one in the terminal with `sudo <DiffProg>
-  <file> <file>.pacnew`, using arch-update's `DiffProg`, `vim -d` by default). The list
-  suggests `keep yours` when replacing would be risky (a mirrorlist with no active
-  servers, a `pacman.conf` that drops repositories, a generated file), and refuses such
-  a replace. Before replacing or merging, the original is backed up under
-  `/var/lib/cachy-nichy/backups/`, and `u` restores it for files changed this session),
-  clean the package cache (keeping arch-update's `KeepOldPackages` and
-  `KeepUninstalledPackages`), new orphans (only reported), and
-  installing `kernel-modules-hook`. Nothing runs unless you confirm it. If sudo's
-  timestamp has expired by then, cachy-nichy asks for your password once in the terminal.
+  replace or delete one, or press `m` to merge one in the terminal with `sudo <DiffProg>
+  <file> <file>.pacnew`, using arch-update's `DiffProg`, `vim -d` by default), clean
+  the package cache (keeping arch-update's `KeepOldPackages` and
+  `KeepUninstalledPackages`), new orphans (only reported), and installing
+  `kernel-modules-hook`. Nothing runs unless you confirm it. If sudo's timestamp has
+  expired by then, cachy-nichy asks for your password once in the terminal.
+
+  For `.pacnew` files, the list suggests `keep yours` when replacing would be risky (a
+  mirrorlist with no active servers, a `pacman.conf` that drops repositories, a
+  generated file) and refuses such a replace. A symlinked file is never replaced or
+  merged. Before replacing or merging, the original is backed up under
+  `/var/lib/cachy-nichy/backups/`, and `u` restores it for files changed this session.
 
 ## Install
 
