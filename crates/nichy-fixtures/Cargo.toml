@@ -1,0 +1,13 @@
+[package]
+name = "nichy-fixtures"
+description = "Fake pacman roots, packages and repos for tests"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+tar.workspace = true
+zstd.workspace = true
+flate2.workspace = true
+tempfile.workspace = true
