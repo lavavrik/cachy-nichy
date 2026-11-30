@@ -185,14 +185,24 @@ pub fn pacnew(sys: &dyn Sys, path: &str, action: PacnewAction) -> Result<(), Str
         return Err(refuse());
     }
     let o = run_ok(sys, &["pacdiff", "-o"])?;
+    // Only .pacnew files (not .pacsave/.pacorig), compared exactly: `lines()` already
+    // drops the newline.
     let listed = String::from_utf8_lossy(&o.stdout)
         .lines()
-        .any(|l| l.trim_end() == path);
+        .filter(|l| l.ends_with(".pacnew"))
+        .any(|l| l == path);
     if !listed {
         return Err(refuse());
     }
+    let is_symlink = || {
+        std::fs::symlink_metadata(original).is_ok_and(|m| m.file_type().is_symlink())
+    };
     match action {
         PacnewAction::Replace if is_account_db(original) => Err(account_db_refusal(original)),
+        // rename() would replace the link itself, not the file it points to.
+        PacnewAction::Replace if is_symlink() => Err(format!(
+            "Refusing to replace {original}: it's a symlink. Use m to merge it with pacdiff."
+        )),
         PacnewAction::Replace => std::fs::rename(path, original)
             .map_err(|e| format!("Couldn't replace {original} with {path}: {e}")),
         PacnewAction::Remove => {
@@ -596,6 +606,78 @@ mod tests {
                 "{removed:?}"
             );
         }
+    }
+
+    #[test]
+    fn pacnew_refuses_replacing_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.conf");
+        let orig = dir.path().join("a.conf");
+        let new = dir.path().join("a.conf.pacnew");
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &orig).unwrap();
+        std::fs::write(&new, "new").unwrap();
+        let p = new.to_str().unwrap();
+        let o = orig.to_str().unwrap();
+        let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("{p}\n"));
+        assert_eq!(
+            pacnew(&sys, p, PacnewAction::Replace),
+            Err(format!(
+                "Refusing to replace {o}: it's a symlink. Use m to merge it with pacdiff."
+            ))
+        );
+        assert!(orig.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert!(new.exists());
+    }
+
+    #[test]
+    fn pacnew_membership_is_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("a.conf.pacnew");
+        std::fs::write(&new, "new").unwrap();
+        let p = new.to_str().unwrap();
+        // A listed line with trailing whitespace is a different path.
+        let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("{p} \n"));
+        assert_eq!(
+            pacnew(&sys, p, PacnewAction::Remove),
+            Err(format!("Refusing: {p} isn't a pending .pacnew file"))
+        );
+        assert!(new.exists());
+    }
+
+    #[test]
+    fn failed_restart_is_a_warning_and_still_checks_the_state() {
+        let evs = RefCell::new(Vec::new());
+        let out = |e| evs.borrow_mut().push(e);
+        let sys = FakeSys::default()
+            .reply(SCAN, 0, &scan_output(&["a.service"]))
+            .reply("systemctl restart", 1, "")
+            .reply("systemctl is-active", 3, "failed\n");
+        assert_eq!(
+            restart_services(&sys, &units(&["a.service"]), &out),
+            Ok(false)
+        );
+        assert!(
+            sys.calls()
+                .contains(&"systemctl is-active a.service".to_string()),
+            "{:?}",
+            sys.calls()
+        );
+        let evs = evs.borrow();
+        assert!(
+            matches!(&evs[0], Event::Log { level: LogLevel::Warning, line }
+                if line.starts_with("Restarting a.service failed")),
+            "{evs:?}"
+        );
+        assert_eq!(
+            evs[1],
+            Event::ServiceResult {
+                unit: "a.service".into(),
+                active: false,
+                state: "failed".into()
+            }
+        );
     }
 
     #[test]

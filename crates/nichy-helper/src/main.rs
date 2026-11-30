@@ -23,6 +23,10 @@ use nichy_proto::{
 
 pub(crate) const CANCELLED: &str = "Cancelled";
 
+/// Logged for a refused Cancel or signal during a post-update operation (installs log
+/// `CANT_STOP`).
+pub(crate) const OP_CANT_STOP: &str = "Can't stop now: this step is already running.";
+
 /// Locks, ignoring poisoning: a panic elsewhere must not stop us reporting `Finished`.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -97,9 +101,11 @@ pub(crate) enum Phase {
     /// process; nothing on the system has changed yet.
     Downloading,
     /// Inside trans_commit after the downloads: integrity checks, hooks, installing.
-    /// Also restarting services, cleaning the cache and replacing/removing a .pacnew.
     /// Cancel is refused.
     Committing,
+    /// Restarting services, cleaning the cache or replacing/removing a .pacnew. Cancel is
+    /// refused, as in Committing.
+    Operating,
     /// The transaction is over (or being released). Cancel is ignored.
     Done,
 }
@@ -200,14 +206,11 @@ fn stop(out: &Out, shared: &Shared, tx: &Sender<Msg>, why: Stop) {
             // Keep holding the gate: the main thread must not reach the install phase.
             unsafe { libc::_exit(1) }
         }
-        Phase::Committing => match why {
-            Stop::Request(_) => out.log(LogLevel::Warning, CANT_STOP),
-            Stop::Signal(sig) => out.log(
-                LogLevel::Warning,
-                format!("Ignoring signal {sig}: packages are being installed."),
-            ),
-        },
-        Phase::Done => {}
+        Phase::Committing | Phase::Operating | Phase::Done => {
+            if let Some(line) = refusal(g.phase, why) {
+                out.log(LogLevel::Warning, line);
+            }
+        }
         Phase::Idle | Phase::Preparing => {
             let r = match why {
                 Stop::Request(StopRequest::Abort) => Request::Abort,
@@ -215,6 +218,18 @@ fn stop(out: &Out, shared: &Shared, tx: &Sender<Msg>, why: Stop) {
             };
             let _ = tx.send(Msg::Req(r));
         }
+    }
+}
+
+/// What to log when a stop is refused in `phase` (None: ignored silently or not refused).
+fn refusal(phase: Phase, why: Stop) -> Option<String> {
+    match (phase, why) {
+        (Phase::Committing, Stop::Request(_)) => Some(CANT_STOP.into()),
+        (Phase::Committing, Stop::Signal(sig)) => Some(format!(
+            "Ignoring signal {sig}: packages are being installed."
+        )),
+        (Phase::Operating, _) => Some(OP_CANT_STOP.into()),
+        _ => None,
     }
 }
 
@@ -397,7 +412,7 @@ fn post_install_enable(out: &Out) {
 
 /// Runs a post-update operation. ScanServices only reads, so Cancel and signals stop it
 /// (phase Scanning). The others change the system and can't be interrupted halfway, so
-/// they run in phase Committing, where stop requests are refused.
+/// they run in phase Operating, where stop requests are refused.
 fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Result<(), String> {
     let sys = ops::RealSys;
     let emit = |e: Event| out.send(&e);
@@ -416,7 +431,7 @@ fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Resu
         out.send(&Event::Services { units });
         return Ok(());
     }
-    shared.set_phase(Phase::Committing);
+    shared.set_phase(Phase::Operating);
     match req {
         Request::RestartServices { units } => {
             if ops::restart_services(&sys, &units, &emit)? {
@@ -463,4 +478,24 @@ fn main() {
     }
     let ok = run(&conf, &out, &shared, rx);
     std::process::exit(if ok { 0 } else { 1 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_name_what_is_running() {
+        let cancel = Stop::Request(StopRequest::Cancel);
+        assert_eq!(refusal(Phase::Committing, cancel).as_deref(), Some(CANT_STOP));
+        assert_eq!(
+            refusal(Phase::Committing, Stop::Signal(15)).as_deref(),
+            Some("Ignoring signal 15: packages are being installed.")
+        );
+        for why in [cancel, Stop::Request(StopRequest::Abort), Stop::Signal(2)] {
+            assert_eq!(refusal(Phase::Operating, why).as_deref(), Some(OP_CANT_STOP));
+        }
+        assert_eq!(OP_CANT_STOP, "Can't stop now: this step is already running.");
+        assert_eq!(refusal(Phase::Done, cancel), None);
+    }
 }
