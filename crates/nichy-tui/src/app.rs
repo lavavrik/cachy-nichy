@@ -1,6 +1,7 @@
 //! Pure application state: keys and events in, `Effect`s out. No I/O, no terminal.
 
-use crate::run_state::{DoneState, RunState};
+use crate::run_state::{DoneState, RunState, finish};
+use std::collections::BTreeSet;
 use crate::split::Split;
 use crate::theme::Theme;
 use chrono::NaiveDate;
@@ -390,18 +391,45 @@ impl App {
     }
 
     pub fn on_event(&mut self, e: Event) -> Effect {
-        match e {
+        match e.clone() {
             Event::Plan { install, remove, download_total } => {
+                if let Screen::Running(rs) = &mut self.screen {
+                    rs.apply(&e);
+                }
                 self.popup = Some(Popup::Plan { install, remove, download_total });
             }
             Event::Question { id, q } => {
                 let sel = default_sel(&q);
                 self.popup = Some(Popup::Question { id, q, sel });
             }
-            // Task 10: route the remaining events into RunState / DoneState.
-            _ => {}
+            Event::Finished { ok, .. } => {
+                let kernels: BTreeSet<String> = self
+                    .updates
+                    .iter()
+                    .filter(|u| u.info.is_kernel)
+                    .map(|u| u.name.clone())
+                    .collect();
+                let done = match &self.screen {
+                    Screen::Running(rs) => finish(rs, &e, &kernels),
+                    _ => finish(&RunState::new(), &e, &kernels),
+                };
+                self.screen = Screen::Done(done);
+                self.popup = None;
+                return if ok { Effect::RecordSuccess } else { Effect::None };
+            }
+            _ => {
+                if let Screen::Running(rs) = &mut self.screen {
+                    rs.apply(&e);
+                }
+            }
         }
         Effect::None
+    }
+
+    /// Switches to the Running screen; the main loop calls this before starting the helper.
+    pub fn begin_run(&mut self) {
+        self.screen = Screen::Running(RunState::new());
+        self.popup = None;
     }
 }
 
@@ -588,6 +616,56 @@ mod tests {
         assert_eq!(a.unread_news, 2);
         a.handle_key(ch('n'));
         assert!(matches!(a.popup, Some(Popup::News { idx: 1 })));
+    }
+
+    #[test]
+    fn events_route_into_run_state() {
+        let mut a = running(Stage::Sync);
+        a.on_event(Event::Stage { stage: Stage::Download });
+        a.on_event(Event::Download { file: "x".into(), done: 5, total: 9 });
+        a.on_event(Event::Log { level: nichy_proto::LogLevel::Info, line: "hi".into() });
+        a.on_event(Event::Plan { install: vec![], remove: vec![], download_total: 9 });
+        let Screen::Running(rs) = &a.screen else { panic!() };
+        assert_eq!(rs.stage, Stage::Download);
+        assert_eq!(rs.downloaded, 5);
+        assert_eq!(rs.log.len(), 1);
+        assert_eq!(rs.plan.as_ref().map(|p| p.1), Some(9));
+        assert!(matches!(a.popup, Some(Popup::Plan { .. })));
+    }
+
+    #[test]
+    fn finished_ok_goes_to_done_and_records_success() {
+        let mut a = running(Stage::Done);
+        a.updates[0].info.is_kernel = true;
+        a.popup = Some(Popup::Help);
+        let up = Planned { name: "a".into(), old: None, new: "2".into(), download_size: 1 };
+        let e = a.on_event(Event::Finished { ok: true, error: None, upgraded: vec![up] });
+        assert_eq!(e, Effect::RecordSuccess);
+        assert!(a.popup.is_none());
+        let Screen::Done(d) = &a.screen else { panic!() };
+        assert!(d.ok && d.kernel_updated);
+    }
+
+    #[test]
+    fn finished_failure_does_not_record_success() {
+        let mut a = running(Stage::Install);
+        let e = a.on_event(Event::Finished {
+            ok: false,
+            error: Some("The helper stopped unexpectedly (exit status 1)".into()),
+            upgraded: vec![],
+        });
+        assert_eq!(e, Effect::None);
+        let Screen::Done(d) = &a.screen else { panic!() };
+        assert!(!d.ok);
+    }
+
+    #[test]
+    fn begin_run_resets_screen_and_popup() {
+        let mut a = app_with(&[("a", &[])]);
+        a.popup = Some(Popup::Help);
+        a.begin_run();
+        assert!(matches!(a.screen, Screen::Running(_)));
+        assert!(a.popup.is_none());
     }
 
     #[test]
