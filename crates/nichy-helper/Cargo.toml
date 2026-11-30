@@ -1,0 +1,23 @@
+[package]
+name = "nichy-helper"
+description = "Root helper: runs the libalpm system upgrade for cachy-nichy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "cachy-nichy-helper"
+path = "src/main.rs"
+
+[dependencies]
+nichy-proto = { path = "../nichy-proto" }
+nichy-alpm = { path = "../nichy-alpm" }
+alpm.workspace = true
+alpm-sys = { version = "5.0.0", default-features = false }
+pacmanconf.workspace = true
+anyhow.workspace = true
+libc = "0.2"
+
+[dev-dependencies]
+nichy-fixtures = { path = "../nichy-fixtures" }

@@ -1,0 +1,269 @@
+//! cachy-nichy-helper: runs the full system upgrade through libalpm as root.
+//!
+//! Protocol: JSON lines (nichy-proto). Events go to stdout, requests come from stdin.
+//! The alpm handle lives on the main thread; a reader thread forwards requests over a
+//! channel and handles Cancel itself (see `cancel`).
+
+mod questions;
+mod txn;
+
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use nichy_proto::{Event, LogLevel, PROTO_VERSION, Planned, Request, read_line, write_line};
+
+pub(crate) const CANCELLED: &str = "Cancelled";
+const CANT_STOP: &str =
+    "Can't stop now: packages are being installed. Stopping here could leave the system broken.";
+
+/// Locks, ignoring poisoning: a panic elsewhere must not stop us reporting `Finished`.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The single stdout writer. `Finished` goes out at most once, whoever sends it.
+pub(crate) struct Out {
+    inner: Mutex<OutInner>,
+}
+
+struct OutInner {
+    w: std::io::Stdout,
+    finished: bool,
+}
+
+impl Out {
+    fn new() -> Self {
+        Out {
+            inner: Mutex::new(OutInner {
+                w: std::io::stdout(),
+                finished: false,
+            }),
+        }
+    }
+
+    /// Write errors (the TUI went away) are ignored: the transaction must still run to a
+    /// safe end.
+    pub(crate) fn send(&self, e: &Event) {
+        let mut g = lock(&self.inner);
+        let _ = write_line(&mut g.w, e);
+    }
+
+    pub(crate) fn log(&self, level: LogLevel, line: impl Into<String>) {
+        self.send(&Event::Log {
+            level,
+            line: line.into(),
+        });
+    }
+
+    /// Sends `Finished` unless it was already sent. Returns whether this call sent it.
+    pub(crate) fn finish(&self, ok: bool, error: Option<String>, upgraded: Vec<Planned>) -> bool {
+        let mut g = lock(&self.inner);
+        if g.finished {
+            return false;
+        }
+        g.finished = true;
+        let _ = write_line(
+            &mut g.w,
+            &Event::Finished {
+                ok,
+                error,
+                upgraded,
+            },
+        );
+        true
+    }
+}
+
+/// Where the main thread is, as far as Cancel is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Phase {
+    /// Waiting for SysUpgrade; Cancel is forwarded to the main thread.
+    Idle,
+    /// Downloading sync dbs. Cancel stops the process (like Ctrl-C in `pacman -Sy`).
+    Syncing,
+    /// trans_init/prepare and waiting for Proceed; Cancel is forwarded (= Abort).
+    Preparing,
+    /// Inside trans_commit, before anything is checked or installed. Cancel stops the
+    /// process; nothing on the system has changed yet.
+    Downloading,
+    /// Inside trans_commit after the downloads: integrity checks, hooks, installing.
+    /// Cancel is refused.
+    Committing,
+    /// The transaction is over (or being released). Cancel is ignored.
+    Done,
+}
+
+pub(crate) struct Gate {
+    pub(crate) phase: Phase,
+    /// The libalpm handle, set while the handle exists (cleared before it is freed).
+    pub(crate) handle: *mut alpm_sys::alpm_handle_t,
+}
+
+// The pointer is only used under the mutex, and only for alpm_unlock right before _exit.
+unsafe impl Send for Gate {}
+
+/// State shared with the stdin reader. The main thread changes `phase` only while holding
+/// the lock, and the reader holds the lock across its whole Cancel decision, so the main
+/// thread can never move from Downloading into Committing while a Cancel is being acted on.
+pub(crate) struct Shared {
+    pub(crate) gate: Mutex<Gate>,
+}
+
+impl Shared {
+    pub(crate) fn set_phase(&self, p: Phase) {
+        lock(&self.gate).phase = p;
+    }
+}
+
+pub(crate) enum Msg {
+    Req(Request),
+    /// stdin reached EOF or failed.
+    Closed,
+}
+
+fn reader(out: Arc<Out>, shared: Arc<Shared>, tx: Sender<Msg>) {
+    use std::io::BufRead;
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match read_line::<Request>(&line) {
+            Err(e) => out.log(
+                LogLevel::Warning,
+                format!("Ignoring malformed request: {e}"),
+            ),
+            Ok(r @ (Request::Cancel | Request::Abort)) => cancel(&out, &shared, &tx, r),
+            Ok(r) => {
+                if tx.send(Msg::Req(r)).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    let _ = tx.send(Msg::Closed);
+}
+
+/// Cancel/Abort. Where the main thread is blocked inside libalpm (sync db or package
+/// downloads) it cannot be told to stop: libalpm's alpm_trans_interrupt only works once
+/// packages are being installed (STATE_COMMITTING), which is exactly when stopping is unsafe.
+/// So, like pacman's Ctrl-C handler, we drop the db lock and exit. Nothing has been
+/// installed at that point; partial downloads stay in the cache as `.part` files.
+fn cancel(out: &Out, shared: &Shared, tx: &Sender<Msg>, r: Request) {
+    let g = lock(&shared.gate);
+    match g.phase {
+        Phase::Syncing | Phase::Downloading => {
+            out.finish(false, Some(CANCELLED.into()), vec![]);
+            if !g.handle.is_null() {
+                // Only removes the lock file if this handle holds it (lockfd >= 0).
+                unsafe { alpm_sys::alpm_unlock(g.handle) };
+            }
+            // Keep holding the gate: the main thread must not reach the install phase.
+            unsafe { libc::_exit(1) }
+        }
+        Phase::Committing => out.log(LogLevel::Warning, CANT_STOP),
+        Phase::Done => {}
+        Phase::Idle | Phase::Preparing => {
+            let _ = tx.send(Msg::Req(r));
+        }
+    }
+}
+
+fn parse_args() -> Result<PathBuf, String> {
+    let mut conf = PathBuf::from("/etc/pacman.conf");
+    let mut args = std::env::args_os().skip(1);
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            Some("--config") => {
+                conf = args
+                    .next()
+                    .map(PathBuf::from)
+                    .ok_or("--config needs a path")?;
+            }
+            _ => return Err(format!("unknown argument: {}", a.to_string_lossy())),
+        }
+    }
+    // A pacman.conf picks RootDir, DBPath and HookDir: as root, another config would let
+    // whoever can start the helper run arbitrary hooks. Only debug builds allow it.
+    if !cfg!(debug_assertions)
+        && unsafe { libc::geteuid() } == 0
+        && conf != std::path::Path::new("/etc/pacman.conf")
+    {
+        return Err("--config is not allowed when running as root".into());
+    }
+    Ok(conf)
+}
+
+fn run(conf: &std::path::Path, out: &Arc<Out>, shared: &Arc<Shared>, rx: Receiver<Msg>) -> bool {
+    let ignore = loop {
+        match rx.recv() {
+            Ok(Msg::Req(Request::SysUpgrade { ignore })) => break ignore,
+            Ok(Msg::Req(Request::Abort | Request::Cancel)) => {
+                out.finish(false, Some(CANCELLED.into()), vec![]);
+                return false;
+            }
+            Ok(Msg::Req(other)) => out.log(
+                LogLevel::Warning,
+                format!("Ignoring unexpected request: {other:?}"),
+            ),
+            Ok(Msg::Closed) | Err(_) => {
+                out.finish(
+                    false,
+                    Some("Input closed before an update was requested".into()),
+                    vec![],
+                );
+                return false;
+            }
+        }
+    };
+    let rx = Rc::new(rx);
+    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        txn::sysupgrade(conf, &ignore, out, shared, &rx)
+    }));
+    shared.set_phase(Phase::Done);
+    let (ok, error, upgraded) = match res {
+        Ok(Ok(up)) => (true, None, up),
+        Ok(Err(msg)) => (false, Some(msg), vec![]),
+        Err(_) => (
+            false,
+            Some("Internal error in cachy-nichy-helper".into()),
+            vec![],
+        ),
+    };
+    // If a Cancel already reported Finished, the process is exiting; report failure.
+    out.finish(ok, error, upgraded) && ok
+}
+
+fn main() {
+    let conf = match parse_args() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cachy-nichy-helper: {e}");
+            eprintln!("usage: cachy-nichy-helper [--config <pacman.conf>]");
+            std::process::exit(2);
+        }
+    };
+    let out = Arc::new(Out::new());
+    let shared = Arc::new(Shared {
+        gate: Mutex::new(Gate {
+            phase: Phase::Idle,
+            handle: std::ptr::null_mut(),
+        }),
+    });
+    out.send(&Event::Hello {
+        proto: PROTO_VERSION,
+        helper_version: env!("CARGO_PKG_VERSION").into(),
+        libalpm: alpm::version().to_string(),
+    });
+    let (tx, rx) = mpsc::channel();
+    {
+        let (out, shared) = (out.clone(), shared.clone());
+        std::thread::spawn(move || reader(out, shared, tx));
+    }
+    let ok = run(&conf, &out, &shared, rx);
+    std::process::exit(if ok { 0 } else { 1 });
+}

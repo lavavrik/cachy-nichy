@@ -1,0 +1,723 @@
+//! The sysupgrade transaction: libalpm callbacks -> Events, errors -> user-facing text.
+
+use std::cell::Cell;
+use std::ffi::CStr;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+
+use alpm::{
+    Alpm, AnyDownloadEvent, AnyQuestion, CommitData, CommitError, DownloadEvent, DownloadResult,
+    PrepareData, PrepareError, Progress, TransFlag,
+};
+use nichy_alpm::{ConfPaths, open};
+use nichy_proto::{Answer, Event, LogLevel, Op, Planned, Request, Stage};
+
+use crate::{CANCELLED, Msg, Out, Phase, Shared, lock, questions};
+
+/// A failed step, with enough detail to explain it to the user.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Failure {
+    /// The database lock is held by someone else.
+    Locked { lockfile: String },
+    UnsatisfiedDeps {
+        missing: Vec<MissingDep>,
+        msg: String,
+    },
+    ConflictingDeps {
+        pairs: Vec<(String, String)>,
+        msg: String,
+    },
+    FileConflicts {
+        conflicts: Vec<FileConflict>,
+        msg: String,
+    },
+    /// Anything else: libalpm's own message.
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MissingDep {
+    /// The package that has the dependency.
+    pub target: String,
+    /// The dependency as written, e.g. `libbar>=2.0`.
+    pub dep: String,
+    /// Just the name, e.g. `libbar`.
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileConflict {
+    pub target: String,
+    pub file: String,
+    /// The other package that owns `file`; None when it is on disk but owned by nothing.
+    pub other: Option<String>,
+}
+
+/// User-facing text for a failure. `held` is the list of held (ignored) packages.
+pub fn describe(err: &Failure, held: &[String]) -> String {
+    let lines: Vec<String> = match err {
+        Failure::Locked { lockfile } => {
+            return format!("Another package manager is running (database locked: {lockfile})");
+        }
+        Failure::Other(m) => return m.clone(),
+        Failure::UnsatisfiedDeps { missing, .. } => missing
+            .iter()
+            .map(|m| {
+                if held.contains(&m.name) {
+                    format!(
+                        "{dep} is held back but {pkg} needs it. Release the hold on {dep} (h) and try again.",
+                        dep = m.name,
+                        pkg = m.target
+                    )
+                } else {
+                    format!("{} needs {}, which can't be installed", m.target, m.dep)
+                }
+            })
+            .collect(),
+        Failure::ConflictingDeps { pairs, .. } => {
+            pairs.iter().map(|(a, b)| format!("{a} and {b} conflict")).collect()
+        }
+        Failure::FileConflicts { conflicts, .. } => conflicts
+            .iter()
+            .map(|c| match &c.other {
+                Some(o) => format!("{} exists in both {} and {o}", c.file, c.target),
+                None => format!("{} already exists on disk (owned by nothing)", c.file),
+            })
+            .collect(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for l in lines {
+        if !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    if out.is_empty() {
+        // libalpm gave no detail list; fall back to its message.
+        return match err {
+            Failure::UnsatisfiedDeps { msg, .. }
+            | Failure::ConflictingDeps { msg, .. }
+            | Failure::FileConflicts { msg, .. } => msg.clone(),
+            _ => unreachable!(),
+        };
+    }
+    out.join("\n")
+}
+
+fn alpm_failure(e: alpm::Error, lockfile: &str) -> Failure {
+    match e {
+        alpm::Error::HandleLock => Failure::Locked {
+            lockfile: lockfile.to_string(),
+        },
+        e => Failure::Other(e.to_string()),
+    }
+}
+
+fn prepare_failure(e: &PrepareError, lockfile: &str) -> Failure {
+    let msg = e.error().to_string();
+    match e.data() {
+        Some(PrepareData::UnsatisfiedDeps(list)) => Failure::UnsatisfiedDeps {
+            missing: list
+                .iter()
+                .map(|m| MissingDep {
+                    target: m.target().to_string(),
+                    dep: m.depend().to_string(),
+                    name: m.depend().name().to_string(),
+                })
+                .collect(),
+            msg,
+        },
+        Some(PrepareData::ConflictingDeps(list)) => Failure::ConflictingDeps {
+            pairs: list
+                .iter()
+                .map(|c| {
+                    (
+                        c.package1().name().to_string(),
+                        c.package2().name().to_string(),
+                    )
+                })
+                .collect(),
+            msg,
+        },
+        Some(PrepareData::PkgInvalidArch(list)) => {
+            let names: Vec<&str> = list.iter().map(|p| p.name()).collect();
+            Failure::Other(format!("{msg}: {}", names.join(", ")))
+        }
+        None => alpm_failure(e.error(), lockfile),
+    }
+}
+
+fn cstr(p: *const std::os::raw::c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+// Never format a CommitError with Debug: alpm 5.0.2 types the FileConflicts list as
+// `Conflict` (package conflicts) and Debug would read it as such.
+fn commit_failure(e: &CommitError, lockfile: &str) -> Failure {
+    let msg = e.error().to_string();
+    match e.data() {
+        Some(CommitData::FileConflict(list)) => Failure::FileConflicts {
+            conflicts: list
+                .iter()
+                .map(|c| {
+                    // SAFETY: for ALPM_ERR_FILE_CONFLICTS libalpm's data list holds
+                    // alpm_fileconflict_t pointers; alpm 5.0.2 mislabels them as
+                    // `&Conflict`. Read them as what they are.
+                    let fc = unsafe {
+                        &*(c as *const alpm::Conflict as *const alpm_sys::alpm_fileconflict_t)
+                    };
+                    let other = cstr(fc.ctarget);
+                    FileConflict {
+                        target: cstr(fc.target),
+                        file: cstr(fc.file),
+                        other: (!other.is_empty()).then_some(other),
+                    }
+                })
+                .collect(),
+            msg,
+        },
+        Some(CommitData::PkgInvalid(list)) => {
+            let files: Vec<&str> = list.iter().collect();
+            Failure::Other(if files.is_empty() {
+                msg
+            } else {
+                format!("{msg}: {}", files.join(", "))
+            })
+        }
+        None => alpm_failure(e.error(), lockfile),
+    }
+}
+
+/// State the libalpm callbacks share. They all run on the main thread.
+struct Cb {
+    out: Arc<Out>,
+    shared: Arc<Shared>,
+    rx: Rc<Receiver<Msg>>,
+    ignore: Vec<String>,
+    stage: Cell<Option<Stage>>,
+    next_question: Cell<u64>,
+    stdin_closed: Cell<bool>,
+    /// A Cancel/Abort arrived while a question was open (before commit).
+    cancelled: Cell<bool>,
+}
+
+impl Cb {
+    /// Stages only move forward.
+    fn stage(&self, s: Stage) {
+        if self.stage.get().is_none_or(|c| s > c) {
+            self.stage.set(Some(s));
+            self.out.send(&Event::Stage { stage: s });
+        }
+    }
+
+    fn phase(&self) -> Phase {
+        lock(&self.shared.gate).phase
+    }
+
+    /// Downloads are over; from here on Cancel is refused. Changing the phase under the
+    /// gate means a Cancel that is being handled finishes (and exits) before we go on.
+    fn enter_install(&self) {
+        {
+            let mut g = lock(&self.shared.gate);
+            match g.phase {
+                Phase::Downloading => g.phase = Phase::Committing,
+                Phase::Committing => {}
+                _ => return,
+            }
+        }
+        self.stage(Stage::Install);
+    }
+
+    /// Handles one libalpm event.
+    ///
+    /// # Safety
+    /// `ev` must be the pointer libalpm passed to the event callback.
+    unsafe fn on_event(&self, ev: *const alpm_sys::alpm_event_t) {
+        use alpm_sys::_alpm_event_type_t::*;
+        // alpm 5.0.2's AnyEvent reads the type through `*const alpm_event_t` (8-aligned),
+        // but libalpm passes 4-aligned alpm_event_any_t/alpm_event_hook_t for many events;
+        // debug builds abort on that. Read the type as a plain u32 and then cast to the
+        // struct libalpm actually built for that type.
+        let ty = unsafe { std::ptr::read(ev as *const u32) };
+        let is = |t: alpm_sys::alpm_event_type_t| ty == t as u32;
+        if is(ALPM_EVENT_PKG_RETRIEVE_START) {
+            if self.phase() == Phase::Downloading {
+                self.stage(Stage::Download);
+            }
+        } else if is(ALPM_EVENT_INTEGRITY_START)
+            || is(ALPM_EVENT_LOAD_START)
+            || is(ALPM_EVENT_FILECONFLICTS_START)
+            || is(ALPM_EVENT_DISKSPACE_START)
+            || is(ALPM_EVENT_TRANSACTION_START)
+            || is(ALPM_EVENT_PACKAGE_OPERATION_START)
+        {
+            self.enter_install();
+        } else if is(ALPM_EVENT_HOOK_START) {
+            self.enter_install();
+            let e = unsafe { &*(ev as *const alpm_sys::alpm_event_hook_t) };
+            let when = unsafe { std::ptr::read(std::ptr::addr_of!(e.when) as *const u32) };
+            if when == alpm_sys::alpm_hook_when_t::ALPM_HOOK_POST_TRANSACTION as u32
+                && self.phase() == Phase::Committing
+            {
+                self.stage(Stage::Hooks);
+            }
+        } else if is(ALPM_EVENT_HOOK_RUN_START) {
+            self.enter_install();
+            let e = unsafe { &*(ev as *const alpm_sys::alpm_event_hook_run_t) };
+            let desc = cstr(e.desc);
+            self.out.send(&Event::Hook {
+                name: cstr(e.name),
+                desc: (!desc.is_empty()).then_some(desc),
+                pos: e.position,
+                total: e.total,
+            });
+        } else if is(ALPM_EVENT_SCRIPTLET_INFO) {
+            let e = unsafe { &*(ev as *const alpm_sys::alpm_event_scriptlet_info_t) };
+            self.out.log(LogLevel::Info, cstr(e.line).trim_end());
+        } else if is(ALPM_EVENT_PACNEW_CREATED) {
+            let e = unsafe { &*(ev as *const alpm_sys::alpm_event_pacnew_created_t) };
+            self.out.log(
+                LogLevel::Warning,
+                format!("{f} installed as {f}.pacnew", f = cstr(e.file)),
+            );
+        } else if is(ALPM_EVENT_PACSAVE_CREATED) {
+            let e = unsafe { &*(ev as *const alpm_sys::alpm_event_pacsave_created_t) };
+            self.out.log(
+                LogLevel::Warning,
+                format!("{f} saved as {f}.pacsave", f = cstr(e.file)),
+            );
+        } else if is(ALPM_EVENT_OPTDEP_REMOVAL) {
+            let e = unsafe { &*(ev as *const alpm_sys::alpm_event_optdep_removal_t) };
+            let pkg = cstr(unsafe { alpm_sys::alpm_pkg_get_name(e.pkg) });
+            let dep = if e.optdep.is_null() {
+                String::new()
+            } else {
+                cstr(unsafe { (*e.optdep).name })
+            };
+            self.out
+                .log(LogLevel::Info, format!("{pkg} optionally requires {dep}"));
+        } else if is(ALPM_EVENT_DATABASE_MISSING) {
+            let e = unsafe { &*(ev as *const alpm_sys::alpm_event_database_missing_t) };
+            self.out.log(
+                LogLevel::Warning,
+                format!("database file for '{}' does not exist", cstr(e.dbname)),
+            );
+        }
+    }
+
+    fn on_progress(&self, p: Progress, pkg: &str, percent: i32, howmany: usize, current: usize) {
+        let op = match p {
+            Progress::AddStart => Op::Install,
+            Progress::UpgradeStart => Op::Upgrade,
+            Progress::DowngradeStart => Op::Downgrade,
+            Progress::ReinstallStart => Op::Reinstall,
+            Progress::RemoveStart => Op::Remove,
+            Progress::ConflictsStart => Op::Conflicts,
+            Progress::DiskspaceStart => Op::DiskSpace,
+            Progress::IntegrityStart => Op::Integrity,
+            Progress::LoadStart => Op::Load,
+            Progress::KeyringStart => Op::Keyring,
+        };
+        if !matches!(op, Op::Keyring) {
+            self.enter_install();
+        }
+        self.out.send(&Event::Progress {
+            op,
+            pkg: pkg.to_string(),
+            percent: percent.clamp(0, 100) as u8,
+            current,
+            howmany,
+        });
+    }
+
+    fn on_download(&self, file: &str, ev: AnyDownloadEvent) {
+        let ev = ev.event();
+        if self.phase() == Phase::Syncing {
+            // Sync dbs: "core.db" (and "core.db.sig", not reported).
+            let Some(repo) = file.strip_suffix(".db") else {
+                return;
+            };
+            let (done, total) = match ev {
+                DownloadEvent::Init(_) => (0, 0),
+                DownloadEvent::Progress(p) => (p.downloaded.max(0) as u64, p.total.max(0) as u64),
+                DownloadEvent::Completed(c) if c.result != DownloadResult::Failed => {
+                    let t = c.total.max(0) as u64;
+                    (t, t)
+                }
+                _ => return,
+            };
+            self.out.send(&Event::DbSync {
+                repo: repo.to_string(),
+                done,
+                total,
+            });
+            return;
+        }
+        match ev {
+            DownloadEvent::Init(_) => self.out.send(&Event::Download {
+                file: file.to_string(),
+                done: 0,
+                total: 0,
+            }),
+            DownloadEvent::Progress(p) => self.out.send(&Event::Download {
+                file: file.to_string(),
+                done: p.downloaded.max(0) as u64,
+                total: p.total.max(0) as u64,
+            }),
+            DownloadEvent::Retry(_) => self
+                .out
+                .log(LogLevel::Warning, format!("Retrying download of {file}")),
+            DownloadEvent::Completed(c) => self.out.send(&Event::DownloadDone {
+                file: file.to_string(),
+                ok: c.result != DownloadResult::Failed,
+            }),
+        }
+    }
+
+    fn on_question(&self, mut q: AnyQuestion) {
+        if let alpm::Question::InstallIgnorepkg(x) = q.question() {
+            let name = x.pkg().name().to_string();
+            if self.ignore.contains(&name) {
+                // A hold always holds; the user is never asked.
+                questions::apply(&mut q, &Answer::No);
+                self.out.log(LogLevel::Info, format!("{name} is held back"));
+                return;
+            }
+        }
+        let pq = questions::to_proto(&q);
+        let default = questions::default_answer(&pq);
+        if self.stdin_closed.get() {
+            questions::apply(&mut q, &default);
+            return;
+        }
+        let id = self.next_question.get() + 1;
+        self.next_question.set(id);
+        self.out.send(&Event::Question { id, q: pq });
+        loop {
+            match self.rx.recv() {
+                Ok(Msg::Req(Request::Answer { id: got, answer })) if got == id => {
+                    questions::apply(&mut q, &answer);
+                    return;
+                }
+                Ok(Msg::Req(Request::Abort | Request::Cancel)) => {
+                    self.cancelled.set(true);
+                    questions::apply(&mut q, &default);
+                    return;
+                }
+                Ok(Msg::Req(other)) => self.out.log(
+                    LogLevel::Warning,
+                    format!("Ignoring unexpected request: {other:?}"),
+                ),
+                Ok(Msg::Closed) | Err(_) => {
+                    self.stdin_closed.set(true);
+                    questions::apply(&mut q, &default);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn raw_event_cb(ctx: *mut std::os::raw::c_void, ev: *mut alpm_sys::alpm_event_t) {
+    if ctx.is_null() || ev.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cb = unsafe { &*(ctx as *const Cb) };
+        unsafe { cb.on_event(ev) };
+    }));
+}
+
+/// Installs `raw_event_cb` on the handle for as long as it lives; unsets it on drop
+/// (declare it after the `Alpm` so it is dropped first).
+struct EventCb {
+    handle: *mut alpm_sys::alpm_handle_t,
+    _cb: Rc<Cb>,
+}
+
+impl EventCb {
+    fn new(handle: *mut alpm_sys::alpm_handle_t, cb: Rc<Cb>) -> Self {
+        let ctx = Rc::as_ptr(&cb) as *mut std::os::raw::c_void;
+        unsafe { alpm_sys::alpm_option_set_eventcb(handle, Some(raw_event_cb), ctx) };
+        EventCb { handle, _cb: cb }
+    }
+}
+
+impl Drop for EventCb {
+    fn drop(&mut self) {
+        unsafe { alpm_sys::alpm_option_set_eventcb(self.handle, None, std::ptr::null_mut()) };
+    }
+}
+
+/// Publishes the raw handle to the Cancel path for as long as `alpm` lives. Declare it
+/// after the `Alpm` so it is dropped (and the pointer cleared) first, also on unwind.
+struct Registered<'a>(&'a Shared);
+
+impl<'a> Registered<'a> {
+    fn new(shared: &'a Shared, raw: *mut alpm_sys::alpm_handle_t) -> Self {
+        lock(&shared.gate).handle = raw;
+        Registered(shared)
+    }
+}
+
+/// alpm 5.0.2 keeps Alpm::as_ptr private; the local db knows its handle.
+fn raw_handle(alpm: &Alpm) -> *mut alpm_sys::alpm_handle_t {
+    unsafe { alpm_sys::alpm_db_get_handle(alpm.localdb().as_ptr()) }
+}
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        let mut g = lock(&self.0.gate);
+        g.phase = Phase::Done;
+        g.handle = std::ptr::null_mut();
+    }
+}
+
+/// Runs the whole upgrade. Returns the upgraded packages, or the user-facing error.
+/// The caller sends `Finished`.
+pub fn sysupgrade(
+    conf: &Path,
+    ignore: &[String],
+    out: &Arc<Out>,
+    shared: &Arc<Shared>,
+    rx: &Rc<Receiver<Msg>>,
+) -> Result<Vec<Planned>, String> {
+    let (mut alpm, _) = open(&ConfPaths {
+        conf: conf.to_path_buf(),
+        dbpath_override: None,
+    })
+    .map_err(|e| format!("{e:#}"))?;
+    for name in ignore {
+        alpm.add_ignorepkg(name.as_str())
+            .map_err(|e| format!("{e}"))?;
+    }
+    let cb = Rc::new(Cb {
+        out: out.clone(),
+        shared: shared.clone(),
+        rx: rx.clone(),
+        ignore: ignore.to_vec(),
+        stage: Cell::new(None),
+        next_question: Cell::new(0),
+        stdin_closed: Cell::new(false),
+        cancelled: Cell::new(false),
+    });
+    alpm.set_log_cb(cb.clone(), |level, msg, cb: &mut Rc<Cb>| {
+        let level = if level.contains(alpm::LogLevel::ERROR) {
+            LogLevel::Error
+        } else if level.contains(alpm::LogLevel::WARNING) {
+            LogLevel::Warning
+        } else {
+            return;
+        };
+        cb.out.log(level, msg.trim_end());
+    });
+    let raw = raw_handle(&alpm);
+    let _event_cb = EventCb::new(raw, cb.clone());
+    alpm.set_progress_cb(
+        cb.clone(),
+        |p, pkg, pct, howmany, current, cb: &mut Rc<Cb>| {
+            cb.on_progress(p, pkg, pct, howmany, current)
+        },
+    );
+    alpm.set_dl_cb(cb.clone(), |file, ev, cb: &mut Rc<Cb>| {
+        cb.on_download(file, ev)
+    });
+    alpm.set_question_cb(cb.clone(), |q, cb: &mut Rc<Cb>| cb.on_question(q));
+    if let Err(e) = alpm.log_action("cachy-nichy", "starting full system upgrade\n") {
+        out.log(
+            LogLevel::Warning,
+            format!("Could not write to the pacman log: {e}"),
+        );
+    }
+    let lockfile = alpm.lockfile().to_string();
+    let _registered = Registered::new(shared, raw);
+
+    // Sync.
+    shared.set_phase(Phase::Syncing);
+    cb.stage(Stage::Sync);
+    let synced = alpm.syncdbs_mut().update(false);
+    shared.set_phase(Phase::Preparing);
+    synced.map_err(|e| describe(&alpm_failure(e, &lockfile), ignore))?;
+
+    // Prepare.
+    cb.stage(Stage::Prepare);
+    alpm.trans_init(TransFlag::NONE)
+        .map_err(|e| describe(&alpm_failure(e, &lockfile), ignore))?;
+    let res = prepare_and_commit(&mut alpm, &cb, rx, ignore, &lockfile);
+    shared.set_phase(Phase::Done);
+    if let Err(e) = alpm.trans_release() {
+        out.log(
+            LogLevel::Warning,
+            format!("Releasing the transaction failed: {e}"),
+        );
+    }
+    res
+}
+
+fn prepare_and_commit(
+    alpm: &mut Alpm,
+    cb: &Cb,
+    rx: &Receiver<Msg>,
+    ignore: &[String],
+    lockfile: &str,
+) -> Result<Vec<Planned>, String> {
+    alpm.sync_sysupgrade(false)
+        .map_err(|e| describe(&alpm_failure(e, lockfile), ignore))?;
+    if let Err(e) = alpm.trans_prepare() {
+        return Err(describe(&prepare_failure(&e, lockfile), ignore));
+    }
+    if cb.cancelled.get() {
+        return Err(CANCELLED.into());
+    }
+    let install: Vec<Planned> = alpm
+        .trans_add()
+        .iter()
+        .map(|p| Planned {
+            name: p.name().to_string(),
+            old: alpm
+                .localdb()
+                .pkg(p.name())
+                .ok()
+                .map(|l| l.version().to_string()),
+            new: p.version().to_string(),
+            download_size: p.download_size().max(0) as u64,
+        })
+        .collect();
+    let remove: Vec<String> = alpm
+        .trans_remove()
+        .iter()
+        .map(|p| p.name().to_string())
+        .collect();
+    if install.is_empty() && remove.is_empty() {
+        cb.stage(Stage::Done);
+        return Ok(vec![]);
+    }
+    let download_total = install.iter().map(|p| p.download_size).sum();
+    cb.out.send(&Event::Plan {
+        install: install.clone(),
+        remove,
+        download_total,
+    });
+
+    // Nothing is installed until the user has seen the plan and said Proceed.
+    loop {
+        match rx.recv() {
+            Ok(Msg::Req(Request::Proceed)) => break,
+            Ok(Msg::Req(Request::Abort | Request::Cancel)) => return Err(CANCELLED.into()),
+            Ok(Msg::Req(other)) => cb.out.log(
+                LogLevel::Warning,
+                format!("Ignoring unexpected request: {other:?}"),
+            ),
+            Ok(Msg::Closed) | Err(_) => {
+                return Err("Input closed before the update was confirmed".into());
+            }
+        }
+    }
+    cb.shared.set_phase(Phase::Downloading);
+    // A Cancel sent right after Proceed was queued before the phase change; honour it.
+    while let Ok(m) = rx.try_recv() {
+        match m {
+            Msg::Req(Request::Abort | Request::Cancel) => return Err(CANCELLED.into()),
+            Msg::Closed => {
+                cb.stdin_closed.set(true);
+                break;
+            }
+            Msg::Req(other) => cb.out.log(
+                LogLevel::Warning,
+                format!("Ignoring unexpected request: {other:?}"),
+            ),
+        }
+    }
+    let committed = alpm.trans_commit();
+    cb.shared.set_phase(Phase::Done);
+    if let Err(e) = committed {
+        return Err(describe(&commit_failure(&e, lockfile), ignore));
+    }
+    cb.stage(Stage::Done);
+    Ok(install)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(h: &[&str]) -> Vec<String> {
+        h.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn lock_message() {
+        let f = Failure::Locked {
+            lockfile: "/var/lib/pacman/db.lck".into(),
+        };
+        assert_eq!(
+            describe(&f, &[]),
+            "Another package manager is running (database locked: /var/lib/pacman/db.lck)"
+        );
+    }
+
+    #[test]
+    fn unsatisfied_deps_name_holds_and_dedupe() {
+        let m = |t: &str, d: &str, n: &str| MissingDep {
+            target: t.into(),
+            dep: d.into(),
+            name: n.into(),
+        };
+        let f = Failure::UnsatisfiedDeps {
+            missing: vec![
+                m("app", "libbar>=2.0", "libbar"),
+                m("app", "libbar>=2.0", "libbar"),
+                m("tool", "libqux=3", "libqux"),
+            ],
+            msg: "could not satisfy dependencies".into(),
+        };
+        assert_eq!(
+            describe(&f, &held(&["libbar"])),
+            "libbar is held back but app needs it. Release the hold on libbar (h) and try again.\n\
+             tool needs libqux=3, which can't be installed"
+        );
+    }
+
+    #[test]
+    fn conflicts_and_file_conflicts() {
+        let f = Failure::ConflictingDeps {
+            pairs: vec![("a".into(), "b".into())],
+            msg: "x".into(),
+        };
+        assert_eq!(describe(&f, &[]), "a and b conflict");
+        let f = Failure::FileConflicts {
+            conflicts: vec![
+                FileConflict {
+                    target: "a".into(),
+                    file: "/usr/bin/x".into(),
+                    other: Some("b".into()),
+                },
+                FileConflict {
+                    target: "a".into(),
+                    file: "/usr/bin/y".into(),
+                    other: None,
+                },
+            ],
+            msg: "x".into(),
+        };
+        assert_eq!(
+            describe(&f, &[]),
+            "/usr/bin/x exists in both a and b\n/usr/bin/y already exists on disk (owned by nothing)"
+        );
+    }
+
+    #[test]
+    fn empty_detail_falls_back_to_alpm_message() {
+        let f = Failure::UnsatisfiedDeps {
+            missing: vec![],
+            msg: "could not satisfy dependencies".into(),
+        };
+        assert_eq!(describe(&f, &[]), "could not satisfy dependencies");
+        assert_eq!(describe(&Failure::Other("boom".into()), &[]), "boom");
+    }
+}

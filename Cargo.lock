@@ -211,6 +211,7 @@ dependencies = [
  "anyhow",
  "nichy-fixtures",
  "pacmanconf",
+ "tempfile",
 ]
 
 [[package]]
@@ -231,6 +232,20 @@ dependencies = [
  "tar",
  "tempfile",
  "zstd",
+]
+
+[[package]]
+name = "nichy-helper"
+version = "0.1.0"
+dependencies = [
+ "alpm",
+ "alpm-sys",
+ "anyhow",
+ "libc",
+ "nichy-alpm",
+ "nichy-fixtures",
+ "nichy-proto",
+ "pacmanconf",
 ]
 
 [[package]]
