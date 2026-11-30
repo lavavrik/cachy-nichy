@@ -8,7 +8,9 @@ use std::io;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use nichy_post::{DM_UNITS, is_network_unit, parse_checkservices};
+use nichy_post::{
+    DM_UNITS, account_db_refusal, is_account_db, is_network_unit, parse_checkservices,
+};
 use nichy_proto::{Event, LogLevel, PacnewAction};
 
 /// Runs external programs. Faked in tests so nothing touches the real system.
@@ -190,6 +192,7 @@ pub fn pacnew(sys: &dyn Sys, path: &str, action: PacnewAction) -> Result<(), Str
         return Err(refuse());
     }
     match action {
+        PacnewAction::Replace if is_account_db(original) => Err(account_db_refusal(original)),
         PacnewAction::Replace => std::fs::rename(path, original)
             .map_err(|e| format!("Couldn't replace {original} with {path}: {e}")),
         PacnewAction::Remove => {
@@ -570,6 +573,29 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "new");
         assert!(!new.exists());
         assert_eq!(sys.calls(), vec!["pacdiff -o", "pacdiff -o"]);
+    }
+
+    #[test]
+    fn pacnew_refuses_replacing_account_dbs() {
+        for original in ["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow"] {
+            let p = format!("{original}.pacnew");
+            let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("{p}\n"));
+            assert_eq!(
+                pacnew(&sys, &p, PacnewAction::Replace),
+                Err(format!(
+                    "Refusing to replace {original}: it holds your user accounts. Use m to merge it with pacdiff."
+                ))
+            );
+            // Remove is still allowed: it gets past the checks (and fails here only
+            // because the file doesn't exist or isn't ours).
+            let removed = pacnew(&sys, &p, PacnewAction::Remove);
+            assert!(
+                removed
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("Couldn't remove {p}"))),
+                "{removed:?}"
+            );
+        }
     }
 
     #[test]

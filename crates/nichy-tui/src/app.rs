@@ -10,7 +10,9 @@ use nichy_alpm::Update;
 use nichy_core::holds::Holds;
 use nichy_core::news::{self, NewsItem};
 use crate::summary::{ItemKind, ItemState};
-use nichy_core::post::{ArchUpdateConf, PostFacts, is_sensitive_config};
+use nichy_core::post::{
+    ArchUpdateConf, PostFacts, account_db_refusal, is_account_db, is_sensitive_config,
+};
 use nichy_proto::{Answer, Event, PacnewAction, Planned, Question, Request, Stage};
 
 /// Warning shown in the RemovePkgs question popup.
@@ -642,8 +644,13 @@ impl App {
                     }
                     KeyCode::Char('r') | KeyCode::Char('x') => {
                         if let Some(path) = cur {
+                            let orig = path.strip_suffix(".pacnew").unwrap_or(&path);
+                            if k.code == KeyCode::Char('r') && is_account_db(orig) {
+                                // The helper refuses it too; only merging is offered.
+                                self.show_toast(account_db_refusal(orig), std::time::Instant::now());
+                                return Effect::None;
+                            }
                             let (action, sensitive) = if k.code == KeyCode::Char('r') {
-                                let orig = path.strip_suffix(".pacnew").unwrap_or(&path);
                                 (PacnewAction::Replace, is_sensitive_config(orig))
                             } else {
                                 (PacnewAction::Remove, false)
@@ -1479,6 +1486,24 @@ mod tests {
         assert!(post(&b).restartable().is_empty());
         assert_eq!(b.handle_key(key(KeyCode::Enter)), Effect::None);
         assert!(b.popup.is_none());
+    }
+
+    #[test]
+    fn replace_on_an_account_db_is_refused_with_a_toast() {
+        let mut f = facts();
+        f.pacnew = Ok(vec!["/etc/shadow.pacnew".into()]);
+        let mut a = done_app(f, &[]);
+        a.handle_key(key(KeyCode::Enter));
+        assert!(matches!(a.popup, Some(Popup::PacnewList { .. })));
+        assert_eq!(a.handle_key(ch('r')), Effect::None);
+        assert!(matches!(a.popup, Some(Popup::PacnewList { .. })), "{:?}", a.popup);
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("Refusing to replace /etc/shadow: it holds your user accounts. Use m to merge it with pacdiff.")
+        );
+        // Delete still asks.
+        a.handle_key(ch('x'));
+        assert!(matches!(a.popup, Some(Popup::ConfirmPacnew { action: PacnewAction::Remove, .. })));
     }
 
     #[test]

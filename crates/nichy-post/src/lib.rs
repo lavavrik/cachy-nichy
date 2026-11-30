@@ -33,6 +33,19 @@ pub fn is_network_unit(unit: &str) -> bool {
         .any(|n| stem == *n || stem.strip_prefix(n).is_some_and(|r| r.starts_with('-')))
 }
 
+/// The account databases: replacing one with its `.pacnew` would drop every user added
+/// since the package's default, so only merging is offered.
+pub const ACCOUNT_DBS: &[&str] = &["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow"];
+
+pub fn is_account_db(original: &str) -> bool {
+    ACCOUNT_DBS.contains(&original)
+}
+
+/// Why Replace is refused for an account database (the helper's error and the TUI's toast).
+pub fn account_db_refusal(original: &str) -> String {
+    format!("Refusing to replace {original}: it holds your user accounts. Use m to merge it with pacdiff.")
+}
+
 pub fn is_sensitive_config(original: &str) -> bool {
     const SENSITIVE: &[&str] = &[
         "/etc/resolv.conf",
@@ -175,6 +188,19 @@ mod tests {
         }
         assert!(!is_network_unit("sshd.service"));
         assert!(!is_network_unit("networkd-dispatcher-ish.service"));
+    }
+
+    #[test]
+    fn account_dbs() {
+        for f in ["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow"] {
+            assert!(is_account_db(f), "{f}");
+        }
+        assert!(!is_account_db("/etc/fstab"));
+        assert!(!is_account_db("/etc/passwd-"));
+        assert_eq!(
+            account_db_refusal("/etc/shadow"),
+            "Refusing to replace /etc/shadow: it holds your user accounts. Use m to merge it with pacdiff."
+        );
     }
 
     #[test]
