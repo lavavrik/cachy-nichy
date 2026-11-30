@@ -159,10 +159,10 @@ mod tests {
     }
     impl Runner for Fake {
         fn run(&self, argv: &[&str]) -> std::io::Result<Output> {
-            if let Some((prefix, d)) = self.sleep_on {
-                if argv[0] == prefix {
-                    std::thread::sleep(d);
-                }
+            if let Some((prefix, d)) = self.sleep_on
+                && argv[0] == prefix
+            {
+                std::thread::sleep(d);
             }
             match self.map.get(argv.join(" ").as_str()) {
                 Some((code, o, e)) => Ok(Output {
