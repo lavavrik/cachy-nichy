@@ -569,6 +569,18 @@ fn service_results_render() {
 }
 
 #[test]
+fn restart_results_stay_when_no_service_is_left() {
+    let mut a = post_app(full_facts(), vec![]);
+    let p = post_mut(&mut a);
+    p.service_results = vec![("sshd.service".into(), true, "active".into())];
+    p.rebuild_items();
+    p.set_state(ItemKind::Services, ItemState::Done("Restarted 1 service(s)".into()));
+    let t = text(&a, 130, 30);
+    assert!(t.contains("⚙ No services use old files now · Restarted 1 service(s)"), "{t}");
+    assert!(t.contains("✓ sshd.service active"), "{t}");
+}
+
+#[test]
 fn nothing_else_to_do() {
     let a = post_app(
         PostFacts {

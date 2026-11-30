@@ -1457,6 +1457,31 @@ mod tests {
     }
 
     #[test]
+    fn rescan_after_restart_keeps_results_and_drops_restarted_units() {
+        // Some units left: the restarted one is no longer offered.
+        let mut a = done_app(facts(), &["a.service", "b.service"]);
+        a.popup = Some(Popup::ServicesPick { units: vec!["a.service".into(), "b.service".into()], checked: vec![true, false], sel: 0 });
+        a.handle_key(key(KeyCode::Enter));
+        a.on_event(Event::ServiceResult { unit: "a.service".into(), active: true, state: "active".into() });
+        a.on_event(Event::Services { units: vec!["b.service".into()] });
+        a.on_event(Event::Finished { ok: true, error: None, upgraded: vec![] });
+        assert_eq!(post(&a).restartable(), vec!["b.service".to_string()]);
+        assert_eq!(post(&a).items[0], (ItemKind::Services, ItemState::Done("Restarted 1 service(s)".into())));
+        assert_eq!(post(&a).service_results.len(), 1);
+        // Nothing left: the item stays while it has results, and offers nothing.
+        let mut b = done_app(facts(), &["a.service"]);
+        b.popup = Some(Popup::ServicesPick { units: vec!["a.service".into()], checked: vec![true], sel: 0 });
+        b.handle_key(key(KeyCode::Enter));
+        b.on_event(Event::ServiceResult { unit: "a.service".into(), active: true, state: "active".into() });
+        b.on_event(Event::Services { units: vec![] });
+        b.on_event(Event::Finished { ok: true, error: None, upgraded: vec![] });
+        assert_eq!(post(&b).items, vec![(ItemKind::Services, ItemState::Done("Restarted 1 service(s)".into()))]);
+        assert!(post(&b).restartable().is_empty());
+        assert_eq!(b.handle_key(key(KeyCode::Enter)), Effect::None);
+        assert!(b.popup.is_none());
+    }
+
+    #[test]
     fn pacnew_diff_cleared_when_list_changes() {
         let mut f = facts();
         f.pacnew = Ok(vec!["/etc/a.pacnew".into(), "/etc/b.pacnew".into()]);

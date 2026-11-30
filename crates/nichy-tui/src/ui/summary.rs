@@ -32,7 +32,12 @@ fn item_text(post: &PostState, kind: ItemKind) -> String {
         ItemKind::Reboot => "⟳ Reboot to start the new kernel".into(),
         ItemKind::Services => {
             let all = post.services.as_deref().unwrap_or_default();
-            format!("⚙ {} services use old files: {}", all.len(), first_three(all))
+            if all.is_empty() {
+                // Only the restart results are left to show.
+                "⚙ No services use old files now".into()
+            } else {
+                format!("⚙ {} services use old files: {}", all.len(), first_three(all))
+            }
         }
         ItemKind::Pacnew => match facts.map(|f| &f.pacnew) {
             Some(Ok(p)) => format!("≡ {} .pacnew files to review", p.len()),

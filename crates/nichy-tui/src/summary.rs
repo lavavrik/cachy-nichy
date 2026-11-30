@@ -58,7 +58,11 @@ impl PostState {
         {
             kinds.push(ItemKind::Reboot);
         }
-        if !self.restartable().is_empty() || !self.after_reboot().is_empty() {
+        // Kept while it shows restart results, even once no service uses old files.
+        if !self.restartable().is_empty()
+            || !self.after_reboot().is_empty()
+            || !self.service_results.is_empty()
+        {
             kinds.push(ItemKind::Services);
         }
         if let Some(f) = &self.facts {

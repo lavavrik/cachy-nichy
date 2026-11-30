@@ -75,7 +75,8 @@ pub fn scan_services(sys: &dyn Sys) -> Result<Vec<String>, String> {
     Ok(parse_checkservices(&String::from_utf8_lossy(&o.stdout)))
 }
 
-/// Restarts `units` one at a time after a daemon-reload, reporting each unit's state.
+/// Restarts `units` one at a time after a daemon-reload, reporting each unit's state,
+/// then sends a fresh `Services` list (a failed rescan is only a warning).
 /// The whole request is refused (before anything runs) if any unit isn't in a fresh scan
 /// or is a network/Bluetooth unit. Returns whether every unit ended up active.
 pub fn restart_services(
@@ -138,6 +139,11 @@ pub fn restart_services(
             active,
             state,
         });
+    }
+    // The restarted units no longer use old files: send the fresh list.
+    match scan_services(sys) {
+        Ok(units) => out(Event::Services { units }),
+        Err(e) => log(out, LogLevel::Warning, format!("Service scan failed: {e}")),
     }
     Ok(all_active)
 }
@@ -225,12 +231,22 @@ mod tests {
     #[derive(Default)]
     struct FakeSys {
         replies: HashMap<String, (i32, String)>,
+        /// One-shot replies, used (in order) before `replies`.
+        queued: RefCell<HashMap<String, std::collections::VecDeque<(i32, String)>>>,
         calls: RefCell<Vec<String>>,
     }
 
     impl FakeSys {
         fn reply(mut self, key: &str, code: i32, stdout: &str) -> Self {
             self.replies.insert(key.into(), (code, stdout.into()));
+            self
+        }
+        fn reply_once(self, key: &str, code: i32, stdout: &str) -> Self {
+            self.queued
+                .borrow_mut()
+                .entry(key.into())
+                .or_default()
+                .push_back((code, stdout.into()));
             self
         }
         fn calls(&self) -> Vec<String> {
@@ -243,11 +259,19 @@ mod tests {
             let full = argv.join(" ");
             self.calls.borrow_mut().push(full.clone());
             let short = argv[..argv.len().min(2)].join(" ");
-            let (code, stdout) = self
-                .replies
-                .get(&full)
-                .or_else(|| self.replies.get(&short))
-                .cloned()
+            let queued = {
+                let mut q = self.queued.borrow_mut();
+                [&full, &short]
+                    .into_iter()
+                    .find_map(|k| q.get_mut(k.as_str()).and_then(|v| v.pop_front()))
+            };
+            let (code, stdout) = queued
+                .or_else(|| {
+                    self.replies
+                        .get(&full)
+                        .or_else(|| self.replies.get(&short))
+                        .cloned()
+                })
                 .unwrap_or((0, String::new()));
             Ok(Output {
                 status: ExitStatus::from_raw(code << 8),
@@ -347,7 +371,7 @@ mod tests {
         let calls = sys.calls();
         assert!(calls[0].starts_with("checkservices "));
         assert_eq!(
-            &calls[1..],
+            &calls[1..8],
             &[
                 "systemctl daemon-reload",
                 "systemctl restart a.service",
@@ -359,8 +383,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            *evs.borrow(),
-            vec![
+            evs.borrow()[..2],
+            [
                 Event::ServiceResult {
                     unit: "a.service".into(),
                     active: true,
@@ -376,6 +400,60 @@ mod tests {
     }
 
     #[test]
+    fn restart_rescans_and_emits_services() {
+        let evs = RefCell::new(Vec::new());
+        let out = |e| evs.borrow_mut().push(e);
+        let sys = FakeSys::default()
+            .reply_once(SCAN, 0, &scan_output(&["a.service", "b.service"]))
+            .reply_once(SCAN, 0, &scan_output(&["b.service"]))
+            .reply("systemctl is-active", 0, "active\n");
+        assert_eq!(
+            restart_services(&sys, &units(&["a.service"]), &out),
+            Ok(true)
+        );
+        let calls = sys.calls();
+        assert!(
+            calls.last().unwrap().starts_with("checkservices "),
+            "{calls:?}"
+        );
+        assert_eq!(
+            *evs.borrow(),
+            vec![
+                Event::ServiceResult {
+                    unit: "a.service".into(),
+                    active: true,
+                    state: "active".into()
+                },
+                Event::Services {
+                    units: units(&["b.service"])
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_rescan_after_restart_is_a_warning() {
+        let evs = RefCell::new(Vec::new());
+        let out = |e| evs.borrow_mut().push(e);
+        let sys = FakeSys::default()
+            .reply_once(SCAN, 0, &scan_output(&["a.service"]))
+            .reply_once(SCAN, 1, "")
+            .reply("systemctl is-active", 0, "active\n");
+        assert_eq!(
+            restart_services(&sys, &units(&["a.service"]), &out),
+            Ok(true)
+        );
+        let evs = evs.borrow();
+        assert_eq!(evs.len(), 2, "{evs:?}");
+        assert!(matches!(&evs[0], Event::ServiceResult { .. }));
+        assert!(
+            matches!(&evs[1], Event::Log { level: LogLevel::Warning, line }
+                if line.starts_with("Service scan failed: ")),
+            "{evs:?}"
+        );
+    }
+
+    #[test]
     fn restart_reports_inactive_unit() {
         let evs = RefCell::new(Vec::new());
         let out = |e| evs.borrow_mut().push(e);
@@ -387,8 +465,8 @@ mod tests {
             Ok(false)
         );
         assert_eq!(
-            *evs.borrow(),
-            vec![Event::ServiceResult {
+            evs.borrow()[..1],
+            [Event::ServiceResult {
                 unit: "a.service".into(),
                 active: false,
                 state: "failed".into()
