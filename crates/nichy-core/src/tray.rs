@@ -24,6 +24,23 @@ fn write_atomic(p: &Paths, name: &str, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// In-place write (truncate, one write, flush), as upstream's `echo > tray_icon`.
+/// The tray watches this file's inode with inotify, so it must not be replaced.
+fn write_in_place(p: &Paths, name: &str, content: &str) -> Result<()> {
+    use std::io::Write;
+    fs::create_dir_all(&p.state_dir)?;
+    let path = p.state_dir.join(name);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    f.write_all(content.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+    f.flush()?;
+    Ok(())
+}
+
 fn first_word(line: &str) -> &str {
     line.split_whitespace().next().unwrap_or("")
 }
@@ -88,7 +105,7 @@ fn set_icon(p: &Paths) -> Result<()> {
     } else {
         format!("cachy-update-{style}\n")
     };
-    write_atomic(p, ICON, &icon)
+    write_in_place(p, ICON, &icon)
 }
 
 /// After a successful update: keep only still-held packages in the pending list,
@@ -211,6 +228,26 @@ mod tests {
         let held: BTreeSet<String> = ["mesa".to_string(), "foo".to_string()].into();
         filter_held(&p, &held).unwrap();
         assert_eq!(r(&p, "tray_icon"), "cachy-update-dark\n");
+    }
+
+    #[test]
+    fn tray_icon_is_rewritten_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let (_d, p) = setup();
+        let ino = |p: &Paths| fs::metadata(p.state_dir.join("tray_icon")).unwrap().ino();
+        w(&p, "tray_icon", "cachy-update_updates-available-blue\n");
+        w(&p, "last_updates_check_packages", "mesa 1 -> 2\n");
+        w(&p, "last_updates_check", "mesa 1 -> 2\n");
+        let before = ino(&p);
+        set_icon(&p).unwrap();
+        assert_eq!(ino(&p), before, "set_icon");
+        let held: BTreeSet<String> = ["mesa".to_string()].into();
+        filter_held(&p, &held).unwrap();
+        assert_eq!(ino(&p), before, "filter_held");
+        assert_eq!(r(&p, "tray_icon"), "cachy-update-blue\n");
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        after_successful_update(&p, today, &[]).unwrap();
+        assert_eq!(ino(&p), before, "after_successful_update");
     }
 
     #[test]
