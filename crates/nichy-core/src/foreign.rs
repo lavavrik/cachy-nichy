@@ -95,7 +95,10 @@ fn check_aur(r: &dyn Runner) -> Option<Result<Vec<ForeignUpdate>, String>> {
             let out = String::from_utf8_lossy(&o.stdout);
             if o.status.success() {
                 Some(Ok(parse_paru_qua(&out)))
-            } else if o.status.code() == Some(1) && out.trim().is_empty() {
+            } else if o.status.code() == Some(1)
+                && out.trim().is_empty()
+                && String::from_utf8_lossy(&o.stderr).trim().is_empty()
+            {
                 // paru -Qua exits 1 with no output when nothing is outdated.
                 Some(Ok(vec![]))
             } else {
@@ -254,6 +257,20 @@ mod tests {
             Duration::from_secs(5),
         );
         assert_eq!(l.aur, Some(Ok(vec![])));
+    }
+
+    #[test]
+    fn paru_exit_1_empty_stdout_with_stderr_is_error() {
+        let mut m = full();
+        m.insert(PARU, (1, "", "error: failed retrieving file"));
+        let l = check(
+            arc(Fake {
+                map: m,
+                sleep_on: None,
+            }),
+            Duration::from_secs(5),
+        );
+        assert_eq!(l.aur, Some(Err("error: failed retrieving file".into())));
     }
 
     #[test]
