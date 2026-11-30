@@ -1,0 +1,738 @@
+//! `cachy-nichy`: the TUI, `--check` for cachy-update's timer, and `--setup`/`--unsetup`.
+//!
+//! The terminal guard (raw mode, alternate screen, panic hook) is adapted from puppy's
+//! `puppy-tui/src/runtime.rs` (MIT OR Apache-2.0).
+//!
+//! # Input across terminal suspensions
+//!
+//! Before `sudo -v` and the fallback `sudo pacman -Syu` the terminal is handed back
+//! (alternate screen left, raw mode off, cursor shown). crossterm's `EventStream` keeps a
+//! background thread that blocks *reading the tty* whenever the stream last returned
+//! `Pending`, so it would race sudo for the password keystrokes (and later deliver them as
+//! key presses). crossterm has no public way to pause that thread; dropping the stream is
+//! what stops it (its `Drop` wakes the blocked poll and the thread exits). So [`Input`]
+//! is the long-lived input source and owns an `Option<EventStream>`: `pause()` drops the
+//! stream, `resume()` makes a new one. Events crossterm already parsed live in its global
+//! reader queue, not in the stream, so a new stream delivers them: nothing is lost and
+//! nothing is delivered twice. While paused, the tty belongs to the child process only.
+//! (Side effect: the dropped stream leaves a stale wake-up in crossterm's reader, so
+//! after a pause nothing may query the cursor position; see [`Tui::resume`].)
+
+mod setup;
+
+use std::collections::BTreeSet;
+use std::io::{self, IsTerminal, Write};
+use std::panic::{self, PanicHookInfo};
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::NaiveDate;
+use crossterm::event::{Event as TermEvent, EventStream};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use crossterm::{cursor, execute};
+use futures_util::StreamExt;
+use nichy_alpm::{ConfPaths, Update};
+use nichy_core::client::{self, HelperClient};
+use nichy_core::holds::Holds;
+use nichy_core::news::{self, NewsItem};
+use nichy_core::paths::Paths;
+use nichy_core::tray;
+use nichy_proto::{Event, LogLevel, Planned, Request};
+use nichy_tui::app::{App, Effect, Popup, Screen};
+use nichy_tui::run_state::DoneState;
+use nichy_tui::theme::{Theme, ThemeChoice};
+use nichy_tui::ui;
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
+
+/// Minimum time between two frames.
+const FRAME: Duration = Duration::from_millis(50);
+/// Animation tick (spinners, progress, toast expiry).
+const TICK: Duration = Duration::from_millis(100);
+/// Timeout for syncing the temporary databases at startup.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+const USAGE: &str = "\
+Usage: cachy-nichy [--check | --setup | --unsetup]
+
+  (no option)  open the updater
+  --check      run \"arch-update --check\", then leave held packages out of the tray state
+  --setup      make cachy-update's tray open cachy-nichy and its timer run --check
+  --unsetup    undo --setup
+";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Tui,
+    Check,
+    Setup,
+    Unsetup,
+    Help,
+    Version,
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Mode, String> {
+    let args: Vec<String> = args.into_iter().collect();
+    match args.as_slice() {
+        [] => Ok(Mode::Tui),
+        [a] => match a.as_str() {
+            "--check" => Ok(Mode::Check),
+            "--setup" => Ok(Mode::Setup),
+            "--unsetup" => Ok(Mode::Unsetup),
+            "-h" | "--help" => Ok(Mode::Help),
+            "-V" | "--version" => Ok(Mode::Version),
+            other => Err(format!("unknown option {other:?}")),
+        },
+        _ => Err("expected at most one option".into()),
+    }
+}
+
+fn main() -> ExitCode {
+    let mode = match parse_args(std::env::args().skip(1)) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("cachy-nichy: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = match mode {
+        Mode::Help => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Mode::Version => {
+            println!("cachy-nichy {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Mode::Check => return run_check(),
+        Mode::Setup => home().and_then(|h| {
+            setup::setup(&h, &setup::systemctl)?;
+            println!("cachy-update's tray now opens cachy-nichy, and its timer runs \"cachy-nichy --check\".");
+            println!("Undo with: cachy-nichy --unsetup");
+            Ok(())
+        }),
+        Mode::Unsetup => home().and_then(|h| {
+            setup::unsetup(&h, &setup::systemctl)?;
+            println!("cachy-update is back to its own updater and check.");
+            Ok(())
+        }),
+        Mode::Tui => run_tui_blocking(),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cachy-nichy: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn home() -> Result<PathBuf> {
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(h) if h.is_absolute() => Ok(h),
+        _ => bail!("HOME is not set"),
+    }
+}
+
+/// `--check`: arch-update's own check (notifications, AUR, flatpak), then drop held
+/// packages from the tray state. Exits with arch-update's status.
+fn run_check() -> ExitCode {
+    let status = std::process::Command::new("arch-update").arg("--check").status();
+    let code = match &status {
+        Ok(s) => exit_code(s),
+        Err(e) => {
+            eprintln!("cachy-nichy: couldn't run \"arch-update --check\": {e}");
+            1
+        }
+    };
+    let paths = Paths::from_env();
+    match Holds::load(&paths) {
+        Ok(h) => {
+            if let Err(e) = tray::filter_held(&paths, &h.held) {
+                eprintln!("cachy-nichy: couldn't update the tray state: {e:#}");
+            }
+        }
+        Err(e) => eprintln!("cachy-nichy: {e:#}"),
+    }
+    ExitCode::from(code)
+}
+
+/// The exit code to pass on for a child's status (1 if it died from a signal).
+fn exit_code(s: &ExitStatus) -> u8 {
+    s.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)
+}
+
+// ---------------------------------------------------------------------------------------
+// Pure helpers
+
+/// The held updates that were ignored and are therefore still pending after a run.
+fn remaining_held(ignored: &[String], upgraded: &[Planned]) -> Vec<String> {
+    ignored.iter().filter(|n| !upgraded.iter().any(|p| &p.name == *n)).cloned().collect()
+}
+
+/// After a successful run: rewrite the tray state. A failure is added to the Done log.
+fn record_success(paths: &Paths, today: NaiveDate, remaining: &[String], done: &mut DoneState) {
+    if let Err(e) = tray::after_successful_update(paths, today, remaining) {
+        done.log_tail.push(format!("Couldn't update the tray state: {e:#}"));
+    }
+}
+
+/// Saves the holds and drops held packages from the tray state. Returns a toast on failure.
+fn save_holds(paths: &Paths, holds: &Holds) -> Option<String> {
+    if let Err(e) = holds.save(paths) {
+        return Some(format!("Couldn't save holds: {e:#}"));
+    }
+    tray::filter_held(paths, &holds.held)
+        .err()
+        .map(|e| format!("Couldn't update the tray state: {e:#}"))
+}
+
+/// The Done screen after the fallback `sudo pacman -Syu`.
+fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneState {
+    match status {
+        Ok(s) if s.success() => DoneState {
+            ok: true,
+            kernel_updated: kernel_pending,
+            log_tail: vec!["Updated with \"sudo pacman -Syu\" in the terminal.".into()],
+            ..Default::default()
+        },
+        Ok(s) => DoneState {
+            ok: false,
+            error: Some(format!("\"sudo pacman -Syu\" did not finish successfully ({s}).")),
+            ..Default::default()
+        },
+        Err(e) => DoneState {
+            ok: false,
+            error: Some(format!("Couldn't run \"sudo pacman -Syu\": {e}")),
+            ..Default::default()
+        },
+    }
+}
+
+/// The unprivileged update check: sync a private copy of the sync dbs, then compare.
+fn check_updates(tmp: &Path, held: &BTreeSet<String>) -> Result<Vec<Update>> {
+    let conf = ConfPaths::default().conf;
+    let db = nichy_alpm::sync_temp(&conf, tmp, CHECK_TIMEOUT)?;
+    let (alpm, _) = nichy_alpm::open(&ConfPaths { conf, dbpath_override: Some(db) })?;
+    Ok(nichy_alpm::compute(&alpm, held))
+}
+
+// ---------------------------------------------------------------------------------------
+// Terminal
+
+/// Whether the terminal is in TUI mode (restoring it is then due).
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+type PanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// The terminal in TUI mode while alive. Dropping it restores the terminal; a panic hook
+/// restores it before the panic message is printed.
+struct TerminalGuard {
+    previous_hook: Option<Arc<PanicHook>>,
+}
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        let previous: Arc<PanicHook> = Arc::new(panic::take_hook());
+        let chained = previous.clone();
+        panic::set_hook(Box::new(move |info| {
+            leave_tui();
+            chained(info);
+        }));
+        let guard = TerminalGuard { previous_hook: Some(previous) };
+        enter_tui()?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        leave_tui();
+        if !std::thread::panicking()
+            && let Some(previous) = self.previous_hook.take()
+        {
+            drop(panic::take_hook());
+            panic::set_hook(Box::new(move |info| previous(info)));
+        }
+    }
+}
+
+fn enter_tui() -> io::Result<()> {
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    enable_raw_mode()?;
+    execute!(io::stdout(), EnterAlternateScreen, cursor::Hide)
+}
+
+/// Leaves TUI mode; idempotent. Each step is attempted even if one fails.
+fn leave_tui() {
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let mut out = io::stdout();
+    let _ = execute!(out, LeaveAlternateScreen);
+    let _ = execute!(out, cursor::Show);
+    let _ = disable_raw_mode();
+    let _ = out.flush();
+}
+
+/// Terminal input that can be paused while a child process owns the tty (see the
+/// module docs).
+struct Input {
+    stream: Option<EventStream>,
+}
+
+impl Input {
+    fn new() -> Self {
+        Self { stream: Some(EventStream::new()) }
+    }
+
+    /// Stops crossterm's tty reader thread. Parsed but unread events stay queued.
+    fn pause(&mut self) {
+        self.stream = None;
+    }
+
+    fn resume(&mut self) {
+        if self.stream.is_none() {
+            self.stream = Some(EventStream::new());
+        }
+    }
+
+    async fn next(&mut self) -> Option<io::Result<TermEvent>> {
+        match &mut self.stream {
+            Some(s) => s.next().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The TUI
+
+type Term = Terminal<CrosstermBackend<io::Stdout>>;
+
+fn run_tui_blocking() -> Result<()> {
+    if !io::stdout().is_terminal() || !io::stdin().is_terminal() {
+        bail!("cachy-nichy needs an interactive terminal");
+    }
+    let paths = Paths::from_env();
+    let holds = Holds::load(&paths)?;
+    let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
+    let result = rt.block_on(run_tui(paths, holds));
+    // A check still syncing (spawn_blocking) must not keep the process alive.
+    rt.shutdown_background();
+    result
+}
+
+async fn run_tui(paths: Paths, holds: Holds) -> Result<()> {
+    let theme = Theme::detect(ThemeChoice::Auto, &|k| std::env::var(k).ok());
+    let guard = TerminalGuard::enter().context("cannot set up the terminal")?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    terminal.clear()?;
+    let mut tui = Tui {
+        app: App::new(theme, holds),
+        paths,
+        terminal,
+        input: Input::new(),
+        client: None,
+        check: None,
+        news: None,
+        check_dirs: Vec::new(),
+        ignored: Vec::new(),
+        dirty: true,
+        quit: false,
+    };
+    tui.start_check();
+    tui.news = Some(tokio::spawn(news::fetch()));
+    let result = tui.run().await;
+    drop(tui.terminal);
+    drop(guard);
+    // Kept until here: a timed-out sync thread may still be writing to them.
+    drop(tui.check_dirs);
+    result
+}
+
+struct Tui {
+    app: App,
+    paths: Paths,
+    terminal: Term,
+    input: Input,
+    client: Option<HelperClient>,
+    check: Option<JoinHandle<Result<Vec<Update>>>>,
+    news: Option<JoinHandle<Result<Vec<NewsItem>>>>,
+    /// One per check; kept for the app's lifetime (see `nichy_alpm::sync_temp`).
+    check_dirs: Vec<tempfile::TempDir>,
+    /// Held packages passed as `ignore` to the running upgrade.
+    ignored: Vec<String>,
+    dirty: bool,
+    quit: bool,
+}
+
+async fn next_helper_event(c: &mut Option<HelperClient>) -> Option<Event> {
+    match c {
+        Some(c) => c.events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn join<T>(h: &mut Option<JoinHandle<T>>) -> Result<T, tokio::task::JoinError> {
+    match h {
+        Some(h) => h.await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Tui {
+    async fn run(&mut self) -> Result<()> {
+        // Ctrl-C reaches us as a signal only while a child owns the terminal (raw mode
+        // is off); the child handles it, we must survive it.
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = signal(SignalKind::hangup())?;
+        let mut tick = interval(TICK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut ticks: u64 = 0;
+        let mut last_draw: Option<Instant> = None;
+        while !self.quit {
+            let frame_due = last_draw.map_or_else(Instant::now, |t| t + FRAME);
+            tokio::select! {
+                ev = self.input.next() => match ev {
+                    Some(Ok(TermEvent::Key(k))) => {
+                        let eff = self.app.handle_key(k);
+                        self.apply(eff).await?;
+                        self.dirty = true;
+                    }
+                    Some(Ok(TermEvent::Resize(..))) => self.dirty = true,
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(e).context("cannot read from the terminal"),
+                    None => break,
+                },
+                ev = next_helper_event(&mut self.client), if self.client.is_some() => match ev {
+                    Some(ev) => {
+                        let eff = self.app.on_event(ev);
+                        self.apply(eff).await?;
+                        self.dirty = true;
+                    }
+                    None => self.client = None,
+                },
+                r = join(&mut self.check), if self.check.is_some() => {
+                    self.check = None;
+                    match r {
+                        Ok(Ok(ups)) => self.app.set_updates(ups),
+                        Ok(Err(e)) => self.app.screen = Screen::CheckFailed(format!("{e:#}")),
+                        Err(e) => self.app.screen = Screen::CheckFailed(e.to_string()),
+                    }
+                    self.dirty = true;
+                }
+                r = join(&mut self.news), if self.news.is_some() => {
+                    self.news = None;
+                    // A failed news fetch is silent: no banner.
+                    if let Ok(Ok(items)) = r {
+                        let last = tray::read_last_update_run(&self.paths);
+                        self.app.set_news(items, last);
+                        self.dirty = true;
+                    }
+                }
+                _ = sigint.recv() => {}
+                _ = sigterm.recv() => self.quit = true,
+                _ = sighup.recv() => self.quit = true,
+                _ = sleep_until(frame_due), if self.dirty => {
+                    self.draw()?;
+                    last_draw = Some(Instant::now());
+                }
+                _ = tick.tick() => {
+                    ticks += 1;
+                    let now = std::time::Instant::now();
+                    if self.app.toast.is_some() && self.app.live_toast(now).is_none() {
+                        self.app.toast = None;
+                        self.dirty = true;
+                    }
+                    let animated = matches!(self.app.screen, Screen::Checking | Screen::Running(_));
+                    if animated || ticks.is_multiple_of(10) {
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self) -> Result<()> {
+        self.terminal.draw(|f| ui::draw(f, &self.app)).context("drawing")?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn start_check(&mut self) {
+        self.app.screen = Screen::Checking;
+        self.app.popup = None;
+        let held = self.app.holds.held.clone();
+        self.check = Some(match tempfile::Builder::new().prefix("cachy-nichy-").tempdir() {
+            Ok(dir) => {
+                let path = dir.path().to_path_buf();
+                self.check_dirs.push(dir);
+                tokio::task::spawn_blocking(move || check_updates(&path, &held))
+            }
+            Err(e) => tokio::spawn(async move {
+                Err(anyhow::Error::new(e).context("creating a temporary directory"))
+            }),
+        });
+    }
+
+    /// Hands the terminal to a child process: input paused, TUI mode left.
+    fn suspend(&mut self) {
+        self.input.pause();
+        leave_tui();
+    }
+
+    /// Takes the terminal back and forces a full redraw.
+    ///
+    /// Not `Terminal::clear()`: it asks the terminal for the cursor position, and that
+    /// query fails at once after a pause, because dropping the `EventStream` leaves a
+    /// pending wake-up in crossterm's reader (it makes the next tty poll return "no
+    /// event"). `resize` to the current size clears the screen and resets ratatui's back
+    /// buffer the same way, without the query.
+    fn resume(&mut self) -> Result<()> {
+        enter_tui().context("cannot set up the terminal")?;
+        let size = self.terminal.size()?;
+        self.terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
+        self.input.resume();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Runs effects until one yields no further effect.
+    async fn apply(&mut self, mut eff: Effect) -> Result<()> {
+        loop {
+            eff = match eff {
+                Effect::None => return Ok(()),
+                Effect::Quit => {
+                    self.quit = true;
+                    Effect::None
+                }
+                Effect::Recheck => {
+                    self.start_check();
+                    Effect::None
+                }
+                Effect::SaveHolds => {
+                    if let Some(msg) = save_holds(&self.paths, &self.app.holds) {
+                        self.app.show_toast(msg, std::time::Instant::now());
+                    }
+                    Effect::None
+                }
+                Effect::OpenUrl(url) => {
+                    if let Err(e) = open_url(&url) {
+                        self.app.show_toast(format!("Couldn't open the link: {e}"), std::time::Instant::now());
+                    }
+                    Effect::None
+                }
+                Effect::Send(req) => {
+                    self.send(req).await;
+                    Effect::None
+                }
+                Effect::StartUpgrade { ignore } => self.start_upgrade(ignore).await?,
+                Effect::RunFallback => self.run_fallback().await?,
+                Effect::RecordSuccess => {
+                    let today = chrono::Local::now().date_naive();
+                    if let Screen::Done(done) = &mut self.app.screen {
+                        let remaining = remaining_held(&self.ignored, &done.upgraded);
+                        record_success(&self.paths, today, &remaining, done);
+                    }
+                    Effect::None
+                }
+            };
+        }
+    }
+
+    async fn send(&mut self, req: Request) {
+        let Some(c) = &self.client else { return };
+        if let Err(e) = c.send(req).await {
+            // If the helper is gone its Finished event follows; just note it in the log.
+            self.app.on_event(Event::Log {
+                level: LogLevel::Warning,
+                line: format!("Couldn't send to the helper: {e}"),
+            });
+        }
+    }
+
+    async fn start_upgrade(&mut self, ignore: Vec<String>) -> Result<Effect> {
+        self.suspend();
+        println!("Authenticating to update the system…");
+        let auth = tokio::task::spawn_blocking(client::sudo_validate).await;
+        self.resume()?;
+        let ok = matches!(auth, Ok(Ok(true)));
+        if !ok {
+            self.app.screen = Screen::Updates;
+            self.app.popup = None;
+            self.app.show_toast("Authentication failed", std::time::Instant::now());
+            return Ok(Effect::None);
+        }
+        self.app.begin_run();
+        self.draw()?;
+        match HelperClient::start(client::default_launch(), &[]).await {
+            Ok(c) => {
+                self.ignored = ignore.clone();
+                self.client = Some(c);
+                self.send(Request::SysUpgrade { ignore }).await;
+            }
+            Err(e) => {
+                self.app.screen = Screen::Updates;
+                self.app.popup = Some(Popup::Fallback { reason: e.to_string() });
+            }
+        }
+        Ok(Effect::None)
+    }
+
+    async fn run_fallback(&mut self) -> Result<Effect> {
+        self.suspend();
+        println!("Running \"sudo pacman -Syu\"…\n");
+        let status = tokio::process::Command::new("sudo")
+            .args(["pacman", "-Syu"])
+            .kill_on_drop(false)
+            .status()
+            .await;
+        println!("\nPress Enter to return to cachy-nichy.");
+        let _ = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)
+        })
+        .await;
+        self.resume()?;
+        let kernel_pending = self.app.updates.iter().any(|u| u.info.is_kernel);
+        let done = fallback_done(&status, kernel_pending);
+        let ok = done.ok;
+        self.app.screen = Screen::Done(done);
+        self.app.popup = None;
+        // Plain pacman ignores holds: nothing held is left pending.
+        self.ignored.clear();
+        Ok(if ok { Effect::RecordSuccess } else { Effect::None })
+    }
+}
+
+/// `xdg-open <url>`, detached with null stdio; reaped in the background.
+fn open_url(url: &str) -> io::Result<()> {
+    let mut child = tokio::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false)
+        .spawn()?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+    fn planned(name: &str) -> Planned {
+        Planned { name: name.into(), old: Some("1".into()), new: "2".into(), download_size: 1 }
+    }
+
+    #[test]
+    fn args() {
+        assert_eq!(parse_args(s(&[])), Ok(Mode::Tui));
+        assert_eq!(parse_args(s(&["--check"])), Ok(Mode::Check));
+        assert_eq!(parse_args(s(&["--setup"])), Ok(Mode::Setup));
+        assert_eq!(parse_args(s(&["--unsetup"])), Ok(Mode::Unsetup));
+        assert_eq!(parse_args(s(&["--help"])), Ok(Mode::Help));
+        assert!(parse_args(s(&["--nope"])).is_err());
+        assert!(parse_args(s(&["--check", "--setup"])).is_err());
+    }
+
+    #[test]
+    fn remaining_held_is_ignored_minus_upgraded() {
+        assert_eq!(remaining_held(&s(&["a", "b"]), &[planned("b"), planned("c")]), s(&["a"]));
+        assert!(remaining_held(&[], &[planned("x")]).is_empty());
+    }
+
+    #[test]
+    fn record_success_writes_tray_state() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(d.path());
+        std::fs::create_dir_all(&p.state_dir).unwrap();
+        std::fs::write(p.state_dir.join("last_updates_check_packages"), "a 1 -> 2\nb 1 -> 2\n").unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let mut done = DoneState { ok: true, ..Default::default() };
+        record_success(&p, today, &s(&["a"]), &mut done);
+        assert!(done.log_tail.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(p.state_dir.join("last_updates_check_packages")).unwrap(),
+            "a 1 -> 2\n"
+        );
+        assert_eq!(tray::read_last_update_run(&p), Some(today));
+    }
+
+    #[test]
+    fn record_success_failure_goes_to_the_log() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(d.path());
+        // The state dir is a file: every write fails.
+        std::fs::create_dir_all(p.state_dir.parent().unwrap()).unwrap();
+        std::fs::write(&p.state_dir, "").unwrap();
+        let mut done = DoneState { ok: true, ..Default::default() };
+        record_success(&p, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(), &[], &mut done);
+        assert_eq!(done.log_tail.len(), 1);
+        assert!(done.log_tail[0].starts_with("Couldn't update the tray state"), "{:?}", done.log_tail);
+    }
+
+    #[test]
+    fn save_holds_saves_and_filters_tray() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(d.path());
+        std::fs::create_dir_all(&p.state_dir).unwrap();
+        std::fs::write(p.state_dir.join("last_updates_check"), "mesa 1 -> 2\nfoo 1 -> 2\n").unwrap();
+        let mut h = Holds::default();
+        h.toggle("mesa");
+        assert_eq!(save_holds(&p, &h), None);
+        assert!(Holds::load(&p).unwrap().held.contains("mesa"));
+        assert_eq!(
+            std::fs::read_to_string(p.state_dir.join("last_updates_check")).unwrap(),
+            "foo 1 -> 2\n"
+        );
+    }
+
+    #[test]
+    fn save_holds_failure_is_a_toast() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(d.path());
+        std::fs::create_dir_all(p.config_dir.parent().unwrap()).unwrap();
+        std::fs::write(&p.config_dir, "").unwrap();
+        let msg = save_holds(&p, &Holds::default()).unwrap();
+        assert!(msg.starts_with("Couldn't save holds"), "{msg}");
+    }
+
+    #[test]
+    fn fallback_done_from_exit_status() {
+        let ok = fallback_done(&Ok(ExitStatus::from_raw(0)), true);
+        assert!(ok.ok && ok.kernel_updated && ok.error.is_none());
+        let failed = fallback_done(&Ok(ExitStatus::from_raw(1 << 8)), true);
+        assert!(!failed.ok && !failed.kernel_updated);
+        assert!(failed.error.unwrap().contains("exit status: 1"));
+        let missing = fallback_done(&Err(io::Error::from(io::ErrorKind::NotFound)), false);
+        assert!(!missing.ok && missing.error.unwrap().starts_with("Couldn't run"));
+    }
+
+    #[test]
+    fn exit_codes_pass_through() {
+        assert_eq!(exit_code(&ExitStatus::from_raw(0)), 0);
+        assert_eq!(exit_code(&ExitStatus::from_raw(3 << 8)), 3);
+        // Killed by SIGTERM: no code.
+        assert_eq!(exit_code(&ExitStatus::from_raw(15)), 1);
+    }
+}

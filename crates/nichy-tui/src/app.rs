@@ -75,7 +75,12 @@ pub struct App {
     pub popup_scroll: u16,
     /// Largest useful `popup_scroll`, set by the popup renderer each frame.
     pub popup_max_scroll: std::cell::Cell<u16>,
+    /// A short message shown in the footer while younger than [`TOAST_TTL`].
+    pub toast: Option<(String, std::time::Instant)>,
 }
+
+/// How long a toast stays in the footer.
+pub const TOAST_TTL: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// pacman's default answer for a question, as the initial popup selection.
 /// For yes/no questions 0 is Yes and 1 is No.
@@ -140,6 +145,7 @@ impl App {
             log_expanded: false,
             popup_scroll: 0,
             popup_max_scroll: std::cell::Cell::new(0),
+            toast: None,
         }
     }
 
@@ -490,6 +496,19 @@ impl App {
             }
         }
         Effect::None
+    }
+
+    /// Shows `msg` in the footer for [`TOAST_TTL`] from `now`.
+    pub fn show_toast(&mut self, msg: impl Into<String>, now: std::time::Instant) {
+        self.toast = Some((msg.into(), now));
+    }
+
+    /// The toast text if it is still young at `now`.
+    pub fn live_toast(&self, now: std::time::Instant) -> Option<&str> {
+        self.toast
+            .as_ref()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < TOAST_TTL)
+            .map(|(m, _)| m.as_str())
     }
 
     /// Switches to the Running screen; the main loop calls this before starting the helper.

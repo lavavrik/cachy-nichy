@@ -49,8 +49,11 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
         Popup::Fallback { reason } => (
             " Fallback ".into(),
             vec![
-                Line::from(display_safe(reason).into_owned()),
-                Line::from("Run cachy-update instead?"),
+                Line::from(format!(
+                    "The updater helper doesn't match this system ({}).",
+                    display_safe(reason)
+                )),
+                Line::from("Run a plain \"sudo pacman -Syu\" in the terminal instead?"),
             ],
         ),
         Popup::Help => (" Keys ".into(), help(app)),

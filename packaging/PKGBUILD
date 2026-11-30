@@ -1,0 +1,28 @@
+# Builds cachy-nichy from the local checkout this PKGBUILD lives in.
+# Usage: cd packaging && makepkg -si
+
+pkgname=cachy-nichy
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A terminal updater for CachyOS that replaces cachy-update's update step"
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+depends=('pacman' 'cachy-update' 'sudo')
+makedepends=('cargo')
+optdepends=('xdg-utils: open package and news links in the browser')
+source=()
+
+build() {
+  cd "$startdir/.."
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --locked
+}
+
+package() {
+  install -Dm755 "$srcdir/target/release/cachy-nichy" "$pkgdir/usr/bin/cachy-nichy"
+  # Root-owned (makepkg packages as root) and not writable by the user: the TUI only
+  # ever starts the helper from this fixed path through sudo.
+  install -Dm755 "$srcdir/target/release/cachy-nichy-helper" \
+    "$pkgdir/usr/lib/cachy-nichy/cachy-nichy-helper"
+  install -Dm644 "$startdir/../LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

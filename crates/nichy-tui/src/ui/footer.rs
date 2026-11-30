@@ -1,12 +1,14 @@
 //! The footer: key hints for the current screen or popup.
 
 use crate::app::{App, Popup, Screen};
+use crate::format;
 use crate::theme::Token;
 use nichy_proto::Stage;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use std::time::Instant;
 
 fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if let Some(p) = &app.popup {
@@ -47,8 +49,13 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
     }
 }
 
-pub(super) fn draw(f: &mut Frame, app: &App, area: Rect) {
+pub(super) fn draw(f: &mut Frame, app: &App, area: Rect, now: Instant) {
     let t = &app.theme;
+    if let Some(msg) = app.live_toast(now) {
+        let text = format::truncate(&format!(" {}", format::display_safe(msg)), area.width as usize);
+        f.render_widget(Paragraph::new(Span::styled(text, t.style(Token::Warn))), area);
+        return;
+    }
     let mut spans = vec![Span::raw(" ")];
     for (k, l) in hints(app) {
         spans.push(Span::styled(k, t.style(Token::Key)));

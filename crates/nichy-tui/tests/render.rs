@@ -187,7 +187,9 @@ fn popups_render() {
     a.popup = Some(Popup::HoldWarning { pkg: "x".into(), required_by: vec!["dep1".into()] });
     assert!(text(&a, 100, 30).contains("dep1"));
     a.popup = Some(Popup::Fallback { reason: "helper missing".into() });
-    assert!(text(&a, 100, 30).contains("helper missing"));
+    let t = text(&a, 100, 30);
+    assert!(t.contains("The updater helper doesn't match this system (helper missing)."), "{t}");
+    assert!(t.contains("Run a plain \"sudo pacman -Syu\" in the terminal instead?"), "{t}");
     a.popup = Some(Popup::Help);
     assert!(text(&a, 100, 30).contains("Keys"));
 }
@@ -329,4 +331,29 @@ fn done_log_toggle_renders() {
     a.handle_key(key(crossterm::event::KeyCode::Char('l')));
     let t = text(&a, 100, 24);
     assert!(!t.contains("A new kernel was installed") && t.contains("tail-line"), "{t}");
+}
+
+#[test]
+fn toast_shows_in_footer_until_it_expires() {
+    let mut a = sample();
+    let now = Instant::now();
+    a.show_toast("Authentication failed", now);
+    let draw = |a: &App, inst: Instant| {
+        let mut t = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        t.draw(|f| draw_at(f, a, SystemTime::now(), inst, 0)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..80).map(|x| buf[(x, 9)].symbol().to_string()).collect::<String>()
+    };
+    let foot = draw(&a, now + std::time::Duration::from_secs(3));
+    assert!(foot.contains("Authentication failed"), "{foot}");
+    let foot = draw(&a, now + std::time::Duration::from_secs(4));
+    assert!(!foot.contains("Authentication failed") && foot.contains("update"), "{foot}");
+}
+
+#[test]
+fn done_without_upgraded_list_has_no_count() {
+    let mut a = sample();
+    a.screen = Screen::Done(DoneState { ok: true, ..Default::default() });
+    let t = text(&a, 80, 10);
+    assert!(t.contains("✓ System updated") && !t.contains("0 packages"), "{t}");
 }

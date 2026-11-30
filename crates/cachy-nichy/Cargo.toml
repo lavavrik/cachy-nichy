@@ -1,0 +1,23 @@
+[package]
+name = "cachy-nichy"
+description = "A TUI replacement for cachy-update's updater"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "cachy-nichy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+futures-util.workspace = true
+nichy-proto = { path = "../nichy-proto" }
+nichy-alpm = { path = "../nichy-alpm" }
+nichy-core = { path = "../nichy-core" }
+nichy-tui = { path = "../nichy-tui" }

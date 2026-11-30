@@ -13,7 +13,10 @@ pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
     let t = &app.theme;
     let w = body.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = Vec::new();
-    let head = if d.ok {
+    let head = if d.ok && d.upgraded.is_empty() {
+        // The fallback (plain pacman) does not report what it upgraded.
+        Span::styled(" ✓ System updated", t.style(Token::Ok))
+    } else if d.ok {
         Span::styled(format!(" ✓ System updated: {} packages", d.upgraded.len()), t.style(Token::Ok))
     } else {
         Span::styled(" ✗ Update failed", t.style(Token::Err))

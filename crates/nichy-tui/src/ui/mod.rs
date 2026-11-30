@@ -57,7 +57,7 @@ pub fn draw_at(f: &mut Frame, app: &App, now: SystemTime, inst: Instant, tick: u
         Screen::Done(d) => done::draw(f, app, d, body),
     }
     if foot.height > 0 {
-        footer::draw(f, app, foot);
+        footer::draw(f, app, foot, inst);
     }
     if let Some(p) = &app.popup {
         popup::draw(f, app, p, area);
