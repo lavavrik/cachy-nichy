@@ -357,3 +357,20 @@ fn done_without_upgraded_list_has_no_count() {
     let t = text(&a, 80, 10);
     assert!(t.contains("✓ System updated") && !t.contains("0 packages"), "{t}");
 }
+
+#[test]
+fn popups_have_padding_around_text() {
+    let mut a = sample();
+    a.popup = Some(Popup::ConfirmUpdate);
+    let rows = render(&a, 80, 24);
+    let i = rows.iter().position(|r| r.contains("Update ") && r.contains("packages?")).unwrap();
+    let row = &rows[i];
+    let text_col = row.find("Update ").unwrap();
+    let border_col = row[..text_col].rfind('│').unwrap();
+    // Two blank columns between the left border and the text.
+    assert!(row[border_col + '│'.len_utf8()..text_col].chars().count() >= 2, "{row}");
+    // A blank row between the top border and the text.
+    let above = &rows[i - 1];
+    let inside: String = above.chars().skip(row[..border_col].chars().count() + 1).take(20).collect();
+    assert!(inside.trim().is_empty(), "row above text is not blank: {above:?}");
+}

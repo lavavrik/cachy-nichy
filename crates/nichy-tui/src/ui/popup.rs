@@ -10,6 +10,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
+/// Blank columns on each side of a popup's text, inside the border.
+const PAD_X: u16 = 2;
+/// Blank rows above and below a popup's text, inside the border.
+const PAD_Y: u16 = 1;
+
 pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
     let t = &app.theme;
     let dim = |s: String| Line::from(Span::styled(s, t.style(Token::Dim)));
@@ -61,13 +66,20 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
     let to_u16 = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
     let max_w = area.width.saturating_sub(4).max(1);
     let widest = lines.iter().map(|l| l.width()).max().unwrap_or(0).max(title.width());
-    let want = to_u16(widest).saturating_add(4);
+    let want = to_u16(widest).saturating_add(2 + 2 * PAD_X);
     let w = want.max(30).min(max_w).min(area.width);
-    let inner_w = usize::from(w.saturating_sub(2).max(1));
+    // Horizontal padding gives way first on narrow terminals so text keeps its width.
+    let pad_x = if w >= 2 + 2 * PAD_X + 20 { PAD_X } else { 0 };
+    let inner_w = usize::from(w.saturating_sub(2 + 2 * pad_x).max(1));
     let row_counts: Vec<usize> =
         lines.iter().map(|l| l.width().max(1).div_ceil(inner_w)).collect();
     let rows: usize = row_counts.iter().sum();
-    let h = to_u16(rows).saturating_add(2).min(area.height).max(3.min(area.height));
+    // Vertical padding only when the whole popup still fits with it.
+    let pad_y = if to_u16(rows).saturating_add(2 + 2 * PAD_Y) <= area.height { PAD_Y } else { 0 };
+    let h = to_u16(rows)
+        .saturating_add(2 + 2 * pad_y)
+        .min(area.height)
+        .max(3.min(area.height));
     let r = Rect::new(
         area.x + (area.width - w) / 2,
         area.y + (area.height - h) / 2,
@@ -78,6 +90,12 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
     let block = super::pane(t, &title, true);
     let inner = block.inner(r);
     f.render_widget(block, r);
+    let inner = Rect {
+        x: inner.x + pad_x.min(inner.width / 2),
+        y: inner.y + pad_y.min(inner.height / 2),
+        width: inner.width.saturating_sub(2 * pad_x),
+        height: inner.height.saturating_sub(2 * pad_y),
+    };
     app.popup_max_scroll.set(0);
     if inner.width == 0 || inner.height == 0 {
         return;
