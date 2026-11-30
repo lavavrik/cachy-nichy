@@ -41,14 +41,25 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Popup::PacnewList { diff: Some(_), .. } => {
                 vec![("↑↓", "scroll"), ("esc", "back to list")]
             }
-            Popup::PacnewList { .. } => vec![
-                ("j/k", "move"),
-                ("d", "diff"),
-                ("r", "replace"),
-                ("x", "delete"),
-                ("m", "merge all"),
-                ("esc", "close"),
-            ],
+            Popup::PacnewList { sel, .. } => {
+                let mut v = vec![
+                    ("j/k", "move"),
+                    ("d", "diff"),
+                    ("r", "replace"),
+                    ("x", "delete"),
+                    ("m", "merge"),
+                ];
+                let can_undo = app.pacnew_paths().get(*sel).is_some_and(|p| {
+                    let orig = p.strip_suffix(".pacnew").unwrap_or(p);
+                    app.post()
+                        .is_some_and(|po| po.changed_this_session.contains(orig))
+                });
+                if can_undo {
+                    v.push(("u", "undo"));
+                }
+                v.push(("esc", "close"));
+                v
+            }
             Popup::ConfirmPacnew {
                 sensitive: true, ..
             } => vec![("y", "yes"), ("esc", "no")],

@@ -146,8 +146,8 @@ pub enum Effect {
     /// Run a post-update helper operation.
     HelperOp(Request),
     Reboot,
-    /// Run `pacdiff` over every pending `.pacnew` in the terminal.
-    MergePacnew,
+    /// Merge one `.pacnew` (the path of the `.pacnew` file) in the terminal.
+    MergePacnew(String),
     /// Read the diff between a `.pacnew` and its original.
     LoadDiff(String),
     /// Send SIGINT to the running AUR or flatpak stage's child; it then ends through
@@ -197,6 +197,9 @@ pub struct App {
     pub post_op: Option<ItemKind>,
     /// The Done message for the running post-update operation.
     post_op_done: String,
+    /// The original and action of the running `.pacnew` op, if any.
+    post_op_target: Option<(String, PacnewAction)>,
+    post_op_is_restore: bool,
 }
 
 /// How long a toast stays in the footer.
@@ -283,6 +286,8 @@ impl App {
             conf: ArchUpdateConf::default(),
             post_op: None,
             post_op_done: String::new(),
+            post_op_target: None,
+            post_op_is_restore: false,
         }
     }
 
@@ -713,6 +718,15 @@ impl App {
             return self.busy_toast();
         }
         self.post_op_done = done;
+        self.post_op_target = match &req {
+            Request::Pacnew { path, action } => Some((
+                path.strip_suffix(".pacnew").unwrap_or(path).to_string(),
+                action.clone(),
+            )),
+            Request::RestoreConfig { original } => Some((original.clone(), PacnewAction::Backup)),
+            _ => None,
+        };
+        self.post_op_is_restore = matches!(req, Request::RestoreConfig { .. });
         self.post_op = Some(kind);
         if let Some(p) = self.post_mut() {
             p.set_state(kind, ItemState::Busy);
@@ -1125,6 +1139,18 @@ impl App {
                                 );
                                 return Effect::None;
                             }
+                            if k.code == KeyCode::Char('r')
+                                && let Some(reason) = self
+                                    .post()
+                                    .and_then(|p| p.pacnew_suggest.get(&path))
+                                    .and_then(|s| s.strip_prefix("keep yours: "))
+                            {
+                                let msg = format!(
+                                    "Refusing to replace {orig}: {reason}. Delete the .pacnew to keep yours, or merge it."
+                                );
+                                self.show_toast(msg, std::time::Instant::now());
+                                return Effect::None;
+                            }
                             let (action, sensitive) = if k.code == KeyCode::Char('r') {
                                 (PacnewAction::Replace, is_sensitive_config(orig))
                             } else {
@@ -1138,12 +1164,38 @@ impl App {
                         }
                     }
                     KeyCode::Char('m') => {
+                        let Some(path) = cur else {
+                            self.popup = Some(Popup::PacnewList { sel, diff });
+                            return Effect::None;
+                        };
+                        self.popup = None;
                         if self.post_op.is_some() {
-                            self.popup = None;
                             return self.busy_toast();
                         }
-                        self.popup = None;
-                        return Effect::MergePacnew;
+                        return Effect::MergePacnew(path);
+                    }
+                    KeyCode::Char('u') => {
+                        let orig = cur
+                            .as_deref()
+                            .map(|p| p.strip_suffix(".pacnew").unwrap_or(p).to_string());
+                        let changed = orig.as_ref().filter(|o| {
+                            self.post()
+                                .is_some_and(|p| p.changed_this_session.contains(*o))
+                        });
+                        let Some(original) = changed.cloned() else {
+                            self.popup = Some(Popup::PacnewList { sel, diff });
+                            self.show_toast(
+                                "Nothing to undo for this file.",
+                                std::time::Instant::now(),
+                            );
+                            return Effect::None;
+                        };
+                        let done = format!("Restored {original} from the backup.");
+                        return self.start_op(
+                            ItemKind::Pacnew,
+                            Request::RestoreConfig { original },
+                            done,
+                        );
                     }
                     _ => self.popup = Some(Popup::PacnewList { sel, diff }),
                 }
@@ -1166,7 +1218,7 @@ impl App {
                         PacnewAction::Remove => format!("Deleted {path}"),
                         PacnewAction::Backup => {
                             format!(
-                                "Backed up {}",
+                                "Backed up {} before merging",
                                 path.strip_suffix(".pacnew").unwrap_or(&path)
                             )
                         }
@@ -1465,6 +1517,29 @@ impl App {
             return Effect::None;
         };
         let done = std::mem::take(&mut self.post_op_done);
+        let target = self.post_op_target.take();
+        let restore = std::mem::take(&mut self.post_op_is_restore);
+        if let Some((orig, action)) = &target {
+            // Replace swapped the file even when a later step failed ("Replaced ...").
+            let changed = match action {
+                PacnewAction::Replace => {
+                    ok || error.as_deref().is_some_and(|e| e.starts_with("Replaced "))
+                }
+                PacnewAction::Backup => ok && !restore,
+                PacnewAction::Remove => false,
+            };
+            if let Some(p) = self.post_mut() {
+                if changed {
+                    p.changed_this_session.insert(orig.clone());
+                }
+                if restore && ok {
+                    p.changed_this_session.remove(orig);
+                }
+            }
+        }
+        if restore && ok {
+            self.show_toast(done.clone(), std::time::Instant::now());
+        }
         if let Some(p) = self.post_mut() {
             let st = if !ok {
                 ItemState::Failed(error.unwrap_or_else(|| "The operation failed".into()))
@@ -1513,6 +1588,13 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Stores the suggested action per `.pacnew` path for the list.
+    pub fn set_pacnew_suggestions(&mut self, map: std::collections::BTreeMap<String, String>) {
+        if let Some(p) = self.post_mut() {
+            p.pacnew_suggest = map;
         }
     }
 
@@ -2293,7 +2375,103 @@ mod tests {
         assert_eq!(a.handle_key(ch('m')), Effect::None);
         a.post_op = None;
         a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
-        assert_eq!(a.handle_key(ch('m')), Effect::MergePacnew);
+        assert_eq!(
+            a.handle_key(ch('m')),
+            Effect::MergePacnew("/etc/resolv.conf.pacnew".into())
+        );
+    }
+
+    fn pacnew_app(paths: &[&str]) -> App {
+        let mut f = facts();
+        f.pacnew = Ok(paths.iter().map(|s| s.to_string()).collect());
+        let mut a = done_app(f, &[]);
+        a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
+        a
+    }
+
+    #[test]
+    fn risky_replace_is_refused_locally() {
+        let mut a = pacnew_app(&["/etc/pacman.d/mirrorlist.pacnew"]);
+        a.set_pacnew_suggestions(
+            [(
+                "/etc/pacman.d/mirrorlist.pacnew".to_string(),
+                "keep yours: the new version has no active servers, so its repositories would have no mirrors".to_string(),
+            )]
+            .into(),
+        );
+        assert_eq!(a.handle_key(ch('r')), Effect::None);
+        assert!(matches!(a.popup, Some(Popup::PacnewList { .. })));
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some(
+                "Refusing to replace /etc/pacman.d/mirrorlist: the new version has no active servers, so its repositories would have no mirrors. Delete the .pacnew to keep yours, or merge it."
+            )
+        );
+    }
+
+    #[test]
+    fn merge_targets_selected_file() {
+        let mut a = pacnew_app(&["/etc/a.pacnew", "/etc/b.pacnew"]);
+        a.handle_key(ch('j'));
+        assert_eq!(
+            a.handle_key(ch('m')),
+            Effect::MergePacnew("/etc/b.pacnew".into())
+        );
+    }
+
+    #[test]
+    fn undo_only_for_changed_files() {
+        let mut a = pacnew_app(&["/etc/a.pacnew", "/etc/b.pacnew"]);
+        assert_eq!(a.handle_key(ch('u')), Effect::None);
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("Nothing to undo for this file.")
+        );
+        // A finished Replace marks the file.
+        a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
+        a.handle_key(ch('r'));
+        a.handle_key(key(KeyCode::Enter));
+        a.on_event(Event::Finished {
+            ok: false,
+            error: Some("Replaced /etc/a, but the cleanup failed".into()),
+            upgraded: vec![],
+        });
+        assert!(post(&a).changed_this_session.contains("/etc/a"));
+        a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
+        assert_eq!(
+            a.handle_key(ch('u')),
+            Effect::HelperOp(Request::RestoreConfig {
+                original: "/etc/a".into()
+            })
+        );
+        // The other file is untouched.
+        a.post_op = None;
+        a.popup = Some(Popup::PacnewList { sel: 1, diff: None });
+        assert_eq!(a.handle_key(ch('u')), Effect::None);
+    }
+
+    #[test]
+    fn restore_success_toast() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        post_mut_changed(&mut a, "/etc/a");
+        a.handle_key(ch('u'));
+        a.on_event(Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![],
+        });
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("Restored /etc/a from the backup.")
+        );
+        assert!(!post(&a).changed_this_session.contains("/etc/a"));
+    }
+
+    fn post_mut_changed(a: &mut App, orig: &str) {
+        let Screen::Done(d) = &mut a.screen else {
+            panic!()
+        };
+        d.post.changed_this_session.insert(orig.into());
     }
 
     #[test]

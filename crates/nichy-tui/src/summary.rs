@@ -31,6 +31,10 @@ pub struct PostState {
     pub sel: usize,
     /// The AUR packages to finish with paru in the terminal, after paru failed.
     pub run_paru: Option<Vec<String>>,
+    /// The suggested action per `.pacnew` path.
+    pub pacnew_suggest: std::collections::BTreeMap<String, String>,
+    /// Originals changed in this session, which `u` can restore.
+    pub changed_this_session: std::collections::BTreeSet<String>,
 }
 
 impl PostState {

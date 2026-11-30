@@ -118,7 +118,7 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
                 ),
                 PacnewAction::Remove => format!("Delete {shown} and keep your version?"),
                 PacnewAction::Backup => format!(
-                    "Back up {}?",
+                    "Back up {} before merging?",
                     shown.strip_suffix(".pacnew").unwrap_or(&shown)
                 ),
             })];
@@ -299,7 +299,14 @@ fn pacnew_list<'a>(app: &App, sel: usize, diff: Option<&str>) -> (Vec<Line<'a>>,
             } else {
                 t.style(Token::Text)
             };
-            Line::from(Span::styled(display_safe(p).into_owned(), st))
+            let mut spans = vec![Span::styled(display_safe(p).into_owned(), st)];
+            if let Some(sug) = app.post().and_then(|po| po.pacnew_suggest.get(p)) {
+                spans.push(Span::styled(
+                    format!("  — {}", display_safe(sug)),
+                    t.style(Token::Dim),
+                ));
+            }
+            Line::from(spans)
         })
         .collect();
     if l.is_empty() {

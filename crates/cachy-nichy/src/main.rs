@@ -1532,7 +1532,7 @@ impl Tui {
                     }
                     Effect::None
                 }
-                Effect::MergePacnew => self.merge_pacnew().await?,
+                Effect::MergePacnew(_) => self.merge_pacnew().await?,
                 Effect::LoadDiff(path) => {
                     let text = load_diff(&path).await;
                     self.app.set_pacnew_diff(&path, text);
