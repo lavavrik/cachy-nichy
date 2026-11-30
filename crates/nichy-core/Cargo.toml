@@ -1,0 +1,14 @@
+[package]
+name = "nichy-core"
+description = "Non-UI logic for cachy-nichy: paths, holds, news, tray state"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
