@@ -73,6 +73,8 @@ const FOREIGN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Why an AUR build has no reviewed material to check against.
 const NOT_REVIEWED: &str =
     "These AUR packages weren't reviewed in this session. Review them before building.";
+/// Why an AUR build didn't start: sudo authentication was refused.
+const AUTH_FAILED: &str = "Authentication failed.";
 /// Timeout for `diff -u` on a `.pacnew` file.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
 /// Where kernel modules live; a missing dir for the running kernel means reboot.
@@ -549,20 +551,23 @@ fn review_job(
 }
 
 /// Blocking: the checks right before paru runs (see [`stages::prebuild_check`]).
-/// `approved` are the reviewed packages; `pkgs` (a subset) are the ones to build.
+/// `approved` are the reviewed packages (targets and dependencies); `targets` are the
+/// approved packages to hand to paru. Returns the names for paru's argv.
 fn prebuild_job(
     git_lock: &Mutex<()>,
     scratch: &Path,
     pins: &[(String, String)],
     approved: &[String],
-    pkgs: &[String],
-) -> Result<(), String> {
+    targets: &[String],
+) -> Result<Vec<String>, String> {
     let _g = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let bases: Vec<String> = pins.iter().map(|(b, _)| b.clone()).collect();
     stages::prebuild_check(
         || aur::verify_unchanged(&SystemGit, &aur::paru_clone_dir(), scratch, pins),
         // The real system db: paru (no -y) resolves against it.
-        || resolve_build_set(None, pkgs),
+        || resolve_build_set(None, targets),
         approved,
+        &bases,
     )
 }
 
@@ -725,6 +730,7 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         prebuild: None,
         stage_rx: None,
         foreign_run: false,
+        aur_targets: Vec::new(),
         ignored: Vec::new(),
         dirty: true,
         quit: false,
@@ -785,6 +791,8 @@ struct Tui {
     stage_rx: Option<mpsc::Receiver<StageLine>>,
     /// The current run has AUR or flatpak stages whose tray lists are still to be written.
     foreign_run: bool,
+    /// The approved AUR packages the user picked (not dependencies): paru's targets.
+    aur_targets: Vec<String>,
     dirty: bool,
     quit: bool,
 }
@@ -915,9 +923,14 @@ impl Tui {
                     self.prebuild = None;
                     let r = r.unwrap_or_else(|e| Err(format!("The check before building failed: {e}")));
                     match r {
-                        Ok(names) => {
-                            let args = runner::paru_args(&names, false);
+                        // The sudo timestamp may have run out during the checks.
+                        Ok(targets) if self.sudo_session("Authenticating to build the AUR packages…").await? => {
+                            let args = runner::paru_args(&targets, false);
                             self.stage_rx = Some(runner::run_stage("paru", &args, StageKind::Aur).await);
+                        }
+                        Ok(_) => {
+                            let eff = self.app.foreign_stage_failed(ForeignStage::Aur, AUTH_FAILED.into());
+                            self.apply(eff).await?;
                         }
                         Err(msg) => {
                             let eff = self.app.foreign_stage_failed(ForeignStage::Aur, msg);
@@ -1108,13 +1121,12 @@ impl Tui {
             .sudo_session("Authenticating to build the AUR packages…")
             .await?
         {
-            return Ok(Some(
-                "Authentication failed, so the AUR packages weren't built.".into(),
-            ));
+            return Ok(Some(AUTH_FAILED.into()));
         }
         let lock = self.review.git_lock.clone();
+        let targets = self.aur_targets.clone();
         self.prebuild = Some(tokio::task::spawn_blocking(move || {
-            prebuild_job(&lock, &scratch, &pins, &names, &names).map(|()| names)
+            prebuild_job(&lock, &scratch, &pins, &names, &targets)
         }));
         Ok(None)
     }
@@ -1180,13 +1192,18 @@ impl Tui {
                 return Ok(Effect::None);
             }
         };
-        // Everything the run approved was reviewed (a dependency may be built but not
-        // installed: paru builds it again).
-        let mut approved = match &self.app.screen {
+        // Everything the run approved was reviewed; only that may be built.
+        let approved = match &self.app.screen {
             Screen::Done(d) => d.aur.as_ref().map(|p| p.names.clone()).unwrap_or_default(),
             _ => Vec::new(),
         };
-        approved.extend(pkgs.iter().cloned());
+        let targets = match stages::handoff_targets(&pkgs, &approved, &self.aur_targets) {
+            Ok(t) => t,
+            Err(msg) => {
+                self.app.show_toast(msg, now());
+                return Ok(Effect::None);
+            }
+        };
         if !self.sudo_session("Authenticating to run paru…").await? {
             self.app.show_toast("Authentication failed", now());
             return Ok(Effect::None);
@@ -1195,18 +1212,20 @@ impl Tui {
             .show_toast("Checking the AUR packages again…", now());
         self.draw()?;
         let lock = self.review.git_lock.clone();
-        let names = pkgs.clone();
         let check = tokio::task::spawn_blocking(move || {
-            prebuild_job(&lock, &scratch, &pins, &approved, &names)
+            prebuild_job(&lock, &scratch, &pins, &approved, &targets)
         })
         .await
         .unwrap_or_else(|e| Err(format!("The check before building failed: {e}")));
         self.app.toast = None;
-        if let Err(msg) = check {
-            self.app.show_toast(msg, now());
-            return Ok(Effect::None);
-        }
-        let args = runner::paru_args(&pkgs, true);
+        let build = match check {
+            Ok(b) => b,
+            Err(msg) => {
+                self.app.show_toast(msg, now());
+                return Ok(Effect::None);
+            }
+        };
+        let args = runner::paru_args(&build, true);
         self.suspend();
         println!("Running \"paru {}\"…\n", args.join(" "));
         let status = tokio::process::Command::new("paru")
@@ -1488,6 +1507,7 @@ impl Tui {
         // The post-update summary's orphan baseline must predate the transaction.
         self.orphan_baseline().await;
         let plan = stages::stages(self.app.repo_count(), aur, flatpak);
+        self.aur_targets = stages::run_targets(aur, &self.app.picked_aur());
         self.foreign_run = plan.iter().any(|s| *s != RunStage::Repo);
         self.app.begin_run();
         self.draw()?;
@@ -2118,6 +2138,7 @@ mod tests {
         let msg = stages::prebuild_check(
             || Err(changed.to_string()),
             || panic!("resolved after a failed verify"),
+            &s(&["aa"]),
             &s(&["aa"]),
         )
         .unwrap_err();

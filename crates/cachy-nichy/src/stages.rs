@@ -91,21 +91,67 @@ pub fn prebuild_check(
     verify: impl FnOnce() -> Result<(), String>,
     resolve: impl FnOnce() -> anyhow::Result<BuildSet>,
     approved: &[String],
-) -> Result<(), String> {
+    pinned_bases: &[String],
+) -> Result<Vec<String>, String> {
     verify()?;
     let bs = resolve().map_err(|e| format!("Couldn't check the AUR dependencies again: {e:#}"))?;
-    unreviewed(&bs, approved)
+    unreviewed(&bs, approved)?;
+    let moved = bs
+        .targets
+        .iter()
+        .chain(&bs.new_deps)
+        .find(|p| !pinned_bases.contains(&p.base));
+    if let Some(p) = moved {
+        return Err(format!(
+            "{} is now built from {} on the AUR, which you haven't reviewed. \
+             Review it again before building.",
+            p.name, p.base
+        ));
+    }
+    Ok(bs.targets.iter().map(|t| t.name.clone()).collect())
 }
 
-/// AUR entries still pending after the AUR stage: all of them unless the stage
-/// succeeded (then those it was asked to build are done) or built them.
+/// paru's targets for a run: the approved names the user picked (approved
+/// dependencies are built by paru itself). All approved names if none was picked.
+pub fn run_targets(approved: &[String], picked: &[String]) -> Vec<String> {
+    let t: Vec<String> = approved
+        .iter()
+        .filter(|n| picked.contains(n))
+        .cloned()
+        .collect();
+    if t.is_empty() { approved.to_vec() } else { t }
+}
+
+/// The targets for the terminal hand-off of `pkgs`: refused unless every one was
+/// approved in this run. The run's targets among `pkgs`, or all of them if `pkgs`
+/// holds only dependencies.
+pub fn handoff_targets(
+    pkgs: &[String],
+    approved: &[String],
+    run_targets: &[String],
+) -> Result<Vec<String>, String> {
+    if let Some(p) = pkgs.iter().find(|p| !approved.contains(p)) {
+        return Err(format!(
+            "Refusing to run paru: {p} wasn't approved in this run."
+        ));
+    }
+    let t: Vec<String> = run_targets
+        .iter()
+        .filter(|n| pkgs.contains(n))
+        .cloned()
+        .collect();
+    Ok(if t.is_empty() {
+        run_targets.to_vec()
+    } else {
+        t
+    })
+}
+
+/// AUR entries still pending after the AUR stage: all but those seen installing (by
+/// pkgname; a built package base is not yet installed).
 pub fn aur_remaining(rows: &[(ForeignUpdate, bool)], prog: &StageProg) -> Vec<ForeignUpdate> {
-    let built = |n: &str| {
-        prog.done.iter().any(|d| d == n)
-            || (prog.ok == Some(true) && prog.names.iter().any(|x| x == n))
-    };
     rows.iter()
-        .filter(|(u, _)| !built(&u.name))
+        .filter(|(u, _)| !prog.installed.contains(&u.name))
         .map(|(u, _)| u.clone())
         .collect()
 }
@@ -189,18 +235,40 @@ mod tests {
         }
     }
 
+    /// The order a run actually takes: `stages` decides the repo stage, and the
+    /// TUI's `RunState` walks the foreign ones with `pending_foreign`.
+    fn run_order(repo_count: usize, aur: &[String], flatpak: &[String]) -> Vec<RunStage> {
+        use nichy_tui::run_state::{ForeignStage, RunState};
+        let plan = stages(repo_count, aur, flatpak);
+        let mut rs = RunState::for_run(plan.contains(&RunStage::Repo), aur, flatpak);
+        let mut order: Vec<RunStage> = plan
+            .iter()
+            .filter(|s| **s == RunStage::Repo)
+            .copied()
+            .collect();
+        while let Some(f) = rs.pending_foreign() {
+            order.push(match f {
+                ForeignStage::Aur => RunStage::Aur,
+                ForeignStage::Flatpak => RunStage::Flatpak,
+            });
+            rs.prog_mut(f).unwrap().ok = Some(false);
+        }
+        assert_eq!(order, plan, "stages() and the run disagree");
+        order
+    }
+
     #[test]
     fn stage_plan_order() {
         use RunStage::*;
         assert_eq!(
-            stages(3, &s(&["a"]), &s(&["org.x//stable"])),
+            run_order(3, &s(&["a"]), &s(&["org.x//stable"])),
             vec![Repo, Aur, Flatpak]
         );
-        assert_eq!(stages(0, &s(&["a"]), &s(&["f"])), vec![Aur, Flatpak]);
-        assert_eq!(stages(2, &[], &s(&["f"])), vec![Repo, Flatpak]);
-        assert_eq!(stages(2, &[], &[]), vec![Repo]);
-        assert_eq!(stages(0, &[], &s(&["f"])), vec![Flatpak]);
-        assert!(stages(0, &[], &[]).is_empty());
+        assert_eq!(run_order(0, &s(&["a"]), &s(&["f"])), vec![Aur, Flatpak]);
+        assert_eq!(run_order(2, &[], &s(&["f"])), vec![Repo, Flatpak]);
+        assert_eq!(run_order(2, &[], &[]), vec![Repo]);
+        assert_eq!(run_order(0, &[], &s(&["f"])), vec![Flatpak]);
+        assert!(run_order(0, &[], &[]).is_empty());
     }
 
     #[test]
@@ -249,38 +317,56 @@ mod tests {
         );
     }
 
+    fn bs_bases(targets: &[(&str, &str)], deps: &[(&str, &str, &str)]) -> BuildSet {
+        let with = |n: &str, b: &str| AurInfo {
+            base: b.into(),
+            ..info(n)
+        };
+        let mut needed_by = BTreeMap::new();
+        for (d, _, by) in deps {
+            needed_by.insert(d.to_string(), vec![by.to_string()]);
+        }
+        BuildSet {
+            targets: targets.iter().map(|(n, b)| with(n, b)).collect(),
+            new_deps: deps.iter().map(|(n, b, _)| with(n, b)).collect(),
+            needed_by,
+            missing: vec![],
+        }
+    }
+
     #[test]
     fn verify_failure_skips_the_resolve() {
+        let changed =
+            "aa changed on the AUR after you reviewed it. Review it again before building.";
         let mut resolved = false;
         let r = prebuild_check(
-            || {
-                Err(
-                    "aa changed on the AUR after you reviewed it. Review it again before building."
-                        .into(),
-                )
-            },
+            || Err(changed.into()),
             || {
                 resolved = true;
                 Ok(bs(&["aa"], &[]))
             },
             &s(&["aa"]),
+            &s(&["aa"]),
         );
-        assert_eq!(
-            r,
-            Err(
-                "aa changed on the AUR after you reviewed it. Review it again before building."
-                    .into()
-            )
-        );
+        assert_eq!(r, Err(changed.into()));
         assert!(!resolved);
-        // Verified: the re-resolved set decides; a failed resolve refuses too.
         assert_eq!(
-            prebuild_check(|| Ok(()), || Ok(bs(&["aa"], &[])), &s(&["aa"])),
-            Ok(())
+            prebuild_check(|| Ok(()), || Ok(bs(&["aa"], &[])), &s(&["aa"]), &s(&["aa"])),
+            Ok(s(&["aa"]))
         );
-        let r = prebuild_check(|| Ok(()), || Ok(bs(&["aa"], &[("dep", "aa")])), &s(&["aa"]));
+        let r = prebuild_check(
+            || Ok(()),
+            || Ok(bs(&["aa"], &[("dep", "aa")])),
+            &s(&["aa"]),
+            &s(&["aa", "dep"]),
+        );
         assert!(r.unwrap_err().starts_with("aa now needs dep from the AUR"));
-        let r = prebuild_check(|| Ok(()), || Err(anyhow::anyhow!("offline")), &s(&["aa"]));
+        let r = prebuild_check(
+            || Ok(()),
+            || Err(anyhow::anyhow!("offline")),
+            &s(&["aa"]),
+            &s(&["aa"]),
+        );
         assert_eq!(
             r,
             Err("Couldn't check the AUR dependencies again: offline".into())
@@ -288,18 +374,119 @@ mod tests {
     }
 
     #[test]
+    fn a_package_now_built_from_an_unreviewed_base_refuses_the_build() {
+        // x was reviewed (and pinned) under base b1; the AUR now builds it from b2.
+        let r = prebuild_check(
+            || Ok(()),
+            || Ok(bs_bases(&[("x", "b2")], &[])),
+            &s(&["x"]),
+            &s(&["b1"]),
+        );
+        assert_eq!(
+            r,
+            Err(
+                "x is now built from b2 on the AUR, which you haven't reviewed. \
+                 Review it again before building."
+                    .into()
+            )
+        );
+        // A reviewed dependency moved to another base is refused too.
+        let r = prebuild_check(
+            || Ok(()),
+            || Ok(bs_bases(&[("x", "b1")], &[("d", "d2", "x")])),
+            &s(&["x", "d"]),
+            &s(&["b1", "d1"]),
+        );
+        assert!(
+            r.unwrap_err()
+                .starts_with("d is now built from d2 on the AUR")
+        );
+    }
+
+    #[test]
+    fn paru_gets_only_the_approved_targets() {
+        // Approved dependencies are built by paru itself (installed as dependencies).
+        let r = prebuild_check(
+            || Ok(()),
+            || Ok(bs_bases(&[("app", "app")], &[("libfoo", "foo", "app")])),
+            &s(&["app", "libfoo"]),
+            &s(&["app", "foo"]),
+        );
+        assert_eq!(r, Ok(s(&["app"])));
+        assert_eq!(
+            args_for(&r.unwrap()),
+            s(&[
+                "-S",
+                "--noconfirm",
+                "--skipreview",
+                "--sudoloop",
+                "--color",
+                "never",
+                "app"
+            ])
+        );
+    }
+
+    fn args_for(targets: &[String]) -> Vec<String> {
+        nichy_core::runner::paru_args(targets, false)
+    }
+
+    #[test]
+    fn targets_are_the_picked_approved_names() {
+        assert_eq!(
+            run_targets(
+                &s(&["app", "libfoo", "other"]),
+                &s(&["other", "app", "dropped"])
+            ),
+            s(&["app", "other"])
+        );
+        assert_eq!(run_targets(&s(&["a"]), &[]), s(&["a"]));
+    }
+
+    #[test]
+    fn handoff_builds_only_approved_packages() {
+        let approved = s(&["app", "libfoo", "tool"]);
+        let targets = s(&["app", "tool"]);
+        assert_eq!(
+            handoff_targets(&s(&["libfoo", "app"]), &approved, &targets),
+            Ok(s(&["app"]))
+        );
+        // Only a dependency is left: the run's targets pull it in.
+        assert_eq!(
+            handoff_targets(&s(&["libfoo"]), &approved, &targets),
+            Ok(targets.clone())
+        );
+        assert_eq!(
+            handoff_targets(&s(&["app", "evil"]), &approved, &targets),
+            Err("Refusing to run paru: evil wasn't approved in this run.".into())
+        );
+    }
+
+    #[test]
     fn aur_remaining_excludes_built_packages() {
-        let rows = vec![(fu("aa"), true), (fu("ab"), true), (fu("held"), false)];
-        // paru failed after building aa: ab and the unpicked one are still pending.
-        let left = aur_remaining(&rows, &prog(&["aa", "ab"], &["aa"], Some(false)));
-        assert_eq!(left, vec![fu("ab"), fu("held")]);
-        // Success: everything asked for is done.
-        let left = aur_remaining(&rows, &prog(&["aa", "ab"], &[], Some(true)));
-        assert_eq!(left, vec![fu("held")]);
-        // Refused before it started: nothing was built.
-        let mut refused = prog(&["aa", "ab"], &[], Some(false));
+        let rows = vec![
+            (fu("aa"), true),
+            (fu("foo-lib"), true),
+            (fu("foo"), true),
+            (fu("held"), false),
+        ];
+        let mut p = prog(&["aa", "foo-lib", "foo"], &["aa", "foo"], Some(false));
+        // Built is not installed: only `installing <pkgname>` counts. `foo` is the
+        // split package base (built), but only `foo-lib` was installed.
+        p.installed = s(&["aa", "foo-lib"]);
+        let left = aur_remaining(&rows, &p);
+        assert_eq!(left, vec![fu("foo"), fu("held")]);
+        // Even a successful stage counts only what was seen installing.
+        let mut ok = prog(&["aa", "foo-lib", "foo"], &["aa", "foo"], Some(true));
+        ok.installed = s(&["aa"]);
+        assert_eq!(
+            aur_remaining(&rows, &ok),
+            vec![fu("foo-lib"), fu("foo"), fu("held")]
+        );
+        // Refused before it started: nothing was installed.
+        let mut refused = prog(&["aa"], &[], Some(false));
         refused.error = Some("changed".into());
-        assert_eq!(aur_remaining(&rows, &refused).len(), 3);
+        assert_eq!(aur_remaining(&rows, &refused).len(), 4);
     }
 
     #[test]

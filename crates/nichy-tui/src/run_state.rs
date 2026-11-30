@@ -97,6 +97,9 @@ pub struct StageProg {
     pub ok: Option<bool>,
     /// What the stage was asked for: AUR names or flatpak refs.
     pub names: Vec<String>,
+    /// AUR packages seen installing (`(i/n) installing <pkgname>`): only these count
+    /// as updated. Always empty for flatpak.
+    pub installed: Vec<String>,
     /// Why the stage was refused before it started.
     pub error: Option<String>,
     /// The stage's last output lines.
@@ -216,7 +219,13 @@ impl RunState {
                 if let Some(p) = &mut self.aur {
                     p.push_tail(text);
                     match line {
-                        AurLine::Building(n) | AurLine::Installing(n) => p.current = Some(n),
+                        AurLine::Building(n) => p.current = Some(n),
+                        AurLine::Installing(n) => {
+                            if !p.installed.contains(&n) {
+                                p.installed.push(n.clone());
+                            }
+                            p.current = Some(n);
+                        }
                         AurLine::Built(n) => {
                             p.push_done(n);
                             p.current = None;
@@ -623,5 +632,36 @@ mod tests {
         };
         assert!(finish(&rs, &fin(&["bash", "linux-cachyos"]), &kernels).kernel_updated);
         assert!(!finish(&rs, &fin(&["bash"]), &kernels).kernel_updated);
+    }
+
+    #[test]
+    fn aur_installs_are_recorded_by_pkgname() {
+        use nichy_core::post::AurLine;
+        let mut rs = RunState::for_run(false, &["foo-lib".to_string()], &[]);
+        let line = |l: AurLine, t: &str| StageLine::Aur(l, t.to_string());
+        rs.apply_stage_line(line(
+            AurLine::Building("foo".into()),
+            "==> Making package: foo",
+        ));
+        rs.apply_stage_line(line(
+            AurLine::Built("foo".into()),
+            "==> Finished making: foo",
+        ));
+        assert!(
+            rs.aur.as_ref().unwrap().installed.is_empty(),
+            "built is not installed"
+        );
+        rs.apply_stage_line(line(
+            AurLine::Installing("foo-lib".into()),
+            "(1/1) installing foo-lib",
+        ));
+        rs.apply_stage_line(line(
+            AurLine::Installing("foo-lib".into()),
+            "(1/1) installing foo-lib",
+        ));
+        assert_eq!(
+            rs.aur.as_ref().unwrap().installed,
+            vec!["foo-lib".to_string()]
+        );
     }
 }
