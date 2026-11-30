@@ -446,7 +446,12 @@ fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Resu
             keep_uninstalled,
         } => ops::clean_cache(&sys, keep_old, keep_uninstalled, &emit),
         Request::Pacnew { path, action } => {
-            ops::pacnew(&sys, &ops::Backups::system(), &path, action)
+            let backups = ops::Backups::system();
+            let res = ops::pacnew(&sys, &backups, &path, action);
+            for w in backups.take_warnings() {
+                out.log(LogLevel::Warning, w);
+            }
+            res
         }
         Request::RestoreConfig { original } => {
             ops::restore(std::path::Path::new(ops::BACKUP_ROOT), &original)

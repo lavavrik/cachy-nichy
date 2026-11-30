@@ -187,6 +187,7 @@ pub struct Backups {
     root: PathBuf,
     stamp: String,
     dir: std::cell::OnceCell<PathBuf>,
+    warnings: std::cell::RefCell<Vec<String>>,
 }
 
 impl Backups {
@@ -196,6 +197,7 @@ impl Backups {
             root: PathBuf::from(BACKUP_ROOT),
             stamp: chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string(),
             dir: std::cell::OnceCell::new(),
+            warnings: Default::default(),
         }
     }
 
@@ -205,7 +207,13 @@ impl Backups {
             root,
             stamp: stamp.to_string(),
             dir: std::cell::OnceCell::new(),
+            warnings: Default::default(),
         }
+    }
+
+    /// Problems that didn't stop a backup (to be logged as warnings), oldest first.
+    pub fn take_warnings(&self) -> Vec<String> {
+        self.warnings.take()
     }
 
     /// This process's stamp directory, created (mode 0700) on first use.
@@ -228,7 +236,12 @@ impl Backups {
             };
             let d = self.root.join(name);
             match mkdir(&d, false) {
-                Ok(()) => return Ok(self.dir.get_or_init(|| d)),
+                Ok(()) => {
+                    std::fs::File::open(&self.root)
+                        .and_then(|f| f.sync_all())
+                        .map_err(|e| format!("couldn't sync {}: {e}", self.root.display()))?;
+                    return Ok(self.dir.get_or_init(|| d));
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("couldn't create {}: {e}", d.display())),
             }
@@ -264,7 +277,8 @@ impl Backups {
             .mode(0o700)
             .create(dir)
             .map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
-        copy_preserving(original, &dest, Place::NoReplace).map_err(|e| e.to_string())?;
+        let warn = |w: String| self.warnings.borrow_mut().push(w);
+        copy_preserving(original, &dest, Place::NoReplace, &warn).map_err(|e| e.to_string())?;
         Ok(dest)
     }
 
@@ -324,7 +338,7 @@ enum Place {
 /// replaced, not written through) or, with [`Place::NoReplace`], hard-linked to it (an
 /// existing `dst` is an error). The directory is fsynced afterwards. On error `dst` is
 /// untouched and the temp file removed.
-fn copy_preserving(src: &Path, dst: &Path, place: Place) -> io::Result<()> {
+fn copy_preserving(src: &Path, dst: &Path, place: Place, warn: &dyn Fn(String)) -> io::Result<()> {
     let mut from = std::fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -365,11 +379,41 @@ fn copy_preserving(src: &Path, dst: &Path, place: Place) -> io::Result<()> {
             Place::NoReplace => std::fs::hard_link(&tmp, dst),
         }
     })();
-    if written.is_err() || place == Place::NoReplace {
+    if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else if place == Place::NoReplace
+        && let Err(e) = std::fs::remove_file(&tmp)
+    {
+        warn(format!(
+            "Couldn't remove the temporary file {}: {e}",
+            tmp.display()
+        ));
     }
     written?;
     std::fs::File::open(dir)?.sync_all()
+}
+
+/// fsyncs the folder holding `p`, after a rename into it.
+fn sync_parent(p: &str) -> Result<(), String> {
+    let dir = Path::new(p).parent().unwrap_or(Path::new("/"));
+    std::fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("Replaced {p}, but couldn't sync {}: {e}", dir.display()))
+}
+
+/// Moves `path` to `original`, which didn't exist when checked: hard_link() then
+/// remove, so an original that appears in between is never overwritten.
+fn move_into_place(path: &str, original: &str) -> Result<(), String> {
+    std::fs::hard_link(path, original).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            format!("Couldn't replace {original}: it appeared while replacing. Try again.")
+        } else {
+            format!("Couldn't replace {original} with {path}: {e}")
+        }
+    })?;
+    std::fs::remove_file(path)
+        .map_err(|e| format!("Replaced {original}, but couldn't remove {path}: {e}"))?;
+    sync_parent(original)
 }
 
 /// Replaces the original config with `path` (like pacdiff's overwrite), removes `path`,
@@ -418,6 +462,23 @@ fn pacnew_in(
         Some(rest) if prefix != "/etc/" => format!("/etc/{rest}"),
         _ => original.to_string(),
     };
+    // A folder reached through a symlink would let the backup or the new file land
+    // somewhere else. Remove only deletes the listed .pacnew, so it is unaffected.
+    if action != PacnewAction::Remove {
+        let parent = Path::new(original)
+            .parent()
+            .ok_or_else(|| format!("Couldn't read {original}: it has no folder"))?;
+        let real = std::fs::canonicalize(parent)
+            .map_err(|e| format!("Couldn't read the folder of {original}: {e}"))?;
+        if real != parent {
+            return Err(match action {
+                PacnewAction::Backup => {
+                    format!("Couldn't back up {original}: its folder is a symlink.")
+                }
+                _ => format!("Refusing to replace {original}: its folder is a symlink."),
+            });
+        }
+    }
     match action {
         PacnewAction::Replace => {
             // 2. Account databases.
@@ -435,8 +496,7 @@ fn pacnew_in(
                 Ok(_) => {}
                 // No original: nothing to lose, so no risk check and no backup.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return std::fs::rename(path, original)
-                        .map_err(|e| format!("Couldn't replace {original} with {path}: {e}"));
+                    return move_into_place(path, original);
                 }
                 Err(e) => return Err(format!("Couldn't read {original}: {e}")),
             }
@@ -459,7 +519,8 @@ fn pacnew_in(
                 .map_err(|e| format!("Couldn't back up {original}: {e}"))?;
             // 6. Rename.
             std::fs::rename(path, original)
-                .map_err(|e| format!("Couldn't replace {original} with {path}: {e}"))
+                .map_err(|e| format!("Couldn't replace {original} with {path}: {e}"))?;
+            sync_parent(original)
         }
         PacnewAction::Remove => {
             std::fs::remove_file(path).map_err(|e| format!("Couldn't remove {path}: {e}"))
@@ -518,7 +579,7 @@ fn restore_in(prefix: &str, backups_root: &Path, original: &str) -> Result<(), S
     let Some(saved) = Backups::latest(backups_root, path) else {
         return Err(format!("No backup of {original} was found."));
     };
-    copy_preserving(&saved, path, Place::Replace)
+    copy_preserving(&saved, path, Place::Replace, &|_| {})
         .map_err(|e| format!("Couldn't restore {original} from {}: {e}", saved.display()))
 }
 
@@ -1415,6 +1476,30 @@ mod tests {
     }
 
     #[test]
+    fn placing_a_missing_original_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("a.conf");
+        let new = dir.path().join("a.conf.pacnew");
+        write_file(&new, "new", 0o644);
+        // The original appeared after the check.
+        write_file(&orig, "appeared", 0o644);
+        let (o, p) = (orig.to_str().unwrap(), new.to_str().unwrap());
+        assert_eq!(
+            move_into_place(p, o),
+            Err(format!(
+                "Couldn't replace {o}: it appeared while replacing. Try again."
+            ))
+        );
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "appeared");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "new");
+
+        std::fs::remove_file(&orig).unwrap();
+        assert_eq!(move_into_place(p, o), Ok(()));
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "new");
+        assert!(!new.exists());
+    }
+
+    #[test]
     fn save_refuses_a_symlinked_folder() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
@@ -1426,12 +1511,37 @@ mod tests {
         let new = linked.join("a.conf.pacnew");
         let o = orig.to_str().unwrap();
         let bk = backups_in(dir.path());
-        for action in [PacnewAction::Backup, PacnewAction::Replace] {
-            assert_eq!(
-                pacnew(&listing(&new), &bk, new.to_str().unwrap(), action),
-                Err(format!("Couldn't back up {o}: its folder is a symlink."))
-            );
-        }
+        assert_eq!(
+            pacnew(
+                &listing(&new),
+                &bk,
+                new.to_str().unwrap(),
+                PacnewAction::Backup
+            ),
+            Err(format!("Couldn't back up {o}: its folder is a symlink."))
+        );
+        assert_eq!(
+            pacnew(
+                &listing(&new),
+                &bk,
+                new.to_str().unwrap(),
+                PacnewAction::Replace
+            ),
+            Err(format!("Refusing to replace {o}: its folder is a symlink."))
+        );
+        // Also when the original is missing: nothing is moved through the link.
+        std::fs::remove_file(real.join("a.conf")).unwrap();
+        assert_eq!(
+            pacnew(
+                &listing(&new),
+                &bk,
+                new.to_str().unwrap(),
+                PacnewAction::Replace
+            ),
+            Err(format!("Refusing to replace {o}: its folder is a symlink."))
+        );
+        assert!(!real.join("a.conf").exists());
+        write_file(&real.join("a.conf"), "old", 0o644);
         assert_eq!(std::fs::read_to_string(real.join("a.conf")).unwrap(), "old");
         assert!(real.join("a.conf.pacnew").exists());
     }
