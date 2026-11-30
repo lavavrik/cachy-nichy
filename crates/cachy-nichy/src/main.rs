@@ -415,7 +415,7 @@ struct Tui {
     /// The running check's temp dir and start time. Removed when the check ends, unless
     /// the sync may have timed out (see `nichy_alpm::sync_temp`): then it is left behind.
     check_dir: Option<(tempfile::TempDir, Instant)>,
-    /// Held packages passed as `ignore` to the running upgrade.
+    /// Held packages with a pending update when the upgrade started (all holds are ignored).
     ignored: Vec<String>,
     dirty: bool,
     quit: bool,
@@ -641,7 +641,8 @@ impl Tui {
         self.draw()?;
         match HelperClient::start(client::default_launch(), &[]).await {
             Ok(c) => {
-                self.ignored = ignore.clone();
+                // Only held packages with a pending update stay pending afterwards.
+                self.ignored = self.app.pending_held();
                 self.client = Some(c);
                 self.send(Request::SysUpgrade { ignore }).await;
             }
@@ -654,9 +655,7 @@ impl Tui {
     }
 
     async fn run_fallback(&mut self) -> Result<Effect> {
-        let held: Vec<String> =
-            self.app.updates.iter().filter(|u| u.held).map(|u| u.name.clone()).collect();
-        let args = fallback_args(&held);
+        let args = fallback_args(&self.app.ignore_list());
         self.suspend();
         println!("Running \"sudo {}\"…\n", args.join(" "));
         let status = tokio::process::Command::new("sudo")
@@ -676,8 +675,8 @@ impl Tui {
         let ok = done.ok;
         self.app.screen = Screen::Done(done);
         self.app.popup = None;
-        // Held packages were passed to --ignore: they stay pending.
-        self.ignored = held;
+        // Held packages were passed to --ignore: those with an update stay pending.
+        self.ignored = self.app.pending_held();
         Ok(if ok { Effect::RecordSuccess } else { Effect::None })
     }
 }
@@ -791,6 +790,18 @@ mod tests {
         assert!(failed.error.unwrap().contains("exit status: 1"));
         let missing = fallback_done(&Err(io::Error::from(io::ErrorKind::NotFound)), false);
         assert!(!missing.ok && missing.error.unwrap().starts_with("Couldn't run"));
+    }
+
+    #[test]
+    fn fallback_ignores_every_hold() {
+        let mut h = Holds::default();
+        h.toggle("mesa");
+        h.toggle("linux");
+        let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), h);
+        app.set_updates(Vec::new());
+        // Neither hold has a pending update; both must still be ignored.
+        assert_eq!(fallback_args(&app.ignore_list()), s(&["pacman", "-Syu", "--ignore", "linux,mesa"]));
+        assert!(app.pending_held().is_empty());
     }
 
     #[test]

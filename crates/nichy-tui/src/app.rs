@@ -196,8 +196,14 @@ impl App {
             .or(if self.news.is_empty() { None } else { Some(0) })
     }
 
-    fn held_names(&self) -> Vec<String> {
+    /// Held packages that have a pending update (they stay pending after a run).
+    pub fn pending_held(&self) -> Vec<String> {
         self.updates.iter().filter(|u| u.held).map(|u| u.name.clone()).collect()
+    }
+
+    /// Every held package: what the upgrade must ignore, pending update or not.
+    pub fn ignore_list(&self) -> Vec<String> {
+        self.holds.held.iter().cloned().collect()
     }
 
     pub fn handle_key(&mut self, k: KeyEvent) -> Effect {
@@ -370,7 +376,7 @@ impl App {
                 if yes {
                     self.popup = None;
                     self.screen = Screen::Running(RunState::new());
-                    return Effect::StartUpgrade { ignore: self.held_names() };
+                    return Effect::StartUpgrade { ignore: self.ignore_list() };
                 }
                 if no {
                     self.popup = None;
@@ -574,13 +580,17 @@ mod tests {
     #[test]
     fn enter_on_confirm_starts_upgrade_with_holds() {
         let mut a = app_with(&[("a", &[]), ("b", &[])]);
+        // A hold on a package with no pending update must reach `ignore` too: the
+        // sync during the upgrade may find one.
+        a.holds.toggle("zz-no-update");
         a.handle_key(ch('j'));
         assert_eq!(a.handle_key(ch('h')), Effect::SaveHolds);
         assert!(a.updates[1].held);
         a.handle_key(ch('u'));
         assert!(matches!(a.popup, Some(Popup::ConfirmUpdate)));
         let e = a.handle_key(key(KeyCode::Enter));
-        assert_eq!(e, Effect::StartUpgrade { ignore: vec!["b".into()] });
+        assert_eq!(e, Effect::StartUpgrade { ignore: vec!["b".into(), "zz-no-update".into()] });
+        assert_eq!(a.pending_held(), vec!["b".to_string()]);
         assert!(matches!(a.screen, Screen::Running(_)));
         assert!(a.popup.is_none());
     }
