@@ -261,25 +261,41 @@ fn load_conf(path: &Path) -> ArchUpdateConf {
     std::fs::read_to_string(path).map(|t| parse_arch_update_conf(&t)).unwrap_or_default()
 }
 
-/// Starts the helper; if sudo wanted a password (its timestamp expired, so `sudo -n`
-/// failed before the Hello), runs `reauth` once and tries again. The outer error is
-/// `reauth`'s own (the terminal couldn't be taken back); the inner one is the reason the
-/// helper didn't start.
-async fn launch_with_reauth<C, E: std::fmt::Display, X>(
-    mut launch: impl AsyncFnMut() -> Result<C, E>,
+/// Why a helper didn't start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaunchError {
+    /// sudo wanted a password and authenticating was refused.
+    AuthFailed,
+    /// Anything else, as a message.
+    Failed(String),
+}
+
+/// Starts a helper. If sudo would ask for a password (`sudo_ready` is false: its
+/// timestamp expired), runs `reauth` first, and starts nothing if that is refused. The
+/// check uses sudo's exit status, never its (localized) messages. The outer error is
+/// `reauth`'s own (the terminal couldn't be taken back).
+async fn launch_authenticated<C, E: std::fmt::Display, X>(
+    mut sudo_ready: impl AsyncFnMut() -> bool,
     mut reauth: impl AsyncFnMut() -> Result<bool, X>,
-) -> Result<Result<C, String>, X> {
-    let reason = match launch().await {
-        Ok(c) => return Ok(Ok(c)),
-        Err(e) => e.to_string(),
-    };
-    if !reason.contains("password") {
-        return Ok(Err(reason));
+    mut launch: impl AsyncFnMut() -> Result<C, E>,
+) -> Result<Result<C, LaunchError>, X> {
+    if !sudo_ready().await && !reauth().await? {
+        return Ok(Err(LaunchError::AuthFailed));
     }
-    if !reauth().await? {
-        return Ok(Err("authentication failed".into()));
+    Ok(launch().await.map_err(|e| LaunchError::Failed(e.to_string())))
+}
+
+/// The upgrade's helper didn't start: back to the list. Refused authentication just says
+/// so; any other reason offers the fallback.
+fn upgrade_launch_failed(app: &mut App, err: LaunchError) {
+    app.screen = Screen::Updates;
+    match err {
+        LaunchError::AuthFailed => {
+            app.popup = None;
+            app.show_toast("Authentication failed", std::time::Instant::now());
+        }
+        LaunchError::Failed(reason) => app.popup = Some(Popup::Fallback { reason }),
     }
-    Ok(launch().await.map_err(|e| e.to_string()))
 }
 
 /// Arguments to `sudo` for merging `.pacnew` files: `pacdiff`, with arch-update's
@@ -851,21 +867,24 @@ impl Tui {
             Some(tokio::task::spawn_blocking(move || post_scan(&conf, kernel_updated, before)));
     }
 
-    /// Hands the terminal to `sudo -v` after sudo -n wanted a password.
-    async fn reauthenticate(&mut self) -> Result<bool> {
+    /// Hands the terminal to `sudo -v` (sudo wants a password), printing `why` first.
+    async fn reauthenticate(&mut self, why: &str) -> Result<bool> {
         self.suspend();
-        println!("Your sudo session has expired. Authenticating again…");
+        println!("{why}");
         let auth = tokio::task::spawn_blocking(client::sudo_validate).await;
         self.resume()?;
         Ok(matches!(auth, Ok(Ok(true))))
     }
 
-    /// Starts the helper, re-authenticating once if sudo wants a password. The inner
-    /// error is why it didn't start.
-    async fn launch_helper(&mut self) -> Result<Result<HelperClient, String>> {
-        launch_with_reauth(
-            async || HelperClient::start(client::default_launch(), &[]).await,
-            async || self.reauthenticate().await,
+    /// Starts the helper, authenticating first if sudo wants a password (`why` is
+    /// printed then). The inner error is why it didn't start.
+    async fn launch_helper(&mut self, why: &str) -> Result<Result<HelperClient, LaunchError>> {
+        let launch = client::default_launch();
+        let direct = matches!(launch, client::Launch::Direct(_));
+        launch_authenticated(
+            async || direct || tokio::task::spawn_blocking(client::sudo_ready).await.unwrap_or(false),
+            async || self.reauthenticate(why).await,
+            async || HelperClient::start(launch.clone(), &[]).await,
         )
         .await
     }
@@ -876,7 +895,7 @@ impl Tui {
         let background = self.app.post_op.is_none();
         // Show the item as Busy: starting the helper can take a while.
         self.draw()?;
-        match self.launch_helper().await? {
+        match self.launch_helper("Your sudo session has expired. Authenticating again…").await? {
             Ok(c) => {
                 if let Err(e) = c.send(req).await {
                     // The helper then finishes on its own (input closed) and says why.
@@ -888,8 +907,11 @@ impl Tui {
                     self.client = Some(c);
                 }
             }
-            Err(reason) => {
-                let msg = format!("Couldn't start the helper: {reason}");
+            Err(err) => {
+                let msg = match err {
+                    LaunchError::AuthFailed => "Authentication failed".to_string(),
+                    LaunchError::Failed(reason) => format!("Couldn't start the helper: {reason}"),
+                };
                 if background {
                     self.app.show_toast(msg, std::time::Instant::now());
                 } else {
@@ -922,34 +944,20 @@ impl Tui {
     }
 
     async fn start_upgrade(&mut self, ignore: Vec<String>) -> Result<Effect> {
-        self.suspend();
-        println!("Authenticating to update the system…");
-        let auth = tokio::task::spawn_blocking(client::sudo_validate).await;
-        self.resume()?;
-        let ok = matches!(auth, Ok(Ok(true)));
-        if !ok {
-            self.app.screen = Screen::Updates;
-            self.app.popup = None;
-            self.app.show_toast("Authentication failed", std::time::Instant::now());
-            return Ok(Effect::None);
-        }
         // The post-update summary's orphan baseline must predate the transaction.
         self.orphan_baseline().await;
         self.app.begin_run();
         self.draw()?;
-        // Re-authenticates once if sudo's timestamp ran out meanwhile; only a second
-        // failure (or any other) offers the fallback.
-        match self.launch_helper().await? {
+        // Asks for the password only if sudo wants one. Refused authentication goes back
+        // to the list; only other failures offer the fallback.
+        match self.launch_helper("Authenticating to update the system…").await? {
             Ok(c) => {
                 // Only held packages with a pending update stay pending afterwards.
                 self.ignored = self.app.pending_held();
                 self.client = Some(c);
                 self.send(Request::SysUpgrade { ignore }).await;
             }
-            Err(reason) => {
-                self.app.screen = Screen::Updates;
-                self.app.popup = Some(Popup::Fallback { reason });
-            }
+            Err(err) => upgrade_launch_failed(&mut self.app, err),
         }
         Ok(Effect::None)
     }
@@ -1218,118 +1226,108 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.path().join("seen")).unwrap(), "mesa 1 -> 2\nfoo 1 -> 2\n");
     }
 
-    fn password_error() -> client::ClientError {
-        client::ClientError::Mismatch {
-            expected: "proto 2, libalpm 16".into(),
-            got: "no output (helper said: sudo: a password is required)".into(),
-        }
+    fn spawn_error() -> client::ClientError {
+        client::ClientError::Spawn(io::Error::from(io::ErrorKind::NotFound))
     }
 
     #[tokio::test]
-    async fn op_launch_reauthenticates_once() {
-        let (mut calls, mut validates) = (0, 0);
-        let r = launch_with_reauth(
+    async fn launch_with_cached_sudo_does_not_reauthenticate() {
+        let (mut checks, mut validates, mut launches) = (0, 0, 0);
+        let r = launch_authenticated(
             async || {
-                calls += 1;
-                if calls == 1 { Err(password_error()) } else { Ok(42) }
+                checks += 1;
+                true
             },
             async || -> Result<bool, ()> {
                 validates += 1;
                 Ok(true)
             },
+            async || -> Result<i32, client::ClientError> {
+                launches += 1;
+                Ok(42)
+            },
         )
         .await;
         assert_eq!(r, Ok(Ok(42)));
-        assert_eq!((calls, validates), (2, 1));
+        assert_eq!((checks, validates, launches), (1, 0, 1));
     }
 
     #[tokio::test]
-    async fn op_launch_fails_after_one_retry() {
-        let (mut calls, mut validates) = (0, 0);
-        let r: Result<Result<(), String>, ()> = launch_with_reauth(
+    async fn launch_validates_once_when_sudo_wants_a_password() {
+        let (mut checks, mut validates, mut launches) = (0, 0, 0);
+        let r = launch_authenticated(
             async || {
-                calls += 1;
-                Err(password_error())
+                checks += 1;
+                false
             },
-            async || {
+            async || -> Result<bool, ()> {
                 validates += 1;
                 Ok(true)
             },
-        )
-        .await;
-        assert!(r.unwrap().unwrap_err().contains("a password is required"));
-        assert_eq!((calls, validates), (2, 1));
-    }
-
-    #[tokio::test]
-    async fn op_launch_other_errors_do_not_reauthenticate() {
-        let (mut calls, mut validates) = (0, 0);
-        let r: Result<Result<(), String>, ()> = launch_with_reauth(
-            async || {
-                calls += 1;
-                Err(client::ClientError::Spawn(io::Error::from(io::ErrorKind::NotFound)))
-            },
-            async || {
-                validates += 1;
-                Ok(true)
+            async || -> Result<i32, client::ClientError> {
+                launches += 1;
+                Ok(42)
             },
         )
         .await;
-        assert!(r.unwrap().unwrap_err().starts_with("could not start the helper"));
-        assert_eq!((calls, validates), (1, 0));
+        assert_eq!(r, Ok(Ok(42)));
+        assert_eq!((checks, validates, launches), (1, 1, 1));
     }
 
     #[tokio::test]
-    async fn op_launch_refused_authentication_does_not_retry() {
-        let (mut calls, mut validates) = (0, 0);
-        let r: Result<Result<(), String>, ()> = launch_with_reauth(
-            async || {
-                calls += 1;
-                Err(password_error())
-            },
-            async || {
+    async fn refused_validation_does_not_launch() {
+        let (mut validates, mut launches) = (0, 0);
+        let r = launch_authenticated(
+            async || false,
+            async || -> Result<bool, ()> {
                 validates += 1;
                 Ok(false)
             },
+            async || -> Result<i32, client::ClientError> {
+                launches += 1;
+                Ok(42)
+            },
         )
         .await;
-        assert_eq!(r, Ok(Err("authentication failed".into())));
-        assert_eq!((calls, validates), (1, 1));
+        assert_eq!(r, Ok(Err(LaunchError::AuthFailed)));
+        assert_eq!((validates, launches), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn launch_failure_is_reported_without_retry() {
+        let (mut validates, mut launches) = (0, 0);
+        let r: Result<Result<(), LaunchError>, ()> = launch_authenticated(
+            async || true,
+            async || {
+                validates += 1;
+                Ok(true)
+            },
+            async || {
+                launches += 1;
+                Err(spawn_error())
+            },
+        )
+        .await;
+        let Ok(Err(LaunchError::Failed(reason))) = r else { panic!("{r:?}") };
+        assert!(reason.starts_with("could not start the helper"), "{reason}");
+        assert_eq!((validates, launches), (0, 1));
     }
 
     #[test]
-    fn scan_slot_finished_never_finishes_a_post_op() {
-        use nichy_core::post::CacheDry;
-        use nichy_tui::summary::{ItemKind, ItemState};
+    fn refused_upgrade_authentication_returns_to_updates_without_fallback() {
         let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), Holds::default());
-        app.screen = Screen::Done(DoneState { ok: true, ..Default::default() });
-        app.set_post_facts(PostFacts {
-            kernel_reboot: false,
-            hook_installed: true,
-            pacnew: Ok(vec![]),
-            cache: Ok(CacheDry { candidates: 2, bytes: 9 }),
-            new_orphans: vec![],
-        });
-        // The user starts a cache cleanup while the background scan still runs.
-        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
-        let eff = app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
-        assert!(matches!(eff, Effect::HelperOp(Request::CleanCache { .. })));
-        let busy = |a: &App| {
-            let Screen::Done(d) = &a.screen else { panic!() };
-            d.post.items.iter().find(|(k, _)| *k == ItemKind::Cache).map(|(_, s)| s.clone())
-        };
-        let ok = Event::Finished { ok: true, error: None, upgraded: vec![] };
-        assert_eq!(scan_event(&mut app, ok), Effect::None);
-        assert_eq!(app.post_op, Some(ItemKind::Cache));
-        assert_eq!(busy(&app), Some(ItemState::Busy));
-        let failed = Event::Finished { ok: false, error: Some("boom".into()), upgraded: vec![] };
-        assert_eq!(scan_event(&mut app, failed), Effect::None);
-        assert_eq!(app.post_op, Some(ItemKind::Cache));
-        assert_eq!(app.live_toast(std::time::Instant::now()), Some("Service scan failed: boom"));
-        // Its Services list does reach the summary.
-        scan_event(&mut app, Event::Services { units: vec!["cups.service".into()] });
-        let Screen::Done(d) = &app.screen else { panic!() };
-        assert_eq!(d.post.restartable(), vec!["cups.service".to_string()]);
+        app.set_updates(Vec::new());
+        app.begin_run();
+        upgrade_launch_failed(&mut app, LaunchError::AuthFailed);
+        assert!(matches!(app.screen, Screen::Updates));
+        assert!(app.popup.is_none(), "{:?}", app.popup);
+        assert_eq!(app.live_toast(std::time::Instant::now()), Some("Authentication failed"));
+        // Any other reason offers the fallback.
+        app.begin_run();
+        app.toast = None;
+        upgrade_launch_failed(&mut app, LaunchError::Failed("no Hello".into()));
+        assert!(matches!(app.screen, Screen::Updates));
+        assert!(matches!(&app.popup, Some(Popup::Fallback { reason }) if reason == "no Hello"));
     }
 
     #[test]

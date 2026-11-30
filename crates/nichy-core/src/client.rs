@@ -34,6 +34,23 @@ pub fn sudo_validate() -> std::io::Result<bool> {
     Ok(std::process::Command::new("sudo").arg("-v").status()?.success())
 }
 
+/// `sudo -n true`: succeeds only if sudo runs without asking for a password.
+fn sudo_check_command() -> std::process::Command {
+    let mut c = std::process::Command::new("sudo");
+    c.args(["-n", "true"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    c
+}
+
+/// Whether sudo can run without a password right now (its timestamp is valid). Checked
+/// by exit status, so it doesn't depend on sudo's (localized) messages.
+pub fn sudo_ready() -> bool {
+    sudo_check_command().status().is_ok_and(|s| s.success())
+}
+
 #[derive(Debug)]
 pub enum ClientError {
     Spawn(std::io::Error),
@@ -80,21 +97,7 @@ fn describe(status: &std::io::Result<std::process::ExitStatus>) -> String {
 
 impl HelperClient {
     pub async fn start(launch: Launch, extra_args: &[String]) -> Result<Self, ClientError> {
-        let mut cmd = match &launch {
-            Launch::Sudo => {
-                let mut c = Command::new("sudo");
-                c.arg("-n").arg(HELPER_PATH);
-                c
-            }
-            Launch::Direct(p) => Command::new(p),
-        };
-        cmd.args(extra_args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // The helper must never be killed mid-transaction because the TUI went away.
-            .kill_on_drop(false);
-        let mut child = cmd.spawn().map_err(ClientError::Spawn)?;
+        let mut child = helper_command(&launch, extra_args).spawn().map_err(ClientError::Spawn)?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -174,6 +177,26 @@ impl HelperClient {
     }
 }
 
+/// The command that starts the helper. Through sudo it runs with `LC_ALL=C`, so the
+/// error texts shown (sudo's and the helper's) are in English.
+fn helper_command(launch: &Launch, extra_args: &[String]) -> Command {
+    let mut cmd = match launch {
+        Launch::Sudo => {
+            let mut c = Command::new("sudo");
+            c.arg("-n").arg(HELPER_PATH).env("LC_ALL", "C");
+            c
+        }
+        Launch::Direct(p) => Command::new(p),
+    };
+    cmd.args(extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // The helper must never be killed mid-transaction because the TUI went away.
+        .kill_on_drop(false);
+    cmd
+}
+
 /// Forwards helper events until `Finished` or process exit, then closes the channel.
 async fn pump(
     mut child: Child,
@@ -242,4 +265,34 @@ async fn pump(
     drop(tx);
     // Reap the helper so it never lingers as a zombie.
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_of(c: &std::process::Command, key: &str) -> Option<String> {
+        c.get_envs()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn sudo_check_is_non_interactive_and_in_english() {
+        let c = sudo_check_command();
+        assert_eq!(c.get_program(), "sudo");
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args, ["-n", "true"]);
+        assert_eq!(env_of(&c, "LC_ALL").as_deref(), Some("C"));
+    }
+
+    #[test]
+    fn sudo_launch_sets_lc_all() {
+        let c = helper_command(&Launch::Sudo, &[]);
+        let c = c.as_std();
+        assert_eq!(c.get_program(), "sudo");
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args, ["-n", HELPER_PATH]);
+        assert_eq!(env_of(c, "LC_ALL").as_deref(), Some("C"));
+    }
 }
