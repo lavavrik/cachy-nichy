@@ -15,6 +15,9 @@ use std::process::{Command, Stdio};
 const AUR_BASE_URL: &str = "https://aur.archlinux.org";
 /// Files larger than this are not shown in a full review.
 const MAX_SHOWN_BYTES: u64 = 256 * 1024;
+/// A diff review (`--text`: binary changes included) is cut after this many bytes.
+const MAX_DIFF_BYTES: usize = 1024 * 1024;
+const DIFF_TRUNCATED: &str = "(diff truncated at 1 MiB)";
 pub const NOT_SHOWN: &str = "(binary or large file, not shown)";
 pub const NO_CHANGES: &str = "(no changes since your last build)";
 pub const ATTRIBUTES_WARNING: &str =
@@ -285,6 +288,24 @@ pub(crate) fn prepare_review_with_url(
     }
 }
 
+/// `text` cut to at most `max` bytes (on a char boundary), with a final line saying
+/// so; unchanged when it fits.
+fn cap_diff(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(DIFF_TRUNCATED);
+    text
+}
+
 fn diff_review(git: &dyn Git, dir: &Path, base: &str) -> Result<ReviewItem> {
     git.run(dir, &["fetch", "--quiet", "origin"])
         .with_context(|| format!("fetching {base} from the AUR"))?;
@@ -321,7 +342,7 @@ fn diff_review(git: &dyn Git, dir: &Path, base: &str) -> Result<ReviewItem> {
     let text = if text.trim().is_empty() {
         NO_CHANGES.to_string()
     } else {
-        text
+        cap_diff(text, MAX_DIFF_BYTES)
     };
     let warning = warning(git, dir, &list_tree(git, dir, &commit)?)?;
     Ok(ReviewItem {
@@ -539,6 +560,41 @@ mod tests {
         // Review only fetches; paru does the merge.
         assert_eq!(tgit(&clone, &["rev-parse", "HEAD"]), built);
         assert!(!fx.scratch.join("foo").exists());
+    }
+
+    #[test]
+    fn huge_diff_is_cut_at_1_mib() {
+        let fx = Fx::new();
+        fx.push("big", &[("PKGBUILD", b"pkgver=1\n")], "1");
+        fx.paru_clone("big");
+        let line = "x".repeat(99) + "\n";
+        let body: &'static [u8] = Box::leak(line.repeat(15_000).into_bytes().into_boxed_slice());
+        fx.push(
+            "big",
+            &[("PKGBUILD", b"pkgver=2\n"), ("payload", body)],
+            "2",
+        );
+        let r = fx.review("big");
+        let diff = &r.files[0].1;
+        assert!(
+            diff.ends_with("\n(diff truncated at 1 MiB)"),
+            "{}",
+            &diff[diff.len() - 80..]
+        );
+        assert!(diff.len() <= MAX_DIFF_BYTES + "\n(diff truncated at 1 MiB)".len());
+        assert!(diff.contains("+pkgver=2"));
+    }
+
+    #[test]
+    fn cap_diff_keeps_short_text_and_cuts_on_a_char_boundary() {
+        assert_eq!(cap_diff("short\n".into(), 10), "short\n");
+        assert_eq!(cap_diff("ab\ncd".into(), 6), "ab\ncd");
+        // 'é' is two bytes: a cut inside it backs off to the boundary.
+        assert_eq!(cap_diff("aéb".into(), 2), "a\n(diff truncated at 1 MiB)");
+        assert_eq!(
+            cap_diff("line1\nline2\n".into(), 6),
+            "line1\n(diff truncated at 1 MiB)"
+        );
     }
 
     #[test]
