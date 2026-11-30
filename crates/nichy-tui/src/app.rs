@@ -1164,6 +1164,12 @@ impl App {
                             format!("Replaced {}", path.strip_suffix(".pacnew").unwrap_or(&path))
                         }
                         PacnewAction::Remove => format!("Deleted {path}"),
+                        PacnewAction::Backup => {
+                            format!(
+                                "Backed up {}",
+                                path.strip_suffix(".pacnew").unwrap_or(&path)
+                            )
+                        }
                     };
                     return self.start_op(ItemKind::Pacnew, Request::Pacnew { path, action }, done);
                 }

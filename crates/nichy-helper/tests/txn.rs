@@ -153,7 +153,7 @@ fn upgrades_and_streams_events() {
         Event::Plan { .. } => Some(Request::Proceed),
         _ => None,
     });
-    assert!(matches!(&evs[0], Event::Hello { proto: 2, .. }));
+    assert!(matches!(&evs[0], Event::Hello { proto: 3, .. }));
     let plan = plan(&evs).unwrap();
     assert_eq!(
         plan,
@@ -839,6 +839,29 @@ fn pacnew_refuses_a_path_that_is_not_a_pacnew() {
             Some("Refusing: /etc/passwd isn't a pending .pacnew file".into()),
             vec![]
         )
+    );
+}
+
+#[test]
+fn restore_config_refuses_a_path_outside_etc() {
+    let evs = post_op(Request::RestoreConfig {
+        original: "/root/.bashrc".into(),
+    });
+    assert_eq!(
+        finished(&evs),
+        (
+            false,
+            Some(
+                "Refusing to restore /root/.bashrc: only files under /etc/ can be restored".into()
+            ),
+            vec![]
+        )
+    );
+    assert_eq!(
+        evs.iter()
+            .filter(|e| matches!(e, Event::Finished { .. }))
+            .count(),
+        1
     );
 }
 

@@ -935,6 +935,7 @@ dependencies = [
  "alpm",
  "alpm-sys",
  "anyhow",
+ "chrono",
  "libc",
  "nichy-alpm",
  "nichy-fixtures",

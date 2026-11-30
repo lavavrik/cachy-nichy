@@ -328,7 +328,8 @@ fn first_request(out: &Out, rx: &Receiver<Msg>) -> Option<Request> {
                 | Request::ScanServices
                 | Request::RestartServices { .. }
                 | Request::CleanCache { .. }
-                | Request::Pacnew { .. }),
+                | Request::Pacnew { .. }
+                | Request::RestoreConfig { .. }),
             )) => return Some(r),
             Ok(Msg::Req(other)) => out.log(
                 LogLevel::Warning,
@@ -444,7 +445,12 @@ fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Resu
             keep_old,
             keep_uninstalled,
         } => ops::clean_cache(&sys, keep_old, keep_uninstalled, &emit),
-        Request::Pacnew { path, action } => ops::pacnew(&sys, &path, action),
+        Request::Pacnew { path, action } => {
+            ops::pacnew(&sys, &ops::Backups::system(), &path, action)
+        }
+        Request::RestoreConfig { original } => {
+            ops::restore(std::path::Path::new(ops::BACKUP_ROOT), &original)
+        }
         other => Err(format!("Unexpected request: {other:?}")),
     }
 }

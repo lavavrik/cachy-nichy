@@ -117,6 +117,10 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
                     shown.strip_suffix(".pacnew").unwrap_or(&shown)
                 ),
                 PacnewAction::Remove => format!("Delete {shown} and keep your version?"),
+                PacnewAction::Backup => format!(
+                    "Back up {}?",
+                    shown.strip_suffix(".pacnew").unwrap_or(&shown)
+                ),
             })];
             if *sensitive {
                 l.push(Line::from(Span::styled(

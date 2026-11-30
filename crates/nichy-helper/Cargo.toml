@@ -19,6 +19,7 @@ alpm-sys = { version = "5.0.0", default-features = false }
 pacmanconf.workspace = true
 anyhow.workspace = true
 libc = "0.2"
+chrono.workspace = true
 
 [dev-dependencies]
 nichy-fixtures = { path = "../nichy-fixtures" }

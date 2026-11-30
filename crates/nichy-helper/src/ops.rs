@@ -1,15 +1,17 @@
 //! Post-update operations: service scan and restarts, package cache cleanup, `.pacnew`
-//! replace/remove.
+//! replace/remove/backup and restoring a backed-up config.
 //!
 //! Every request is checked against a fresh scan done here, as root: unit names and paths
 //! that come from the TUI are never trusted on their own.
 
 use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use nichy_post::{
-    DM_UNITS, account_db_refusal, is_account_db, is_network_unit, parse_checkservices,
+    DM_UNITS, account_db_refusal, is_account_db, is_network_unit, parse_checkservices, replace_risk,
 };
 use nichy_proto::{Event, LogLevel, PacnewAction};
 
@@ -174,9 +176,151 @@ pub fn clean_cache(
     Ok(())
 }
 
-/// Replaces the original config with `path` (like pacdiff's overwrite) or removes `path`.
-/// `path` must be a `.pacnew` file that `pacdiff -o` lists right now.
-pub fn pacnew(sys: &dyn Sys, path: &str, action: PacnewAction) -> Result<(), String> {
+/// Where configs are backed up before the helper changes them.
+pub const BACKUP_ROOT: &str = "/var/lib/cachy-nichy/backups";
+
+/// Backups go to `<root>/<stamp>/<absolute original path>`. One stamp per helper process.
+pub struct Backups {
+    root: PathBuf,
+    stamp: String,
+}
+
+impl Backups {
+    /// [`BACKUP_ROOT`], stamped with the local time now.
+    pub fn system() -> Self {
+        Backups {
+            root: PathBuf::from(BACKUP_ROOT),
+            stamp: chrono::Local::now().format("%Y%m%d-%H%M%S").to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new(root: PathBuf, stamp: &str) -> Self {
+        Backups {
+            root,
+            stamp: stamp.to_string(),
+        }
+    }
+
+    /// Copies `original` (a regular file, never a symlink) into this backup, keeping its
+    /// mode, owner and mtime. Directories it creates are mode 0700. Returns the copy's path.
+    pub fn save(&self, original: &Path) -> Result<PathBuf, String> {
+        let rel = relative(original).ok_or("it isn't an absolute path")?;
+        let meta = std::fs::symlink_metadata(original).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err("it's a symlink".into());
+        }
+        if !meta.is_file() {
+            return Err("it isn't a regular file".into());
+        }
+        let dest = self.root.join(&self.stamp).join(rel);
+        let dir = dest.parent().ok_or("it has no parent directory")?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("couldn't create {}: {e}", dir.display()))?;
+        copy_preserving(original, &dest).map_err(|e| e.to_string())?;
+        Ok(dest)
+    }
+
+    /// The newest backup of `original` under `root`: the latest stamp directory that holds
+    /// it as a regular file (symlinks are ignored).
+    pub fn latest(root: &Path, original: &Path) -> Option<PathBuf> {
+        let rel = relative(original)?;
+        let mut stamps: Vec<_> = std::fs::read_dir(root)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.file_name())
+            .collect();
+        stamps.sort_unstable_by(|a, b| b.cmp(a));
+        stamps
+            .into_iter()
+            .map(|s| root.join(s).join(rel))
+            .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+    }
+}
+
+/// `p` without its leading `/`, if it is absolute and has only plain components (no
+/// `..`), so it can be joined below a backup directory without escaping it.
+fn relative(p: &Path) -> Option<&Path> {
+    let rel = p.strip_prefix("/").ok()?;
+    let plain = rel.components().all(|c| matches!(c, Component::Normal(_)));
+    (plain && rel.components().next().is_some()).then_some(rel)
+}
+
+/// Copies the regular file `src` to `dst` like `cp -a`: contents, then owner, mode and
+/// times. Symlinks are never followed: `src` is opened with O_NOFOLLOW, and the copy is
+/// written to a new temp file next to `dst` and renamed over it, so a symlink at `dst`
+/// is replaced, not written through. On error `dst` is untouched and the temp file removed.
+fn copy_preserving(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut from = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)?;
+    let meta = from.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("it isn't a regular file"));
+    }
+    let dir = dst
+        .parent()
+        .ok_or_else(|| io::Error::other("no parent directory"))?;
+    let name = dst
+        .file_name()
+        .ok_or_else(|| io::Error::other("no file name"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".cachy-nichy-{}.tmp", std::process::id()));
+    let tmp = dir.join(tmp_name);
+    // create_new: fails rather than following anything already at `tmp`.
+    let mut to = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let written = (|| {
+        io::copy(&mut from, &mut to)?;
+        // chown first: it may clear setuid/setgid bits, which the chmod then restores.
+        std::os::unix::fs::fchown(&to, Some(meta.uid()), Some(meta.gid()))?;
+        to.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o7777))?;
+        to.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(meta.accessed()?)
+                .set_modified(meta.modified()?),
+        )?;
+        to.sync_all()?;
+        std::fs::rename(&tmp, dst)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Replaces the original config with `path` (like pacdiff's overwrite), removes `path`,
+/// or only backs up the original (before a merge). `path` must be a `.pacnew` file that
+/// `pacdiff -o` lists right now. Replace backs the original up first and is refused for
+/// account databases, symlinks and replacements that would break the system.
+pub fn pacnew(
+    sys: &dyn Sys,
+    backups: &Backups,
+    path: &str,
+    action: PacnewAction,
+) -> Result<(), String> {
+    pacnew_in(sys, backups, "/etc/", path, action)
+}
+
+/// [`pacnew`], where `prefix` stands in for `/etc/` when deciding whether a file is an
+/// account database or a risky replacement (tests use a temp dir). Files are always used
+/// at the paths `pacdiff -o` lists.
+fn pacnew_in(
+    sys: &dyn Sys,
+    backups: &Backups,
+    prefix: &str,
+    path: &str,
+    action: PacnewAction,
+) -> Result<(), String> {
     let refuse = || format!("Refusing: {path} isn't a pending .pacnew file");
     let Some(original) = path.strip_suffix(".pacnew") else {
         return Err(refuse());
@@ -184,6 +328,7 @@ pub fn pacnew(sys: &dyn Sys, path: &str, action: PacnewAction) -> Result<(), Str
     if original.is_empty() {
         return Err(refuse());
     }
+    // 1. Membership.
     let o = run_ok(sys, &["pacdiff", "-o"])?;
     // Only .pacnew files (not .pacsave/.pacorig), compared exactly: `lines()` already
     // drops the newline.
@@ -194,20 +339,87 @@ pub fn pacnew(sys: &dyn Sys, path: &str, action: PacnewAction) -> Result<(), Str
     if !listed {
         return Err(refuse());
     }
-    let is_symlink =
-        || std::fs::symlink_metadata(original).is_ok_and(|m| m.file_type().is_symlink());
+    // The name the checks know the file by: identical to `original` unless testing.
+    let known = match original.strip_prefix(prefix) {
+        Some(rest) if prefix != "/etc/" => format!("/etc/{rest}"),
+        _ => original.to_string(),
+    };
     match action {
-        PacnewAction::Replace if is_account_db(original) => Err(account_db_refusal(original)),
-        // rename() would replace the link itself, not the file it points to.
-        PacnewAction::Replace if is_symlink() => Err(format!(
-            "Refusing to replace {original}: it's a symlink. Use m to merge it with pacdiff."
-        )),
-        PacnewAction::Replace => std::fs::rename(path, original)
-            .map_err(|e| format!("Couldn't replace {original} with {path}: {e}")),
+        PacnewAction::Replace => {
+            // 2. Account databases.
+            if is_account_db(&known) {
+                return Err(account_db_refusal(original));
+            }
+            // 3. Symlinks: rename() would replace the link itself, not the file it
+            // points to.
+            if std::fs::symlink_metadata(original).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!(
+                    "Refusing to replace {original}: it's a symlink. Use m to merge it with pacdiff."
+                ));
+            }
+            // 4. Risk.
+            let read = |p: &str| {
+                std::fs::read(p)
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .map_err(|e| format!("Couldn't read {p}: {e}"))
+            };
+            let current = read(original)?;
+            let new = read(path)?;
+            if let Some(reason) = replace_risk(&known, &current, &new) {
+                return Err(format!(
+                    "Refusing to replace {original}: {reason}. Delete the .pacnew to keep yours, or merge it."
+                ));
+            }
+            // 5. Backup: on failure nothing has changed.
+            backups
+                .save(Path::new(original))
+                .map_err(|e| format!("Couldn't back up {original}: {e}"))?;
+            // 6. Rename.
+            std::fs::rename(path, original)
+                .map_err(|e| format!("Couldn't replace {original} with {path}: {e}"))
+        }
         PacnewAction::Remove => {
             std::fs::remove_file(path).map_err(|e| format!("Couldn't remove {path}: {e}"))
         }
+        PacnewAction::Backup => backups
+            .save(Path::new(original))
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't back up {original}: {e}")),
     }
+}
+
+/// Copies the newest backup of `original` (under [`BACKUP_ROOT`] in production) back
+/// into place, keeping its mode, owner and mtime. The backup is kept.
+pub fn restore(backups_root: &Path, original: &str) -> Result<(), String> {
+    restore_in("/etc/", backups_root, original)
+}
+
+/// [`restore`] for files under `prefix` (tests use a temp dir in place of `/etc/`).
+fn restore_in(prefix: &str, backups_root: &Path, original: &str) -> Result<(), String> {
+    let path = Path::new(original);
+    let allowed =
+        original.len() > prefix.len() && original.starts_with(prefix) && relative(path).is_some();
+    if !allowed {
+        return Err(format!(
+            "Refusing to restore {original}: only files under {prefix} can be restored"
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(format!("Refusing to restore {original}: it's a symlink"));
+        }
+        Ok(m) if !m.is_file() => {
+            return Err(format!(
+                "Refusing to restore {original}: it isn't a regular file"
+            ));
+        }
+        _ => {}
+    }
+    let Some(saved) = Backups::latest(backups_root, path) else {
+        return Err(format!("No backup of {original} was found."));
+    };
+    copy_preserving(&saved, path)
+        .map_err(|e| format!("Couldn't restore {original} from {}: {e}", saved.display()))
 }
 
 /// After installing kernel-modules-hook: enable the unit that removes the old kernel's
@@ -542,9 +754,13 @@ mod tests {
         let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("{}\n", listed.display()));
         for p in [&other, &not_pacnew] {
             let p = p.to_str().unwrap();
-            for action in [PacnewAction::Replace, PacnewAction::Remove] {
+            for action in [
+                PacnewAction::Replace,
+                PacnewAction::Remove,
+                PacnewAction::Backup,
+            ] {
                 assert_eq!(
-                    pacnew(&sys, p, action),
+                    pacnew(&sys, &nobk(), p, action),
                     Err(format!("Refusing: {p} isn't a pending .pacnew file"))
                 );
             }
@@ -555,7 +771,7 @@ mod tests {
         let p = pacsave.to_str().unwrap();
         let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("{p}\n"));
         assert_eq!(
-            pacnew(&sys, p, PacnewAction::Remove),
+            pacnew(&sys, &nobk(), p, PacnewAction::Remove),
             Err(format!("Refusing: {p} isn't a pending .pacnew file"))
         );
         for p in [&listed, &other, &not_pacnew, &pacsave] {
@@ -566,6 +782,7 @@ mod tests {
     #[test]
     fn pacnew_replace_and_remove() {
         let dir = tempfile::tempdir().unwrap();
+        let bk = backups_in(dir.path());
         let orig = dir.path().join("a.conf");
         let new = dir.path().join("a.conf.pacnew");
         std::fs::write(&orig, "old").unwrap();
@@ -573,12 +790,12 @@ mod tests {
         let p = new.to_str().unwrap();
         let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("/etc/other.pacnew\n{p}\n"));
 
-        assert_eq!(pacnew(&sys, p, PacnewAction::Replace), Ok(()));
+        assert_eq!(pacnew(&sys, &bk, p, PacnewAction::Replace), Ok(()));
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "new");
         assert!(!new.exists());
 
         std::fs::write(&new, "newer").unwrap();
-        assert_eq!(pacnew(&sys, p, PacnewAction::Remove), Ok(()));
+        assert_eq!(pacnew(&sys, &bk, p, PacnewAction::Remove), Ok(()));
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "new");
         assert!(!new.exists());
         assert_eq!(sys.calls(), vec!["pacdiff -o", "pacdiff -o"]);
@@ -590,14 +807,14 @@ mod tests {
             let p = format!("{original}.pacnew");
             let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("{p}\n"));
             assert_eq!(
-                pacnew(&sys, &p, PacnewAction::Replace),
+                pacnew(&sys, &nobk(), &p, PacnewAction::Replace),
                 Err(format!(
                     "Refusing to replace {original}: it holds your user accounts. Use m to merge it with pacdiff."
                 ))
             );
             // Remove is still allowed: it gets past the checks (and fails here only
             // because the file doesn't exist or isn't ours).
-            let removed = pacnew(&sys, &p, PacnewAction::Remove);
+            let removed = pacnew(&sys, &nobk(), &p, PacnewAction::Remove);
             assert!(
                 removed
                     .as_ref()
@@ -620,7 +837,7 @@ mod tests {
         let o = orig.to_str().unwrap();
         let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("{p}\n"));
         assert_eq!(
-            pacnew(&sys, p, PacnewAction::Replace),
+            pacnew(&sys, &nobk(), p, PacnewAction::Replace),
             Err(format!(
                 "Refusing to replace {o}: it's a symlink. Use m to merge it with pacdiff."
             ))
@@ -639,10 +856,377 @@ mod tests {
         // A listed line with trailing whitespace is a different path.
         let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("{p} \n"));
         assert_eq!(
-            pacnew(&sys, p, PacnewAction::Remove),
+            pacnew(&sys, &nobk(), p, PacnewAction::Remove),
             Err(format!("Refusing: {p} isn't a pending .pacnew file"))
         );
         assert!(new.exists());
+    }
+
+    /// A backup root nothing may be written to: the tests that use it never get that far.
+    fn nobk() -> Backups {
+        Backups::new(
+            PathBuf::from("/nonexistent/cachy-nichy-test-backups"),
+            STAMP,
+        )
+    }
+
+    const STAMP: &str = "20261130-120000";
+
+    fn backups_in(dir: &Path) -> Backups {
+        Backups::new(dir.join("backups"), STAMP)
+    }
+
+    /// Where `original` is backed up under `root` with `stamp`.
+    fn backup_path(root: &Path, stamp: &str, original: &Path) -> PathBuf {
+        root.join(stamp).join(original.strip_prefix("/").unwrap())
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn mtime(p: &Path) -> std::time::SystemTime {
+        std::fs::symlink_metadata(p).unwrap().modified().unwrap()
+    }
+
+    const OLD_TIME: std::time::SystemTime = std::time::SystemTime::UNIX_EPOCH;
+
+    /// Writes `text` to `p` with `mode` and an old mtime.
+    fn write_file(p: &Path, text: &str, mode: u32) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(OLD_TIME)
+            .unwrap();
+    }
+
+    fn listing(p: &Path) -> FakeSys {
+        FakeSys::default().reply("pacdiff -o", 0, &format!("{}\n", p.display()))
+    }
+
+    #[test]
+    fn replace_backs_up_then_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("etc/app/a.conf");
+        let new = dir.path().join("etc/app/a.conf.pacnew");
+        write_file(&orig, "old", 0o640);
+        write_file(&new, "new", 0o644);
+        let bk = backups_in(dir.path());
+        let sys = listing(&new);
+        assert_eq!(
+            pacnew(&sys, &bk, new.to_str().unwrap(), PacnewAction::Replace),
+            Ok(())
+        );
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "new");
+        assert!(!new.exists());
+
+        let root = dir.path().join("backups");
+        let saved = backup_path(&root, STAMP, &orig);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "old");
+        assert_eq!(mode(&saved), 0o640);
+        assert_eq!(mtime(&saved), OLD_TIME);
+        let meta = std::fs::metadata(&saved).unwrap();
+        let src_owner = std::fs::metadata(dir.path()).unwrap();
+        assert_eq!(meta.uid(), src_owner.uid());
+        // Every directory the backup created is private.
+        let mut d = saved.parent().unwrap();
+        loop {
+            assert_eq!(mode(d), 0o700, "{}", d.display());
+            if d == root {
+                break;
+            }
+            d = d.parent().unwrap();
+        }
+        assert_eq!(Backups::latest(&root, &orig), Some(saved));
+    }
+
+    #[test]
+    fn replace_refuses_risky_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!("{}/etc/", dir.path().display());
+        let orig = dir.path().join("etc/pacman.conf");
+        let new = dir.path().join("etc/pacman.conf.pacnew");
+        let cur = "[options]\nArchitecture = auto\n[cachyos]\nInclude = x\n[core]\nInclude = y\n[cachyos-v3]\nInclude = z\n";
+        let upd = "[options]\nArchitecture = auto\n[core]\nInclude = y\n";
+        write_file(&orig, cur, 0o644);
+        write_file(&new, upd, 0o644);
+        let bk = backups_in(dir.path());
+        let sys = listing(&new);
+        let o = orig.to_str().unwrap();
+        assert_eq!(
+            pacnew_in(
+                &sys,
+                &bk,
+                &prefix,
+                new.to_str().unwrap(),
+                PacnewAction::Replace
+            ),
+            Err(format!(
+                "Refusing to replace {o}: the new version drops these repositories: cachyos, cachyos-v3. Delete the .pacnew to keep yours, or merge it."
+            ))
+        );
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), cur);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), upd);
+        assert!(!dir.path().join("backups").exists());
+
+        // Generated files are refused wherever they are, through the public entry point.
+        let gen_orig = dir.path().join("gen.conf");
+        let gen_new = dir.path().join("gen.conf.pacnew");
+        write_file(&gen_orig, "# Generated by mkinitcpio.\nx\n", 0o644);
+        write_file(&gen_new, "y\n", 0o644);
+        let g = gen_orig.to_str().unwrap();
+        assert_eq!(
+            pacnew(
+                &listing(&gen_new),
+                &bk,
+                gen_new.to_str().unwrap(),
+                PacnewAction::Replace
+            ),
+            Err(format!(
+                "Refusing to replace {g}: it is generated by mkinitcpio. Delete the .pacnew to keep yours, or merge it."
+            ))
+        );
+        assert!(gen_new.exists());
+        assert!(!dir.path().join("backups").exists());
+
+        // Remove is still allowed for a risky file.
+        assert_eq!(
+            pacnew_in(
+                &sys,
+                &bk,
+                &prefix,
+                new.to_str().unwrap(),
+                PacnewAction::Remove
+            ),
+            Ok(())
+        );
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), cur);
+    }
+
+    #[test]
+    fn replace_aborts_when_backup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("a.conf");
+        let new = dir.path().join("a.conf.pacnew");
+        write_file(&orig, "old", 0o644);
+        write_file(&new, "new", 0o644);
+        // A regular file where the backup root should be: no directory can be made in it,
+        // even by root.
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        let bk = Backups::new(blocker.join("backups"), STAMP);
+        let o = orig.to_str().unwrap();
+        let res = pacnew(
+            &listing(&new),
+            &bk,
+            new.to_str().unwrap(),
+            PacnewAction::Replace,
+        );
+        assert!(
+            res.as_ref()
+                .is_err_and(|e| e.starts_with(&format!("Couldn't back up {o}: "))),
+            "{res:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "new");
+    }
+
+    #[test]
+    fn backup_action_saves_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("a.conf");
+        let new = dir.path().join("a.conf.pacnew");
+        write_file(&orig, "old", 0o600);
+        write_file(&new, "new", 0o644);
+        let bk = backups_in(dir.path());
+        assert_eq!(
+            pacnew(
+                &listing(&new),
+                &bk,
+                new.to_str().unwrap(),
+                PacnewAction::Backup
+            ),
+            Ok(())
+        );
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "new");
+        let saved = backup_path(&dir.path().join("backups"), STAMP, &orig);
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "old");
+        assert_eq!(mode(&saved), 0o600);
+        assert_eq!(mtime(&saved), OLD_TIME);
+
+        // A symlinked original is refused and nothing is saved for it.
+        let target = dir.path().join("target.conf");
+        let link = dir.path().join("l.conf");
+        let link_new = dir.path().join("l.conf.pacnew");
+        write_file(&target, "t", 0o644);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_file(&link_new, "n", 0o644);
+        let l = link.to_str().unwrap();
+        assert_eq!(
+            pacnew(
+                &listing(&link_new),
+                &bk,
+                link_new.to_str().unwrap(),
+                PacnewAction::Backup
+            ),
+            Err(format!("Couldn't back up {l}: it's a symlink"))
+        );
+        assert!(!backup_path(&dir.path().join("backups"), STAMP, &link).exists());
+        assert!(link_new.exists());
+    }
+
+    #[test]
+    fn restore_brings_back_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!("{}/etc/", dir.path().display());
+        let root = dir.path().join("backups");
+        let orig = dir.path().join("etc/app/a.conf");
+        write_file(
+            &backup_path(&root, "20261130-100000", &orig),
+            "older",
+            0o644,
+        );
+        write_file(
+            &backup_path(&root, "20261130-110000", &orig),
+            "newer",
+            0o600,
+        );
+        // A later stamp without this file doesn't count.
+        write_file(
+            &backup_path(&root, "20261130-120000", &dir.path().join("etc/other")),
+            "x",
+            0o644,
+        );
+        write_file(&orig, "changed", 0o644);
+        std::fs::File::options()
+            .write(true)
+            .open(&orig)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now())
+            .unwrap();
+        let o = orig.to_str().unwrap();
+        assert_eq!(restore_in(&prefix, &root, o), Ok(()));
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "newer");
+        assert_eq!(mode(&orig), 0o600);
+        assert_eq!(mtime(&orig), OLD_TIME);
+        // The backups are kept, and no temp file is left behind.
+        assert!(backup_path(&root, "20261130-110000", &orig).exists());
+        assert!(backup_path(&root, "20261130-100000", &orig).exists());
+        let left: Vec<_> = std::fs::read_dir(orig.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("a.conf")]);
+
+        // A missing original is restored too.
+        std::fs::remove_file(&orig).unwrap();
+        assert_eq!(restore_in(&prefix, &root, o), Ok(()));
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "newer");
+    }
+
+    #[test]
+    fn restore_refuses_a_symlinked_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!("{}/etc/", dir.path().display());
+        let root = dir.path().join("backups");
+        let orig = dir.path().join("etc/a.conf");
+        let target = dir.path().join("elsewhere");
+        write_file(&backup_path(&root, STAMP, &orig), "saved", 0o644);
+        write_file(&target, "target", 0o644);
+        std::fs::create_dir_all(orig.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &orig).unwrap();
+        let o = orig.to_str().unwrap();
+        assert_eq!(
+            restore_in(&prefix, &root, o),
+            Err(format!("Refusing to restore {o}: it's a symlink"))
+        );
+        assert!(orig.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "target");
+
+        // A backup that is a symlink is not used either.
+        let orig2 = dir.path().join("etc/b.conf");
+        write_file(&orig2, "mine", 0o644);
+        let saved2 = backup_path(&root, STAMP, &orig2);
+        std::os::unix::fs::symlink(&target, &saved2).unwrap();
+        let o2 = orig2.to_str().unwrap();
+        assert_eq!(
+            restore_in(&prefix, &root, o2),
+            Err(format!("No backup of {o2} was found."))
+        );
+        assert_eq!(std::fs::read_to_string(&orig2).unwrap(), "mine");
+    }
+
+    #[test]
+    fn restore_refuses_paths_without_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!("{}/etc/", dir.path().display());
+        let root = dir.path().join("backups");
+        let orig = dir.path().join("etc/a.conf");
+        write_file(&orig, "mine", 0o644);
+        let o = orig.to_str().unwrap();
+        // No backup root at all.
+        assert_eq!(
+            restore_in(&prefix, &root, o),
+            Err(format!("No backup of {o} was found."))
+        );
+        // A backup root with other files only.
+        write_file(
+            &backup_path(&root, STAMP, &dir.path().join("etc/b.conf")),
+            "b",
+            0o644,
+        );
+        assert_eq!(
+            restore_in(&prefix, &root, o),
+            Err(format!("No backup of {o} was found."))
+        );
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "mine");
+    }
+
+    #[test]
+    fn restore_refuses_outside_prefix_and_dotdot() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!("{}/etc/", dir.path().display());
+        let root = dir.path().join("backups");
+        let outside = dir.path().join("secret");
+        write_file(&outside, "mine", 0o644);
+        // Backups exist, so only the path rules can refuse.
+        write_file(&backup_path(&root, STAMP, &outside), "saved", 0o644);
+        let dotdot = format!("{prefix}../secret");
+        let rel = "etc/secret".to_string();
+        for o in [
+            outside.to_str().unwrap().to_string(),
+            dotdot,
+            rel,
+            prefix.clone(),
+        ] {
+            assert_eq!(
+                restore_in(&prefix, &root, &o),
+                Err(format!(
+                    "Refusing to restore {o}: only files under {prefix} can be restored"
+                )),
+                "{o}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine");
+        // The public entry point only allows /etc/.
+        let o = outside.to_str().unwrap();
+        assert_eq!(
+            restore(&root, o),
+            Err(format!(
+                "Refusing to restore {o}: only files under /etc/ can be restored"
+            ))
+        );
+        assert_eq!(
+            restore(&root, "/etc/../root/x"),
+            Err(
+                "Refusing to restore /etc/../root/x: only files under /etc/ can be restored".into()
+            )
+        );
     }
 
     #[test]
