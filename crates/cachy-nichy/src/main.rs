@@ -219,9 +219,38 @@ fn remaining_held(ignored: &[String], upgraded: &[Planned]) -> Vec<String> {
 
 /// After a successful run: rewrite the tray state. A failure is added to the Done log.
 fn record_success(paths: &Paths, today: NaiveDate, remaining: &[String], done: &mut DoneState) {
-    if let Err(e) = tray::after_successful_update(paths, today, remaining) {
-        done.log_tail
-            .push(format!("Couldn't update the tray state: {e:#}"));
+    if let Some(msg) = record_tray(paths, today, remaining) {
+        done.log_tail.push(msg);
+    }
+}
+
+/// Rewrites the tray state after a successful repo stage; the error line on failure.
+fn record_tray(paths: &Paths, today: NaiveDate, remaining: &[String]) -> Option<String> {
+    tray::after_successful_update(paths, today, remaining)
+        .err()
+        .map(|e| format!("Couldn't update the tray state: {e:#}"))
+}
+
+/// `RecordSuccess`: on Done (repo-only run, or the fallback), or as soon as the repo
+/// stage's `Finished` arrives while the AUR and flatpak stages still run. `ignored`:
+/// held packages with a pending update. A failure goes to the screen's log.
+fn record_repo_success(paths: &Paths, today: NaiveDate, ignored: &[String], screen: &mut Screen) {
+    match screen {
+        Screen::Done(done) => {
+            let remaining = remaining_held(ignored, &done.upgraded);
+            record_success(paths, today, &remaining, done);
+        }
+        Screen::Running(rs) => {
+            let upgraded = match &rs.repo_finished {
+                Some(Event::Finished { upgraded, .. }) => upgraded.clone(),
+                _ => Vec::new(),
+            };
+            let remaining = remaining_held(ignored, &upgraded);
+            if let Some(msg) = record_tray(paths, today, &remaining) {
+                rs.log.push_back(msg);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1396,10 +1425,7 @@ impl Tui {
                 }
                 Effect::RecordSuccess => {
                     let today = chrono::Local::now().date_naive();
-                    if let Screen::Done(done) = &mut self.app.screen {
-                        let remaining = remaining_held(&self.ignored, &done.upgraded);
-                        record_success(&self.paths, today, &remaining, done);
-                    }
+                    record_repo_success(&self.paths, today, &self.ignored, &mut self.app.screen);
                     Effect::None
                 }
                 Effect::Many(effs) => {
@@ -1730,6 +1756,56 @@ mod tests {
             "a 1 -> 2\n"
         );
         assert_eq!(tray::read_last_update_run(&p), Some(today));
+    }
+
+    /// The repo stage's success is recorded as soon as its `Finished` arrives, while
+    /// the AUR and flatpak stages still run.
+    #[test]
+    fn repo_success_is_recorded_while_foreign_stages_run() {
+        use nichy_tui::run_state::RunState;
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(d.path());
+        std::fs::create_dir_all(&p.state_dir).unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check_packages"),
+            "a 1 -> 2\nb 1 -> 2\n",
+        )
+        .unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let mut app = App::new(
+            Theme::detect(ThemeChoice::Dark, &|_| None),
+            Holds::default(),
+        );
+        app.screen = Screen::Running(RunState::for_run(true, &s(&["aa"]), &[]));
+        let eff = app.on_event(Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![planned("b")],
+        });
+        assert_eq!(eff, Effect::RecordSuccess);
+        // `a` was held and ignored; `b` was upgraded.
+        record_repo_success(&p, today, &s(&["a", "b"]), &mut app.screen);
+        assert!(matches!(app.screen, Screen::Running(_)));
+        assert_eq!(
+            std::fs::read_to_string(p.state_dir.join("last_updates_check_packages")).unwrap(),
+            "a 1 -> 2\n"
+        );
+        assert_eq!(tray::read_last_update_run(&p), Some(today));
+
+        // A failure goes to the run's log, and from there to Done.
+        std::fs::remove_dir_all(&p.state_dir).unwrap();
+        std::fs::write(&p.state_dir, "").unwrap();
+        record_repo_success(&p, today, &[], &mut app.screen);
+        let Screen::Running(rs) = &app.screen else {
+            panic!()
+        };
+        assert!(
+            rs.log
+                .back()
+                .is_some_and(|l| l.starts_with("Couldn't update the tray state")),
+            "{:?}",
+            rs.log
+        );
     }
 
     #[test]

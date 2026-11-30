@@ -1260,13 +1260,14 @@ impl App {
             }
             Event::Finished { ok, .. } => {
                 // On success the AUR and flatpak stages still run; Done waits for them.
+                // The repo outcome is recorded now, not after them.
                 if ok
                     && let Screen::Running(rs) = &mut self.screen
                     && rs.pending_foreign().is_some()
                 {
                     rs.repo_finished = Some(e);
                     rs.stage = Stage::Done;
-                    return Effect::None;
+                    return Effect::RecordSuccess;
                 }
                 let kernels = self.kernels();
                 let done = match &self.screen {
@@ -1371,8 +1372,8 @@ impl App {
         self.finish_run()
     }
 
-    /// Goes to Done once every stage of the run has ended. The repo outcome is recorded
-    /// only when the repo stage ran.
+    /// Goes to Done once every stage of the run has ended. A repo stage's success was
+    /// already recorded when its `Finished` arrived.
     fn finish_run(&mut self) -> Effect {
         let Screen::Running(rs) = &self.screen else {
             return Effect::None;
@@ -1380,7 +1381,6 @@ impl App {
         if !rs.all_done() {
             return Effect::None;
         }
-        let repo = rs.repo;
         let fin = rs.repo_finished.clone().unwrap_or(Event::Finished {
             ok: true,
             error: None,
@@ -1390,11 +1390,7 @@ impl App {
         done.aur_pins = self.aur_pins.clone();
         self.screen = Screen::Done(done);
         self.popup = None;
-        if repo {
-            Effect::Many(vec![Effect::RecordSuccess, Effect::PostScan])
-        } else {
-            Effect::PostScan
-        }
+        Effect::PostScan
     }
 
     /// The helper finished a post-update operation: mark its item and rescan.
@@ -3039,13 +3035,14 @@ mod foreign_tests {
             &s(&["aa", "ab"]),
             &s(&["org.x.App//stable"]),
         ));
-        // The repo stage finishing doesn't end the run while foreign stages remain.
+        // The repo stage finishing doesn't end the run while foreign stages remain,
+        // but its success is recorded at once.
         let fin = Event::Finished {
             ok: true,
             error: None,
             upgraded: vec![],
         };
-        assert_eq!(a.on_event(fin), Effect::None);
+        assert_eq!(a.on_event(fin), Effect::RecordSuccess);
         assert_eq!(run(&a).pending_foreign(), Some(ForeignStage::Aur));
         a.begin_foreign_stage(ForeignStage::Aur);
         assert_eq!(run(&a).foreign_stage, Some(ForeignStage::Aur));
@@ -3080,10 +3077,8 @@ mod foreign_tests {
             ok: true,
             code: Some(0),
         });
-        assert_eq!(
-            e,
-            Effect::Many(vec![Effect::RecordSuccess, Effect::PostScan])
-        );
+        // Recorded when the repo stage finished; not again.
+        assert_eq!(e, Effect::PostScan);
         let Screen::Done(d) = &a.screen else { panic!() };
         assert!(d.ok);
         assert_eq!(d.aur_failed, None);
@@ -3320,11 +3315,14 @@ mod foreign_tests {
             &s(&["org.x.App//stable"]),
         ));
         let done = |ok| StageLine::Done { ok, code: Some(0) };
-        a.on_event(Event::Finished {
-            ok: true,
-            error: None,
-            upgraded: vec![],
-        });
+        assert_eq!(
+            a.on_event(Event::Finished {
+                ok: true,
+                error: None,
+                upgraded: vec![],
+            }),
+            Effect::RecordSuccess
+        );
         // No stage active yet: ignored.
         assert_eq!(a.on_stage_line(done(true)), Effect::None);
         assert_eq!(run(&a).aur.as_ref().unwrap().ok, None);
@@ -3344,9 +3342,6 @@ mod foreign_tests {
         assert_eq!(run(&a).flatpak.as_ref().unwrap().ok, None);
         assert_eq!(run(&a).aur.as_ref().unwrap().ok, Some(false));
         a.begin_foreign_stage(ForeignStage::Flatpak);
-        assert_eq!(
-            a.on_stage_line(done(true)),
-            Effect::Many(vec![Effect::RecordSuccess, Effect::PostScan])
-        );
+        assert_eq!(a.on_stage_line(done(true)), Effect::PostScan);
     }
 }
