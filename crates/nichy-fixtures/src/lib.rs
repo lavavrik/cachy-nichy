@@ -8,6 +8,7 @@ pub struct FakePkg {
     pub name: &'static str,
     pub version: &'static str,
     pub depends: Vec<&'static str>,
+    pub provides: Vec<&'static str>,
     pub files: Vec<(&'static str, &'static [u8])>,
     pub explicit: bool,
     pub desc: &'static str,
@@ -22,6 +23,7 @@ impl FakePkg {
             name,
             version,
             depends: Vec::new(),
+            provides: Vec::new(),
             files: vec![(readme, b"fixture\n".as_slice())],
             explicit: true,
             desc,
@@ -30,6 +32,11 @@ impl FakePkg {
 
     pub fn dep(mut self, d: &'static str) -> Self {
         self.depends.push(d);
+        self
+    }
+
+    pub fn provides(mut self, p: &'static str) -> Self {
+        self.provides.push(p);
         self
     }
 
@@ -111,6 +118,9 @@ impl FakeSystem {
         if !p.depends.is_empty() {
             desc.push_str(&format!("%DEPENDS%\n{}\n\n", p.depends.join("\n")));
         }
+        if !p.provides.is_empty() {
+            desc.push_str(&format!("%PROVIDES%\n{}\n\n", p.provides.join("\n")));
+        }
         fs::write(d.join("desc"), desc).unwrap();
         let mut files = String::from("%FILES%\n");
         for (path, bytes) in &p.files {
@@ -145,6 +155,9 @@ impl FakeSystem {
             );
             if !p.depends.is_empty() {
                 desc.push_str(&format!("%DEPENDS%\n{}\n\n", p.depends.join("\n")));
+            }
+            if !p.provides.is_empty() {
+                desc.push_str(&format!("%PROVIDES%\n{}\n\n", p.provides.join("\n")));
             }
             append(&mut db, &format!("{}-{}/desc", p.name, p.version), desc.as_bytes());
         }
@@ -187,6 +200,9 @@ fn build_package(p: &FakePkg) -> Vec<u8> {
     );
     for d in &p.depends {
         info.push_str(&format!("depend = {d}\n"));
+    }
+    for d in &p.provides {
+        info.push_str(&format!("provides = {d}\n"));
     }
     let enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
     let mut tb = tar::Builder::new(enc);

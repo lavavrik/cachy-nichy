@@ -45,6 +45,8 @@ pub struct MissingDep {
     pub dep: String,
     /// Just the name, e.g. `libbar`.
     pub name: String,
+    /// Sync packages that would satisfy `dep` (e.g. through `provides`), first per db.
+    pub providers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,11 +67,21 @@ pub fn describe(err: &Failure, held: &[String]) -> String {
         Failure::UnsatisfiedDeps { missing, .. } => missing
             .iter()
             .map(|m| {
-                if held.contains(&m.name) {
+                let held_provider = if held.contains(&m.name) {
+                    Some(&m.name)
+                } else {
+                    m.providers.iter().find(|p| held.contains(p))
+                };
+                if let Some(dep) = held_provider {
                     format!(
                         "{dep} is held back but {pkg} needs it. Release the hold on {dep} (h) and try again.",
-                        dep = m.name,
                         pkg = m.target
+                    )
+                } else if held.contains(&m.target) {
+                    format!(
+                        "{pkg} is held back but needs {dep} (from the update). Release the hold on {pkg} (h) and try again.",
+                        pkg = m.target,
+                        dep = m.dep
                     )
                 } else {
                     format!("{} needs {}, which can't be installed", m.target, m.dep)
@@ -114,6 +126,20 @@ fn alpm_failure(e: alpm::Error, lockfile: &str) -> Failure {
     }
 }
 
+/// Fills in which sync packages would satisfy each missing dependency. Each db's package
+/// list is searched directly: libalpm's db-level search skips ignored (held) packages.
+fn find_providers(alpm: &Alpm, f: &mut Failure) {
+    if let Failure::UnsatisfiedDeps { missing, .. } = f {
+        for m in missing {
+            m.providers = alpm
+                .syncdbs()
+                .iter()
+                .filter_map(|db| db.pkgs().find_satisfier(m.dep.as_str()).map(|p| p.name().to_string()))
+                .collect();
+        }
+    }
+}
+
 fn prepare_failure(e: &PrepareError, lockfile: &str) -> Failure {
     let msg = e.error().to_string();
     match e.data() {
@@ -124,6 +150,7 @@ fn prepare_failure(e: &PrepareError, lockfile: &str) -> Failure {
                     target: m.target().to_string(),
                     dep: m.depend().to_string(),
                     name: m.depend().name().to_string(),
+                    providers: Vec::new(),
                 })
                 .collect(),
             msg,
@@ -568,8 +595,10 @@ fn prepare_and_commit(
 ) -> Result<Vec<Planned>, String> {
     alpm.sync_sysupgrade(false)
         .map_err(|e| describe(&alpm_failure(e, lockfile), ignore))?;
-    if let Err(e) = alpm.trans_prepare() {
-        return Err(describe(&prepare_failure(&e, lockfile), ignore));
+    let failed = alpm.trans_prepare().err().map(|e| prepare_failure(&e, lockfile));
+    if let Some(mut f) = failed {
+        find_providers(alpm, &mut f);
+        return Err(describe(&f, ignore));
     }
     if cb.cancelled.get() {
         return Err(CANCELLED.into());
@@ -667,6 +696,7 @@ mod tests {
             target: t.into(),
             dep: d.into(),
             name: n.into(),
+            providers: vec![],
         };
         let f = Failure::UnsatisfiedDeps {
             missing: vec![
@@ -680,6 +710,29 @@ mod tests {
             describe(&f, &held(&["libbar"])),
             "libbar is held back but app needs it. Release the hold on libbar (h) and try again.\n\
              tool needs libqux=3, which can't be installed"
+        );
+    }
+
+    #[test]
+    fn unsatisfied_deps_name_a_held_target_or_provider() {
+        let m = |t: &str, d: &str, n: &str, p: &[&str]| MissingDep {
+            target: t.into(),
+            dep: d.into(),
+            name: n.into(),
+            providers: held(p),
+        };
+        let f = Failure::UnsatisfiedDeps {
+            missing: vec![
+                m("foo", "libbar=1", "libbar", &["libbar"]),
+                m("app", "libgl>=2", "libgl", &["other", "mesa"]),
+            ],
+            msg: "x".into(),
+        };
+        assert_eq!(
+            describe(&f, &held(&["foo", "mesa"])),
+            "foo is held back but needs libbar=1 (from the update). \
+             Release the hold on foo (h) and try again.\n\
+             mesa is held back but app needs it. Release the hold on mesa (h) and try again."
         );
     }
 

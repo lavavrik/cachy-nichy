@@ -296,6 +296,71 @@ fn hold_conflict_names_the_hold() {
     assert!(!s.dbpath.join("db.lck").exists());
 }
 
+/// Runs an upgrade holding `held` and returns the error, checking nothing changed.
+fn held_upgrade_error(s: &FakeSystem, held: &str) -> Option<String> {
+    let mut questions = Vec::new();
+    let ignore = [held];
+    let mut inner = upgrade(&ignore);
+    let evs = drive(&s.conf, |e| {
+        if let Event::Question { q, .. } = e {
+            questions.push(q.clone());
+        }
+        inner(e)
+    });
+    let (ok, error, _) = finished(&evs);
+    assert!(!ok);
+    assert!(
+        !questions.iter().any(|q| matches!(q, Question::InstallIgnorepkg { .. })),
+        "{questions:?}"
+    );
+    assert!(plan(&evs).is_none());
+    assert!(!s.dbpath.join("db.lck").exists());
+    error
+}
+
+#[test]
+fn held_package_broken_by_the_update_names_the_hold() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("libbar", "1.0-1").as_dep());
+    s.install_local(&FakePkg::new("foo", "1.0-1").dep("libbar=1.0"));
+    s.publish(
+        "core",
+        &[
+            FakePkg::new("libbar", "2.0-1"),
+            FakePkg::new("foo", "2.0-1").dep("libbar=2.0"),
+        ],
+    );
+    assert_eq!(
+        held_upgrade_error(&s, "foo").as_deref(),
+        Some(
+            "foo is held back but needs libbar=1.0 (from the update). \
+             Release the hold on foo (h) and try again."
+        )
+    );
+    assert!(s.dbpath.join("local/foo-1.0-1").exists());
+    assert!(s.dbpath.join("local/libbar-1.0-1").exists());
+}
+
+#[test]
+fn held_provider_names_the_hold() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("mesa", "1.0-1").provides("libgl=1.0").as_dep());
+    s.install_local(&FakePkg::new("app", "1.0-1").dep("libgl"));
+    s.publish(
+        "core",
+        &[
+            FakePkg::new("mesa", "2.0-1").provides("libgl=2.0"),
+            FakePkg::new("app", "2.0-1").dep("libgl>=2.0"),
+        ],
+    );
+    assert_eq!(
+        held_upgrade_error(&s, "mesa").as_deref(),
+        Some("mesa is held back but app needs it. Release the hold on mesa (h) and try again.")
+    );
+    assert!(s.dbpath.join("local/app-1.0-1").exists());
+    assert!(s.dbpath.join("local/mesa-1.0-1").exists());
+}
+
 #[test]
 fn unsatisfied_dep_without_hold_names_the_dep() {
     let s = FakeSystem::new();
