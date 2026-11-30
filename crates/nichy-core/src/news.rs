@@ -50,8 +50,18 @@ pub fn parse_rss(xml: &str) -> Result<Vec<NewsItem>> {
                 }
                 field = None;
             }
-            Event::Text(t) => push_text(&mut field, in_item, &mut [&mut title, &mut link, &mut desc, &mut date], &t.decode()?),
-            Event::CData(t) => push_text(&mut field, in_item, &mut [&mut title, &mut link, &mut desc, &mut date], &t.decode()?),
+            Event::Text(t) => push_text(
+                &mut field,
+                in_item,
+                &mut [&mut title, &mut link, &mut desc, &mut date],
+                &t.decode()?,
+            ),
+            Event::CData(t) => push_text(
+                &mut field,
+                in_item,
+                &mut [&mut title, &mut link, &mut desc, &mut date],
+                &t.decode()?,
+            ),
             Event::GeneralRef(r) => {
                 let name = r.decode()?;
                 let s = if let Some(c) = r.resolve_char_ref()? {
@@ -61,7 +71,12 @@ pub fn parse_rss(xml: &str) -> Result<Vec<NewsItem>> {
                 } else {
                     format!("&{name};")
                 };
-                push_text(&mut field, in_item, &mut [&mut title, &mut link, &mut desc, &mut date], &s);
+                push_text(
+                    &mut field,
+                    in_item,
+                    &mut [&mut title, &mut link, &mut desc, &mut date],
+                    &s,
+                );
             }
             Event::Eof => break,
             _ => {}
@@ -96,7 +111,11 @@ fn html_to_text(html: &str) -> String {
             break;
         };
         let tag = after[..gt].trim_start_matches('/').trim_end_matches('/');
-        let tag = tag.split(|c: char| c.is_whitespace()).next().unwrap_or("").to_ascii_lowercase();
+        let tag = tag
+            .split(|c: char| c.is_whitespace())
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         match tag.as_str() {
             "p" | "br" | "div" | "ul" | "ol" | "pre" | "h1" | "h2" | "h3" | "h4" => out.push('\n'),
             "li" if !after.starts_with('/') => out.push_str("\n- "),
@@ -187,7 +206,10 @@ pub async fn fetch() -> Result<Vec<NewsItem>> {
 
 /// Items published on or after `last_update_run` (all items if `None`).
 pub fn unread(items: &[NewsItem], last_update_run: Option<NaiveDate>) -> Vec<&NewsItem> {
-    items.iter().filter(|i| last_update_run.is_none_or(|d| i.date >= d)).collect()
+    items
+        .iter()
+        .filter(|i| last_update_run.is_none_or(|d| i.date >= d))
+        .collect()
 }
 
 fn is_word_char(c: char) -> bool {
@@ -233,7 +255,12 @@ mod tests {
     }
 
     fn item(title: &str, date: NaiveDate) -> NewsItem {
-        NewsItem { title: title.into(), link: String::new(), date, body_text: String::new() }
+        NewsItem {
+            title: title.into(),
+            link: String::new(),
+            date,
+            body_text: String::new(),
+        }
     }
 
     #[test]
@@ -247,7 +274,10 @@ mod tests {
         );
         assert_eq!(items[0].date, d(2026, 10, 21));
         assert!(items[0].link.starts_with("https://archlinux.org/news/"));
-        assert_eq!(items[2].title, "Mkinitcpio >=42 requires manual intervention for TPM2-based unlocking of LUKS devices");
+        assert_eq!(
+            items[2].title,
+            "Mkinitcpio >=42 requires manual intervention for TPM2-based unlocking of LUKS devices"
+        );
         assert_eq!(items[2].date, d(2026, 9, 22));
         // HTML reduced to text, paragraphs kept.
         let body = &items[0].body_text;
@@ -280,17 +310,28 @@ mod tests {
 
     #[test]
     fn mentions_whole_words_only() {
-        let items = vec![item("Mesa 25.3 requires manual intervention", d(2026, 1, 1))];
+        let items = vec![item(
+            "Mesa 25.3 requires manual intervention",
+            d(2026, 1, 1),
+        )];
         assert_eq!(mentions(&items, "mesa").len(), 1);
         assert_eq!(mentions(&items, "Mesa").len(), 1);
         let other = vec![item("mesamorph is out", d(2026, 1, 1))];
         assert!(mentions(&other, "mesa").is_empty());
         assert!(mentions(&items, "gc").is_empty());
-        for t in ["This affects mesa.", "mesa., really", "mesa, and more", "(mesa)"] {
+        for t in [
+            "This affects mesa.",
+            "mesa., really",
+            "mesa, and more",
+            "(mesa)",
+        ] {
             assert_eq!(mentions(&[item(t, d(2026, 1, 1))], "mesa").len(), 1, "{t}");
         }
         for t in ["mesa.bin is new", "mesa-git is new", "libmesa", "mesa_x"] {
-            assert!(mentions(&[item(t, d(2026, 1, 1))], "mesa").is_empty(), "{t}");
+            assert!(
+                mentions(&[item(t, d(2026, 1, 1))], "mesa").is_empty(),
+                "{t}"
+            );
         }
         let gc = vec![item("gc gc", d(2026, 1, 1))];
         assert!(mentions(&gc, "gc").is_empty());

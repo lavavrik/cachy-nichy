@@ -1,6 +1,6 @@
-pub mod holds;
-pub mod paths;
 pub mod client;
+pub mod holds;
 pub mod news;
-pub mod tray;
+pub mod paths;
 pub mod post;
+pub mod tray;

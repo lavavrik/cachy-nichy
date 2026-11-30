@@ -12,16 +12,31 @@ pub const CANT_STOP: &str =
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
-    SysUpgrade { ignore: Vec<String> },
+    SysUpgrade {
+        ignore: Vec<String>,
+    },
     Proceed,
     Abort,
-    Answer { id: u64, answer: Answer },
+    Answer {
+        id: u64,
+        answer: Answer,
+    },
     Cancel,
     ScanServices,
-    RestartServices { units: Vec<String> },
-    CleanCache { keep_old: u32, keep_uninstalled: u32 },
-    InstallPackages { names: Vec<String> },
-    Pacnew { path: String, action: PacnewAction },
+    RestartServices {
+        units: Vec<String>,
+    },
+    CleanCache {
+        keep_old: u32,
+        keep_uninstalled: u32,
+    },
+    InstallPackages {
+        names: Vec<String>,
+    },
+    Pacnew {
+        path: String,
+        action: PacnewAction,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -270,13 +285,23 @@ mod tests {
         );
         for r in [
             Request::ScanServices,
-            Request::RestartServices { units: vec!["a.service".into()] },
-            Request::CleanCache { keep_old: 3, keep_uninstalled: 0 },
-            Request::InstallPackages { names: vec!["kernel-modules-hook".into()] },
+            Request::RestartServices {
+                units: vec!["a.service".into()],
+            },
+            Request::CleanCache {
+                keep_old: 3,
+                keep_uninstalled: 0,
+            },
+            Request::InstallPackages {
+                names: vec!["kernel-modules-hook".into()],
+            },
         ] {
             let mut b = Vec::new();
             write_line(&mut b, &r).unwrap();
-            assert_eq!(read_line::<Request>(std::str::from_utf8(&b).unwrap().trim_end()).unwrap(), r);
+            assert_eq!(
+                read_line::<Request>(std::str::from_utf8(&b).unwrap().trim_end()).unwrap(),
+                r
+            );
         }
     }
     #[test]

@@ -67,7 +67,10 @@ fn item_text(post: &PostState, kind: ItemKind) -> String {
 /// indented two columns past the text's own indent.
 fn wrap(text: &str, w: usize) -> Vec<String> {
     let w = w.max(1);
-    let indent = text.chars().take_while(|c| c.is_whitespace() || "▸".contains(*c)).count();
+    let indent = text
+        .chars()
+        .take_while(|c| c.is_whitespace() || "▸".contains(*c))
+        .count();
     let cont = " ".repeat((indent + 2).min(w.saturating_sub(1)));
     let mut rows: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -150,12 +153,28 @@ pub(super) fn draw(f: &mut Frame, app: &App, post: &PostState, area: Rect) {
         if *kind == ItemKind::Services {
             let after = post.after_reboot();
             if !after.is_empty() {
-                let names = after.iter().map(|u| display_safe(u)).collect::<Vec<_>>().join(", ");
-                push(&mut lines, &format!("  {names} apply after reboot"), t.style(Token::Warn));
-                push(&mut lines, &format!("  {NETWORK_NOTE}"), t.style(Token::Dim));
+                let names = after
+                    .iter()
+                    .map(|u| display_safe(u))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push(
+                    &mut lines,
+                    &format!("  {names} apply after reboot"),
+                    t.style(Token::Warn),
+                );
+                push(
+                    &mut lines,
+                    &format!("  {NETWORK_NOTE}"),
+                    t.style(Token::Dim),
+                );
             }
             for (unit, ok, state) in &post.service_results {
-                let (g, tok) = if *ok { ("✓", Token::Ok) } else { ("✗", Token::Err) };
+                let (g, tok) = if *ok {
+                    ("✓", Token::Ok)
+                } else {
+                    ("✗", Token::Err)
+                };
                 let text = format!("  {g} {} {}", display_safe(unit), display_safe(state));
                 push(&mut lines, &text, t.style(tok));
             }
@@ -174,11 +193,21 @@ pub(super) fn draw(f: &mut Frame, app: &App, post: &PostState, area: Rect) {
         viewport = h;
         scroll = want(viewport).min(total - viewport);
     }
-    let body = Rect { height: u16::try_from(viewport).unwrap_or(u16::MAX), ..inner };
-    f.render_widget(Paragraph::new(lines).scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)), body);
+    let body = Rect {
+        height: u16::try_from(viewport).unwrap_or(u16::MAX),
+        ..inner
+    };
+    f.render_widget(
+        Paragraph::new(lines).scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+        body,
+    );
     let more = total.saturating_sub(scroll + viewport);
     if more > 0 && viewport < h {
-        let y = Rect { y: inner.y + body.height, height: 1, ..inner };
+        let y = Rect {
+            y: inner.y + body.height,
+            height: 1,
+            ..inner
+        };
         f.render_widget(
             Paragraph::new(Span::styled(format!("↓ {more} more"), t.style(Token::Dim))),
             y,

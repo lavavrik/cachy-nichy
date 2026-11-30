@@ -93,11 +93,18 @@ impl RunState {
                     self.dbs.push((repo.clone(), *done, *total));
                 }
             }
-            Event::Plan { install, download_total, .. } => {
+            Event::Plan {
+                install,
+                download_total,
+                ..
+            } => {
                 self.plan = Some((install.clone(), *download_total));
             }
             Event::Download { file, done, total } => {
-                let prev = self.downloads.insert(file.clone(), (*done, *total)).map_or(0, |p| p.0);
+                let prev = self
+                    .downloads
+                    .insert(file.clone(), (*done, *total))
+                    .map_or(0, |p| p.0);
                 self.speed.record(now, done.saturating_sub(prev));
                 self.downloaded = self.downloads.values().map(|d| d.0).sum();
             }
@@ -112,18 +119,33 @@ impl RunState {
                     self.downloaded = self.downloads.values().map(|d| d.0).sum();
                 }
             }
-            Event::Progress { op, pkg, percent, current, howmany } => {
+            Event::Progress {
+                op,
+                pkg,
+                percent,
+                current,
+                howmany,
+            } => {
                 self.current = Some((op.clone(), pkg.clone(), *percent));
                 // Checks (conflicts, integrity, keys, …) count their own steps: only
                 // package operations move the package count.
-                if matches!(op, Op::Install | Op::Upgrade | Op::Downgrade | Op::Reinstall | Op::Remove) {
+                if matches!(
+                    op,
+                    Op::Install | Op::Upgrade | Op::Downgrade | Op::Reinstall | Op::Remove
+                ) {
                     self.pkgs_total = *howmany;
-                    self.pkgs_done = if *percent >= 100 { *current } else { current.saturating_sub(1) };
+                    self.pkgs_done = if *percent >= 100 {
+                        *current
+                    } else {
+                        current.saturating_sub(1)
+                    };
                 }
             }
             // The stage comes only from `Stage` events: the helper sends `Hooks` for
             // PostTransaction hooks; PreTransaction hooks run within Install.
-            Event::Hook { name, pos, total, .. } => {
+            Event::Hook {
+                name, pos, total, ..
+            } => {
                 self.hook = Some((name.clone(), *pos, *total));
             }
             Event::Log { line, .. } => {
@@ -143,12 +165,23 @@ impl RunState {
 /// Builds the Done state from a `Finished` event. `kernels` holds the names of kernel packages.
 pub fn finish(rs: &RunState, e: &Event, kernels: &BTreeSet<String>) -> DoneState {
     let (ok, error, upgraded) = match e {
-        Event::Finished { ok, error, upgraded } => (*ok, error.clone(), upgraded.clone()),
-        _ => (false, Some("Unexpected end of update".to_string()), Vec::new()),
+        Event::Finished {
+            ok,
+            error,
+            upgraded,
+        } => (*ok, error.clone(), upgraded.clone()),
+        _ => (
+            false,
+            Some("Unexpected end of update".to_string()),
+            Vec::new(),
+        ),
     };
     let kernel_updated = upgraded.iter().any(|p| kernels.contains(&p.name));
     let skip = rs.log.len().saturating_sub(TAIL_LEN);
-    let mut post = PostState { services: rs.services.clone(), ..Default::default() };
+    let mut post = PostState {
+        services: rs.services.clone(),
+        ..Default::default()
+    };
     post.rebuild_items();
     DoneState {
         ok,
@@ -182,13 +215,25 @@ mod tests {
     use nichy_proto::LogLevel;
 
     fn dl(file: &str, done: u64, total: u64) -> Event {
-        Event::Download { file: file.into(), done, total }
+        Event::Download {
+            file: file.into(),
+            done,
+            total,
+        }
     }
     fn planned(name: &str) -> Planned {
-        Planned { name: name.into(), old: Some("1".into()), new: "2".into(), download_size: 1 }
+        Planned {
+            name: name.into(),
+            old: Some("1".into()),
+            new: "2".into(),
+            download_size: 1,
+        }
     }
     fn log(n: usize) -> Event {
-        Event::Log { level: LogLevel::Info, line: format!("line {n}") }
+        Event::Log {
+            level: LogLevel::Info,
+            line: format!("line {n}"),
+        }
     }
 
     #[test]
@@ -198,7 +243,10 @@ mod tests {
         rs.apply(&dl("b", 5, 50));
         rs.apply(&dl("a", 40, 100));
         assert_eq!(rs.downloaded, 45);
-        rs.apply(&Event::DownloadDone { file: "b".into(), ok: true });
+        rs.apply(&Event::DownloadDone {
+            file: "b".into(),
+            ok: true,
+        });
         assert_eq!(rs.downloaded, 90);
     }
 
@@ -232,12 +280,21 @@ mod tests {
     #[test]
     fn only_stage_events_set_the_stage() {
         let mut rs = RunState::new();
-        rs.apply(&Event::Stage { stage: Stage::Install });
+        rs.apply(&Event::Stage {
+            stage: Stage::Install,
+        });
         // A PreTransaction hook runs during Install: the hook shows, the stage stays.
-        rs.apply(&Event::Hook { name: "systemd".into(), desc: None, pos: 2, total: 9 });
+        rs.apply(&Event::Hook {
+            name: "systemd".into(),
+            desc: None,
+            pos: 2,
+            total: 9,
+        });
         assert_eq!(rs.stage, Stage::Install);
         assert_eq!(rs.hook, Some(("systemd".into(), 2, 9)));
-        rs.apply(&Event::Stage { stage: Stage::Hooks });
+        rs.apply(&Event::Stage {
+            stage: Stage::Hooks,
+        });
         assert_eq!(rs.stage, Stage::Hooks);
     }
 
@@ -264,12 +321,26 @@ mod tests {
     #[test]
     fn stage_dbsync_plan_and_log_cap() {
         let mut rs = RunState::new();
-        rs.apply(&Event::Stage { stage: Stage::Prepare });
+        rs.apply(&Event::Stage {
+            stage: Stage::Prepare,
+        });
         assert_eq!(rs.stage, Stage::Prepare);
-        rs.apply(&Event::DbSync { repo: "core".into(), done: 1, total: 4 });
-        rs.apply(&Event::DbSync { repo: "core".into(), done: 4, total: 4 });
+        rs.apply(&Event::DbSync {
+            repo: "core".into(),
+            done: 1,
+            total: 4,
+        });
+        rs.apply(&Event::DbSync {
+            repo: "core".into(),
+            done: 4,
+            total: 4,
+        });
         assert_eq!(rs.dbs, vec![("core".to_string(), 4, 4)]);
-        rs.apply(&Event::Plan { install: vec![planned("a")], remove: vec![], download_total: 7 });
+        rs.apply(&Event::Plan {
+            install: vec![planned("a")],
+            remove: vec![],
+            download_total: 7,
+        });
         assert_eq!(rs.plan.as_ref().map(|p| (p.0.len(), p.1)), Some((1, 7)));
         for i in 0..2005 {
             rs.apply(&log(i));
@@ -291,7 +362,11 @@ mod tests {
         };
         let d = finish(&rs, &e, &BTreeSet::new());
         assert!(!d.ok);
-        assert!(d.error.unwrap().starts_with("The helper stopped unexpectedly"));
+        assert!(
+            d.error
+                .unwrap()
+                .starts_with("The helper stopped unexpectedly")
+        );
         assert_eq!(d.log_tail.len(), 20);
         assert_eq!(d.log_tail[0], "line 10");
         assert_eq!(d.log_tail[19], "line 29");

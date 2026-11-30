@@ -13,20 +13,35 @@ use unicode_width::UnicodeWidthStr;
 pub(super) fn draw(f: &mut Frame, app: &App, body: Rect) {
     let t = &app.theme;
     if app.updates.is_empty() {
-        super::centered_msg(f, app, body, "Your system is up to date.", Some(Token::Ok), 0);
+        super::centered_msg(
+            f,
+            app,
+            body,
+            "Your system is up to date.",
+            Some(Token::Ok),
+            0,
+        );
         return;
     }
     let (list, det) = if body.width >= WIDE_WIDTH {
         let lw = app.split.list_width(body.width).min(body.width);
         (
             Rect { width: lw, ..body },
-            Some(Rect { x: body.x + lw, width: body.width - lw, ..body }),
+            Some(Rect {
+                x: body.x + lw,
+                width: body.width - lw,
+                ..body
+            }),
         )
     } else if let Some(dh) = app.split.detail_height(body.height) {
         let lh = body.height - dh;
         (
             Rect { height: lh, ..body },
-            Some(Rect { y: body.y + lh, height: dh, ..body }),
+            Some(Rect {
+                y: body.y + lh,
+                height: dh,
+                ..body
+            }),
         )
     } else {
         (body, None)
@@ -66,7 +81,11 @@ fn draw_rows(f: &mut Frame, app: &App, area: Rect) {
         } else {
             "↳"
         };
-        let vers = format!("{} → {}", format::display_safe(&u.old), format::display_safe(&u.new));
+        let vers = format!(
+            "{} → {}",
+            format::display_safe(&u.old),
+            format::display_safe(&u.new)
+        );
         let name_w = w.saturating_sub(2 + 2 + vers.width()).max(1);
         let name = format::truncate(&format::display_safe(&u.name), name_w);
         let text = format::truncate(&format!("{marker} {name}  {vers}"), w);
@@ -85,16 +104,26 @@ fn draw_rows(f: &mut Frame, app: &App, area: Rect) {
         };
         lines.push(mk(text, tok));
         if u.info.is_kernel {
-            lines.push(mk(format::truncate("  ⚠ kernel: reboot after", w), Token::Warn));
+            lines.push(mk(
+                format::truncate("  ⚠ kernel: reboot after", w),
+                Token::Warn,
+            ));
         }
         if selected {
             sel_end = lines.len();
         }
     }
     if vis.is_empty() {
-        lines.push(Line::from(Span::styled(" No matches.", t.style(Token::Dim))));
+        lines.push(Line::from(Span::styled(
+            " No matches.",
+            t.style(Token::Dim),
+        )));
     }
     let off = sel_end.saturating_sub(area.height as usize).min(sel_start);
-    let shown: Vec<Line> = lines.into_iter().skip(off).take(area.height as usize).collect();
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .skip(off)
+        .take(area.height as usize)
+        .collect();
     f.render_widget(Paragraph::new(shown), area);
 }

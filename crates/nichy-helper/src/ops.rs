@@ -194,9 +194,8 @@ pub fn pacnew(sys: &dyn Sys, path: &str, action: PacnewAction) -> Result<(), Str
     if !listed {
         return Err(refuse());
     }
-    let is_symlink = || {
-        std::fs::symlink_metadata(original).is_ok_and(|m| m.file_type().is_symlink())
-    };
+    let is_symlink =
+        || std::fs::symlink_metadata(original).is_ok_and(|m| m.file_type().is_symlink());
     match action {
         PacnewAction::Replace if is_account_db(original) => Err(account_db_refusal(original)),
         // rename() would replace the link itself, not the file it points to.

@@ -50,8 +50,11 @@ pub fn orphans(alpm: &Alpm) -> std::collections::BTreeSet<String> {
     alpm.localdb()
         .pkgs()
         .iter()
-        .filter(|p| p.reason() == PackageReason::Depend && p.required_by().is_empty()
-                && p.optional_for().is_empty())
+        .filter(|p| {
+            p.reason() == PackageReason::Depend
+                && p.required_by().is_empty()
+                && p.optional_for().is_empty()
+        })
         .map(|p| p.name().to_string())
         .collect()
 }

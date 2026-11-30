@@ -131,7 +131,10 @@ mod tests {
             kernel_reboot: true,
             hook_installed: false,
             pacnew: Ok(vec!["/etc/a.pacnew".into()]),
-            cache: Ok(CacheDry { candidates: 4, bytes: 10 }),
+            cache: Ok(CacheDry {
+                candidates: 4,
+                bytes: 10,
+            }),
             new_orphans: vec!["x".into()],
         });
         p.services = Some(vec!["sshd.service".into()]);
@@ -200,7 +203,10 @@ mod tests {
         assert_eq!(p.restartable(), vec!["sshd.service".to_string()]);
         assert_eq!(
             p.after_reboot(),
-            vec!["NetworkManager.service".to_string(), "bluetooth.service".to_string()]
+            vec![
+                "NetworkManager.service".to_string(),
+                "bluetooth.service".to_string()
+            ]
         );
         // Only network units pending still yields a Services item.
         p.services = Some(vec!["iwd.service".into()]);

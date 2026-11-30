@@ -6,7 +6,11 @@ fn info_reports_reason_and_reverse_deps() {
     let s = FakeSystem::new();
     s.install_local(&FakePkg::new("libfoo", "1.0-1").as_dep());
     s.install_local(&FakePkg::new("app", "2.0-1").dep("libfoo"));
-    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    let (alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
     let i = local_info(&alpm, "libfoo").unwrap();
     assert!(!i.explicit);
     assert_eq!(i.required_by, vec!["app"]);
@@ -20,16 +24,26 @@ fn empty_url_is_none() {
     s.install_local(&FakePkg::new("blank", "1.0-1").url(""));
     s.install_local(&FakePkg::new("site", "1.0-1").url("https://example.org"));
     s.install_local(&FakePkg::new("none", "1.0-1"));
-    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    let (alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
     assert_eq!(local_info(&alpm, "blank").unwrap().url, None);
-    assert_eq!(local_info(&alpm, "site").unwrap().url.as_deref(), Some("https://example.org"));
+    assert_eq!(
+        local_info(&alpm, "site").unwrap().url.as_deref(),
+        Some("https://example.org")
+    );
     assert_eq!(local_info(&alpm, "none").unwrap().url, None);
 }
 
 #[test]
 fn kernel_detection() {
     assert!(is_kernel(["usr/lib/modules/7.3.7-1-cachyos/vmlinuz"]));
-    assert!(!is_kernel(["usr/lib/modules/7.3.7-1-cachyos/kernel/foo.ko.zst", "usr/src/linux/vmlinuz"]));
+    assert!(!is_kernel([
+        "usr/lib/modules/7.3.7-1-cachyos/kernel/foo.ko.zst",
+        "usr/src/linux/vmlinuz"
+    ]));
 }
 #[test]
 fn libalpm_is_16() {
@@ -43,7 +57,11 @@ fn open_keeps_system_hookdir_and_ignoregroups() {
     let mut text = std::fs::read_to_string(&s.conf).unwrap();
     text = text.replacen("[options]\n", "[options]\nIgnoreGroup = gnome\n", 1);
     std::fs::write(&s.conf, text).unwrap();
-    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    let (alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
     let dirs: Vec<String> = alpm.hookdirs().iter().map(|d| d.to_string()).collect();
     let sys = format!("{}/usr/share/libalpm/hooks/", s.root.display());
     let user = format!("{}/hooks/", s.dir.path().display());
@@ -58,7 +76,11 @@ fn orphans_match_pacman_qtd() {
     s.install_local(&FakePkg::new("lib", "1.0-1").as_dep());
     s.install_local(&FakePkg::new("libused", "1.0-1").as_dep());
     s.install_local(&FakePkg::new("app", "1.0-1").dep("libused"));
-    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    let (alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
     let o = orphans(&alpm);
     assert_eq!(o.into_iter().collect::<Vec<_>>(), vec!["lib".to_string()]);
 }
@@ -67,7 +89,11 @@ fn orphans_match_pacman_qtd() {
 fn is_installed_checks_localdb() {
     let s = FakeSystem::new();
     s.install_local(&FakePkg::new("app", "1.0-1"));
-    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    let (alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
     assert!(is_installed(&alpm, "app"));
     assert!(!is_installed(&alpm, "nope"));
 }
@@ -78,6 +104,13 @@ fn optional_dependency_is_not_an_orphan() {
     s.install_local(&FakePkg::new("opt", "1.0-1").as_dep());
     s.install_local(&FakePkg::new("lone", "1.0-1").as_dep());
     s.install_local(&FakePkg::new("app", "1.0-1").optdep("opt: extra"));
-    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
-    assert_eq!(orphans(&alpm).into_iter().collect::<Vec<_>>(), vec!["lone".to_string()]);
+    let (alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
+    assert_eq!(
+        orphans(&alpm).into_iter().collect::<Vec<_>>(),
+        vec!["lone".to_string()]
+    );
 }

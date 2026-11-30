@@ -35,7 +35,11 @@ fn script(dir: &tempfile::TempDir, body: &str) -> PathBuf {
 }
 
 fn major() -> String {
-    nichy_alpm::libalpm_version().split('.').next().unwrap().to_string()
+    nichy_alpm::libalpm_version()
+        .split('.')
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 /// Freshly written scripts can hit ETXTBSY when another test forks concurrently; retry.
@@ -68,7 +72,9 @@ async fn client_runs_a_full_upgrade() {
     )
     .await
     .unwrap();
-    c.send(Request::SysUpgrade { ignore: vec![] }).await.unwrap();
+    c.send(Request::SysUpgrade { ignore: vec![] })
+        .await
+        .unwrap();
     let mut last = None;
     while let Some(e) = next(&mut c).await {
         if matches!(e, Event::Plan { .. }) {
@@ -130,12 +136,19 @@ async fn helper_crash_synthesizes_failure() {
         evs.push(e);
     }
     match evs.last() {
-        Some(Event::Finished { ok: false, error: Some(m), .. }) => {
+        Some(Event::Finished {
+            ok: false,
+            error: Some(m),
+            ..
+        }) => {
             assert!(m.contains("exit status 3"), "{m}")
         }
         other => panic!("{other:?}"),
     }
-    assert!(evs.iter().any(|e| matches!(e, Event::Log { line, .. } if line == "oops")));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::Log { line, .. } if line == "oops"))
+    );
 }
 
 #[tokio::test]
@@ -180,7 +193,10 @@ echo '{{\"type\":\"finished\",\"ok\":true,\"error\":null,\"upgraded\":[]}}'",
         last = Some(e);
     }
     assert_eq!(logs, 600);
-    assert!(matches!(last, Some(Event::Finished { ok: true, .. })), "{last:?}");
+    assert!(
+        matches!(last, Some(Event::Finished { ok: true, .. })),
+        "{last:?}"
+    );
 }
 
 #[tokio::test]

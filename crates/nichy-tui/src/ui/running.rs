@@ -27,7 +27,11 @@ fn step(s: Stage) -> usize {
 pub(super) fn draw(f: &mut Frame, app: &App, rs: &RunState, body: Rect, now: Instant, tick: u64) {
     let t = &app.theme;
     let cur = step(rs.stage);
-    let label = if rs.stage == Stage::Prepare { "preparing" } else { STAGES[cur] };
+    let label = if rs.stage == Stage::Prepare {
+        "preparing"
+    } else {
+        STAGES[cur]
+    };
     let stage_h = if app.log_expanded { 0 } else { 3 };
     let [head, s0, s1, s2, s3, log] = Layout::vertical([
         Constraint::Length(1),
@@ -45,15 +49,30 @@ pub(super) fn draw(f: &mut Frame, app: &App, rs: &RunState, body: Rect, now: Ins
         )),
         head,
     );
-    for (i, area) in [s0, s1, s2, s3].into_iter().enumerate().filter(|_| !app.log_expanded) {
+    for (i, area) in [s0, s1, s2, s3]
+        .into_iter()
+        .enumerate()
+        .filter(|_| !app.log_expanded)
+    {
         let (ratio, text) = progress_for(rs, i, cur, now);
-        let tok = if i < cur { Token::Ok } else if i == cur { Token::Accent } else { Token::Dim };
+        let tok = if i < cur {
+            Token::Ok
+        } else if i == cur {
+            Token::Accent
+        } else {
+            Token::Dim
+        };
         let title = format!(" {} {} ", i + 1, STAGES[i]);
         let block = super::pane(t, &title, i == cur).border_style(t.style(tok));
         let inner = block.inner(area);
         f.render_widget(block, area);
         f.render_widget(
-            ProgressBar { ratio, label: Some(&text), theme: t, tick },
+            ProgressBar {
+                ratio,
+                label: Some(&text),
+                theme: t,
+                tick,
+            },
             inner,
         );
     }
@@ -67,7 +86,12 @@ pub(super) fn draw(f: &mut Frame, app: &App, rs: &RunState, body: Rect, now: Ins
         .log
         .iter()
         .skip(skip)
-        .map(|l| Line::from(Span::styled(format::truncate(&display_safe(l), w), t.style(Token::Dim))))
+        .map(|l| {
+            Line::from(Span::styled(
+                format::truncate(&display_safe(l), w),
+                t.style(Token::Dim),
+            ))
+        })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -83,7 +107,10 @@ fn progress_for(rs: &RunState, i: usize, cur: usize, now: Instant) -> (Option<f6
         0 => {
             let (done, total) = rs.dbs.iter().fold((0, 0), |a, d| (a.0 + d.1, a.1 + d.2));
             let names: Vec<&str> = rs.dbs.iter().map(|d| d.0.as_str()).collect();
-            (format::percent(done, Some(total)), display_safe(&names.join(", ")).into_owned())
+            (
+                format::percent(done, Some(total)),
+                display_safe(&names.join(", ")).into_owned(),
+            )
         }
         1 => match &rs.plan {
             Some((_, total)) => (
@@ -99,10 +126,15 @@ fn progress_for(rs: &RunState, i: usize, cur: usize, now: Instant) -> (Option<f6
         },
         2 => {
             let text = match &rs.current {
-                Some((_, pkg, _)) => format!("{} ({}/{})", display_safe(pkg), rs.pkgs_done, rs.pkgs_total),
+                Some((_, pkg, _)) => {
+                    format!("{} ({}/{})", display_safe(pkg), rs.pkgs_done, rs.pkgs_total)
+                }
                 None => "starting".to_string(),
             };
-            (format::percent(rs.pkgs_done as u64, Some(rs.pkgs_total as u64)), text)
+            (
+                format::percent(rs.pkgs_done as u64, Some(rs.pkgs_total as u64)),
+                text,
+            )
         }
         _ => match &rs.hook {
             Some((name, pos, total)) => (

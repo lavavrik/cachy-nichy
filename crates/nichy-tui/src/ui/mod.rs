@@ -84,7 +84,9 @@ fn draw_title(f: &mut Frame, app: &App, area: Rect, now: SystemTime) {
         Screen::Done(_) => " Done".to_string(),
         _ => " cachy-nichy".to_string(),
     };
-    let right = app.checked_at.map(|at| format!("⟳ checked {} ", checked_ago(at, now)));
+    let right = app
+        .checked_at
+        .map(|at| format!("⟳ checked {} ", checked_ago(at, now)));
     let w = area.width as usize;
     let rw = right.as_deref().map_or(0, |r| r.width());
     if rw + 4 > w {
@@ -126,7 +128,10 @@ fn draw_banner(f: &mut Frame, app: &App, area: Rect) {
         format::display_safe(&item.title)
     );
     let text = format::truncate(&text, area.width as usize);
-    f.render_widget(Paragraph::new(Span::styled(text, app.theme.style(Token::Info))), area);
+    f.render_widget(
+        Paragraph::new(Span::styled(text, app.theme.style(Token::Info))),
+        area,
+    );
 }
 
 fn centered_msg(f: &mut Frame, app: &App, area: Rect, msg: &str, tok: Option<Token>, tick: u64) {
@@ -135,20 +140,36 @@ fn centered_msg(f: &mut Frame, app: &App, area: Rect, msg: &str, tok: Option<Tok
     }
     let t = &app.theme;
     let y = area.y + area.height.saturating_sub(2) / 2;
-    let line = Rect { y, height: 1, ..area };
+    let line = Rect {
+        y,
+        height: 1,
+        ..area
+    };
     let style = t.style(tok.unwrap_or(Token::Text));
     let text = format::truncate(msg, area.width as usize);
     f.render_widget(Paragraph::new(Span::styled(text, style)).centered(), line);
     if tok.is_none() && y + 2 < area.y + area.height {
         let w = area.width.min(40);
         let bar = Rect::new(area.x + (area.width - w) / 2, y + 2, w, 1);
-        f.render_widget(ProgressBar { ratio: None, label: None, theme: t, tick }, bar);
+        f.render_widget(
+            ProgressBar {
+                ratio: None,
+                label: None,
+                theme: t,
+                tick,
+            },
+            bar,
+        );
     }
 }
 
 /// A bordered pane with a title.
 fn pane<'a>(t: &Theme, title: &'a str, focus: bool) -> Block<'a> {
-    let b = if focus { Token::BorderFocus } else { Token::Border };
+    let b = if focus {
+        Token::BorderFocus
+    } else {
+        Token::Border
+    };
     Block::default()
         .borders(Borders::ALL)
         .border_style(t.style(b))

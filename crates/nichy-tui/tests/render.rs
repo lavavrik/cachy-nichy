@@ -2,11 +2,11 @@ use nichy_alpm::{PkgInfo, Update};
 use nichy_core::holds::Holds;
 use nichy_core::news::NewsItem;
 use nichy_proto::{Event, Planned, Question, Stage};
-use nichy_tui::app::{App, Popup, Screen, CANT_STOP_MESSAGE, REMOVE_PKGS_WARNING};
+use nichy_tui::app::{App, CANT_STOP_MESSAGE, Popup, REMOVE_PKGS_WARNING, Screen};
 use nichy_tui::run_state::{DoneState, RunState};
 use nichy_tui::theme::{Theme, ThemeChoice};
 use nichy_tui::ui::draw_at;
-use ratatui::{backend::TestBackend, Terminal};
+use ratatui::{Terminal, backend::TestBackend};
 use std::time::{Instant, SystemTime};
 
 fn upd(name: &str, explicit: bool, required_by: &[&str], kernel: bool) -> Update {
@@ -47,10 +47,15 @@ fn sample() -> App {
 
 fn render(app: &App, w: u16, h: u16) -> Vec<String> {
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-    t.draw(|f| draw_at(f, app, SystemTime::now(), Instant::now(), 0)).unwrap();
+    t.draw(|f| draw_at(f, app, SystemTime::now(), Instant::now(), 0))
+        .unwrap();
     let buf = t.backend().buffer().clone();
     (0..h)
-        .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+        .map(|y| {
+            (0..w)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
         .collect()
 }
 
@@ -76,7 +81,10 @@ fn updates_screen_shows_list_and_detail() {
     assert!(t.contains("⏸ Held back. Release with h."), "{t}");
     a.sel = 1;
     let t = text(&a, 120, 30);
-    assert!(t.contains("Why installed: dependency of a, b, c, (+2)"), "{t}");
+    assert!(
+        t.contains("Why installed: dependency of a, b, c, (+2)"),
+        "{t}"
+    );
     assert!(!t.contains("Optional for"), "{t}");
 }
 
@@ -91,7 +99,10 @@ fn news_banner_shown_when_unread() {
     }];
     a.unread_news = 1;
     let t = text(&a, 120, 30);
-    assert!(t.contains("ⓘ Arch news (Mar 05): Big change (n to read)"), "{t}");
+    assert!(
+        t.contains("ⓘ Arch news (Mar 05): Big change (n to read)"),
+        "{t}"
+    );
 }
 
 #[test]
@@ -101,11 +112,23 @@ fn checked_ago_is_humantime() {
     a.checked_at = Some(now - std::time::Duration::from_secs(5 * 60 + 20));
     let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
     t.draw(|f| draw_at(f, &a, now, Instant::now(), 0)).unwrap();
-    let s: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    let s: String = t
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
     assert!(s.contains("⟳ checked 5m ago"), "{s}");
     a.checked_at = Some(now);
     t.draw(|f| draw_at(f, &a, now, Instant::now(), 0)).unwrap();
-    let s: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    let s: String = t
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
     assert!(s.contains("⟳ checked just now"), "{s}");
 }
 
@@ -122,8 +145,13 @@ fn up_to_date_and_checking() {
 fn running_screen_shows_stages() {
     let mut a = sample();
     let mut rs = RunState::new();
-    rs.apply(&Event::Stage { stage: Stage::Download });
-    rs.apply(&Event::Log { line: "downloading mesa".into(), level: nichy_proto::LogLevel::Info });
+    rs.apply(&Event::Stage {
+        stage: Stage::Download,
+    });
+    rs.apply(&Event::Log {
+        line: "downloading mesa".into(),
+        level: nichy_proto::LogLevel::Info,
+    });
     a.screen = Screen::Running(rs);
     let t = text(&a, 100, 30);
     assert!(t.contains("Updating · step 2 of 4: download"), "{t}");
@@ -139,17 +167,32 @@ fn done_screen_kernel_message() {
     a.screen = Screen::Done(DoneState {
         ok: true,
         error: None,
-        upgraded: vec![Planned { name: "linux-cachyos".into(), old: None, new: "2".into(), download_size: 1 }],
+        upgraded: vec![Planned {
+            name: "linux-cachyos".into(),
+            old: None,
+            new: "2".into(),
+            download_size: 1,
+        }],
         kernel_updated: true,
         log_tail: vec!["all good".into()],
         post: Default::default(),
     });
     let t = text(&a, 100, 24);
     assert!(t.contains("✓ System updated: 1 packages"), "{t}");
-    assert!(t.contains("A new kernel was installed. Reboot when convenient to start using it."), "{t}");
-    assert!(t.contains("Network and Bluetooth will pick up their updates after the reboot."), "{t}");
+    assert!(
+        t.contains("A new kernel was installed. Reboot when convenient to start using it."),
+        "{t}"
+    );
+    assert!(
+        t.contains("Network and Bluetooth will pick up their updates after the reboot."),
+        "{t}"
+    );
     assert!(t.contains("q quit"), "{t}");
-    a.screen = Screen::Done(DoneState { ok: false, error: Some("boom".into()), ..Default::default() });
+    a.screen = Screen::Done(DoneState {
+        ok: false,
+        error: Some("boom".into()),
+        ..Default::default()
+    });
     let t = text(&a, 100, 24);
     assert!(t.contains("✗ Update failed") && t.contains("boom"), "{t}");
 }
@@ -168,29 +211,53 @@ fn popups_render() {
     let mut a = sample();
     a.popup = Some(Popup::ConfirmUpdate);
     let t = text(&a, 100, 30);
-    assert!(t.contains("Update 2 packages?") && t.contains("(held: mesa)"), "{t}");
+    assert!(
+        t.contains("Update 2 packages?") && t.contains("(held: mesa)"),
+        "{t}"
+    );
     a.popup = Some(Popup::CantStop);
     assert!(text(&a, 140, 30).contains(CANT_STOP_MESSAGE));
     a.popup = Some(Popup::Question {
         id: 1,
-        q: Question::RemovePkgs { pkgs: vec!["foo".into()] },
+        q: Question::RemovePkgs {
+            pkgs: vec!["foo".into()],
+        },
         sel: 1,
     });
     let t = text(&a, 100, 30);
     assert!(t.contains(REMOVE_PKGS_WARNING) && t.contains("foo"), "{t}");
     a.popup = Some(Popup::Plan {
-        install: vec![Planned { name: "mesa".into(), old: Some("1".into()), new: "2".into(), download_size: 5 }],
+        install: vec![Planned {
+            name: "mesa".into(),
+            old: Some("1".into()),
+            new: "2".into(),
+            download_size: 5,
+        }],
         remove: vec!["gone".into()],
         download_total: 2048,
     });
     let t = text(&a, 100, 30);
-    assert!(t.contains("mesa 1 → 2") && t.contains("gone") && t.contains("2.0 KiB"), "{t}");
-    a.popup = Some(Popup::HoldWarning { pkg: "x".into(), required_by: vec!["dep1".into()] });
+    assert!(
+        t.contains("mesa 1 → 2") && t.contains("gone") && t.contains("2.0 KiB"),
+        "{t}"
+    );
+    a.popup = Some(Popup::HoldWarning {
+        pkg: "x".into(),
+        required_by: vec!["dep1".into()],
+    });
     assert!(text(&a, 100, 30).contains("dep1"));
-    a.popup = Some(Popup::Fallback { reason: "helper missing".into() });
+    a.popup = Some(Popup::Fallback {
+        reason: "helper missing".into(),
+    });
     let t = text(&a, 100, 30);
-    assert!(t.contains("The updater helper couldn't start (helper missing)."), "{t}");
-    assert!(t.contains("Run a plain \"sudo pacman -Syu\" in the terminal instead?"), "{t}");
+    assert!(
+        t.contains("The updater helper couldn't start (helper missing)."),
+        "{t}"
+    );
+    assert!(
+        t.contains("Run a plain \"sudo pacman -Syu\" in the terminal instead?"),
+        "{t}"
+    );
     a.popup = Some(Popup::Help);
     assert!(text(&a, 100, 30).contains("Keys"));
 }
@@ -198,14 +265,21 @@ fn popups_render() {
 #[test]
 fn renders_at_20x5_and_with_2000_rows() {
     let mut a = sample();
-    for p in [None, Some(Popup::Help), Some(Popup::ConfirmUpdate), Some(Popup::CantStop)] {
+    for p in [
+        None,
+        Some(Popup::Help),
+        Some(Popup::ConfirmUpdate),
+        Some(Popup::CantStop),
+    ] {
         a.popup = p;
         let _ = render(&a, 20, 5);
         let _ = render(&a, 1, 1);
     }
     a.popup = None;
     let long = "x".repeat(300);
-    let mut ups: Vec<Update> = (0..2000).map(|i| upd(&format!("pkg{i}"), true, &[], false)).collect();
+    let mut ups: Vec<Update> = (0..2000)
+        .map(|i| upd(&format!("pkg{i}"), true, &[], false))
+        .collect();
     ups.push(upd(&long, true, &[], false));
     a.set_updates(ups);
     a.sel = 1500;
@@ -213,7 +287,12 @@ fn renders_at_20x5_and_with_2000_rows() {
     assert!(t.contains("pkg1500"), "{t}");
     a.sel = 2000;
     assert!(text(&a, 60, 20).contains('…'));
-    for s in [Screen::Checking, Screen::CheckFailed("x".repeat(500)), Screen::Running(RunState::new()), Screen::Done(DoneState::default())] {
+    for s in [
+        Screen::Checking,
+        Screen::CheckFailed("x".repeat(500)),
+        Screen::Running(RunState::new()),
+        Screen::Done(DoneState::default()),
+    ] {
         a.screen = s;
         let _ = render(&a, 20, 5);
     }
@@ -223,7 +302,12 @@ fn plan_app(n: usize) -> App {
     let mut a = sample();
     a.popup = Some(Popup::Plan {
         install: (0..n)
-            .map(|i| Planned { name: format!("inst{i:03}"), old: Some("1".into()), new: "2".into(), download_size: 1 })
+            .map(|i| Planned {
+                name: format!("inst{i:03}"),
+                old: Some("1".into()),
+                new: "2".into(),
+                download_size: 1,
+            })
             .collect(),
         remove: vec!["doomed-one".into(), "doomed-two".into()],
         download_total: 10,
@@ -246,7 +330,9 @@ fn plan_popup_scrolling_reveals_later_rows() {
     let mut a = plan_app(200);
     assert!(!text(&a, 80, 24).contains("inst150"));
     for _ in 0..30 {
-        a.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::PageDown));
+        a.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::PageDown,
+        ));
     }
     let t = text(&a, 80, 24);
     assert!(t.contains("inst19"), "{t}");
@@ -258,7 +344,10 @@ fn log_expanded_hides_stage_rows() {
     let mut a = sample();
     let mut rs = RunState::new();
     for i in 0..40 {
-        rs.apply(&Event::Log { line: format!("logline{i:02}"), level: nichy_proto::LogLevel::Info });
+        rs.apply(&Event::Log {
+            line: format!("logline{i:02}"),
+            level: nichy_proto::LogLevel::Info,
+        });
     }
     a.screen = Screen::Running(rs);
     let t = text(&a, 100, 30);
@@ -266,7 +355,10 @@ fn log_expanded_hides_stage_rows() {
     assert!(t.contains("l log"), "{t}");
     a.log_expanded = true;
     let t = text(&a, 100, 30);
-    assert!(!t.contains("1 sync") && t.contains("logline39") && t.contains("logline15"), "{t}");
+    assert!(
+        !t.contains("1 sync") && t.contains("logline39") && t.contains("logline15"),
+        "{t}"
+    );
     assert!(t.contains("Updating · step 1 of 4"), "{t}");
 }
 
@@ -275,7 +367,10 @@ fn question_options_stay_visible_in_short_terminal() {
     let mut a = sample();
     a.popup = Some(Popup::Question {
         id: 1,
-        q: Question::SelectProvider { dep: "d".into(), providers: (0..30).map(|i| format!("prov{i:02}")).collect() },
+        q: Question::SelectProvider {
+            dep: "d".into(),
+            providers: (0..30).map(|i| format!("prov{i:02}")).collect(),
+        },
         sel: 25,
     });
     let t = text(&a, 80, 12);
@@ -289,7 +384,10 @@ fn key(c: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
 #[test]
 fn long_wrapped_news_body_scrolls_to_end() {
     let mut a = sample();
-    let body = (0..400).map(|i| format!("w{i:03}")).collect::<Vec<_>>().join(" ");
+    let body = (0..400)
+        .map(|i| format!("w{i:03}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     a.news = vec![NewsItem {
         title: "T".into(),
         link: "l".into(),
@@ -331,7 +429,10 @@ fn done_log_toggle_renders() {
     assert!(text(&a, 100, 24).contains("A new kernel was installed"));
     a.handle_key(key(crossterm::event::KeyCode::Char('l')));
     let t = text(&a, 100, 24);
-    assert!(!t.contains("A new kernel was installed") && t.contains("tail-line"), "{t}");
+    assert!(
+        !t.contains("A new kernel was installed") && t.contains("tail-line"),
+        "{t}"
+    );
 }
 
 #[test]
@@ -341,22 +442,34 @@ fn toast_shows_in_footer_until_it_expires() {
     a.show_toast("Authentication failed", now);
     let draw = |a: &App, inst: Instant| {
         let mut t = Terminal::new(TestBackend::new(80, 10)).unwrap();
-        t.draw(|f| draw_at(f, a, SystemTime::now(), inst, 0)).unwrap();
+        t.draw(|f| draw_at(f, a, SystemTime::now(), inst, 0))
+            .unwrap();
         let buf = t.backend().buffer().clone();
-        (0..80).map(|x| buf[(x, 9)].symbol().to_string()).collect::<String>()
+        (0..80)
+            .map(|x| buf[(x, 9)].symbol().to_string())
+            .collect::<String>()
     };
     let foot = draw(&a, now + std::time::Duration::from_secs(3));
     assert!(foot.contains("Authentication failed"), "{foot}");
     let foot = draw(&a, now + std::time::Duration::from_secs(4));
-    assert!(!foot.contains("Authentication failed") && foot.contains("update"), "{foot}");
+    assert!(
+        !foot.contains("Authentication failed") && foot.contains("update"),
+        "{foot}"
+    );
 }
 
 #[test]
 fn done_without_upgraded_list_has_no_count() {
     let mut a = sample();
-    a.screen = Screen::Done(DoneState { ok: true, ..Default::default() });
+    a.screen = Screen::Done(DoneState {
+        ok: true,
+        ..Default::default()
+    });
     let t = text(&a, 80, 10);
-    assert!(t.contains("✓ System updated") && !t.contains("0 packages"), "{t}");
+    assert!(
+        t.contains("✓ System updated") && !t.contains("0 packages"),
+        "{t}"
+    );
 }
 
 #[test]
@@ -364,16 +477,29 @@ fn popups_have_padding_around_text() {
     let mut a = sample();
     a.popup = Some(Popup::ConfirmUpdate);
     let rows = render(&a, 80, 24);
-    let i = rows.iter().position(|r| r.contains("Update ") && r.contains("packages?")).unwrap();
+    let i = rows
+        .iter()
+        .position(|r| r.contains("Update ") && r.contains("packages?"))
+        .unwrap();
     let row = &rows[i];
     let text_col = row.find("Update ").unwrap();
     let border_col = row[..text_col].rfind('│').unwrap();
     // Two blank columns between the left border and the text.
-    assert!(row[border_col + '│'.len_utf8()..text_col].chars().count() >= 2, "{row}");
+    assert!(
+        row[border_col + '│'.len_utf8()..text_col].chars().count() >= 2,
+        "{row}"
+    );
     // A blank row between the top border and the text.
     let above = &rows[i - 1];
-    let inside: String = above.chars().skip(row[..border_col].chars().count() + 1).take(20).collect();
-    assert!(inside.trim().is_empty(), "row above text is not blank: {above:?}");
+    let inside: String = above
+        .chars()
+        .skip(row[..border_col].chars().count() + 1)
+        .take(20)
+        .collect();
+    assert!(
+        inside.trim().is_empty(),
+        "row above text is not blank: {above:?}"
+    );
 }
 
 // ---- post-update summary ----
@@ -574,9 +700,15 @@ fn restart_results_stay_when_no_service_is_left() {
     let p = post_mut(&mut a);
     p.service_results = vec![("sshd.service".into(), true, "active".into())];
     p.rebuild_items();
-    p.set_state(ItemKind::Services, ItemState::Done("Restarted 1 service(s)".into()));
+    p.set_state(
+        ItemKind::Services,
+        ItemState::Done("Restarted 1 service(s)".into()),
+    );
     let t = text(&a, 130, 30);
-    assert!(t.contains("⚙ No services use old files now · Restarted 1 service(s)"), "{t}");
+    assert!(
+        t.contains("⚙ No services use old files now · Restarted 1 service(s)"),
+        "{t}"
+    );
     assert!(t.contains("✓ sshd.service active"), "{t}");
 }
 
@@ -628,21 +760,32 @@ fn summary_renders_at_20x5() {
 
 #[test]
 fn network_note_wraps_instead_of_truncating() {
-    let a = post_app(full_facts(), vec!["sshd.service", "NetworkManager.service", "bluetooth.service"]);
+    let a = post_app(
+        full_facts(),
+        vec![
+            "sshd.service",
+            "NetworkManager.service",
+            "bluetooth.service",
+        ],
+    );
     let t = text(&a, 80, 30);
     for w in "Restarting these mid-session can leave you without wifi or Bluetooth, so they pick up the update when you reboot."
         .split_whitespace()
     {
         assert!(t.contains(w), "missing {w:?}\n{t}");
     }
-    assert!(t.contains("NetworkManager.service, bluetooth.service apply after reboot"), "{t}");
+    assert!(
+        t.contains("NetworkManager.service, bluetooth.service apply after reboot"),
+        "{t}"
+    );
 }
 
 #[test]
 fn selected_block_stays_in_view() {
     let mut a = post_app(full_facts(), vec!["sshd.service", "cups.service"]);
-    post_mut(&mut a).service_results =
-        (0..5).map(|i| (format!("unit{i}.service"), true, "active".to_string())).collect();
+    post_mut(&mut a).service_results = (0..5)
+        .map(|i| (format!("unit{i}.service"), true, "active".to_string()))
+        .collect();
     post_mut(&mut a).sel = 1;
     let t = text(&a, 80, 14);
     for i in 0..5 {
@@ -661,17 +804,29 @@ fn selected_block_stays_in_view() {
 fn more_than_three_services_show_remainder() {
     let a = post_app(
         full_facts(),
-        vec!["a.service", "b.service", "c.service", "d.service", "e.service"],
+        vec![
+            "a.service",
+            "b.service",
+            "c.service",
+            "d.service",
+            "e.service",
+        ],
     );
     let t = text(&a, 130, 30);
-    assert!(t.contains("⚙ 5 services use old files: a.service, b.service, c.service, (+2)"), "{t}");
+    assert!(
+        t.contains("⚙ 5 services use old files: a.service, b.service, c.service, (+2)"),
+        "{t}"
+    );
 }
 
 #[test]
 fn pacnew_diff_scrolls_to_the_end() {
     let mut a = post_app(full_facts(), vec![]);
     let diff: String = (0..200).map(|i| format!("+line{i}\n")).collect();
-    a.popup = Some(Popup::PacnewList { sel: 0, diff: Some(diff) });
+    a.popup = Some(Popup::PacnewList {
+        sel: 0,
+        diff: Some(diff),
+    });
     let t = text(&a, 80, 24);
     assert!(t.contains("+line0") && !t.contains("+line199"), "{t}");
     for _ in 0..40 {
@@ -680,5 +835,8 @@ fn pacnew_diff_scrolls_to_the_end() {
     }
     assert!(text(&a, 80, 24).contains("+line199"));
     a.handle_key(key(crossterm::event::KeyCode::Esc));
-    assert!(matches!(a.popup, Some(Popup::PacnewList { diff: None, .. })));
+    assert!(matches!(
+        a.popup,
+        Some(Popup::PacnewList { diff: None, .. })
+    ));
 }

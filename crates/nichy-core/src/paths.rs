@@ -13,12 +13,12 @@ impl Paths {
     /// `$XDG_CONFIG_HOME/cachy-nichy` (default `~/.config/cachy-nichy`) and
     /// `$XDG_STATE_HOME/arch-update` (default `~/.local/state/arch-update`).
     pub fn from_env() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let base = |var: &str, default: &[&str]| {
-            match std::env::var_os(var).map(PathBuf::from) {
-                Some(p) if p.is_absolute() => p,
-                _ => default.iter().fold(home.clone(), |a, s| a.join(s)),
-            }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let base = |var: &str, default: &[&str]| match std::env::var_os(var).map(PathBuf::from) {
+            Some(p) if p.is_absolute() => p,
+            _ => default.iter().fold(home.clone(), |a, s| a.join(s)),
         };
         let config_home = base("XDG_CONFIG_HOME", &[".config"]);
         Self {
@@ -33,7 +33,10 @@ impl Paths {
         Self {
             config_dir: root.join("config").join("cachy-nichy"),
             state_dir: root.join("state").join("arch-update"),
-            arch_update_conf: root.join("config").join("arch-update").join("arch-update.conf"),
+            arch_update_conf: root
+                .join("config")
+                .join("arch-update")
+                .join("arch-update.conf"),
         }
     }
 }

@@ -194,13 +194,18 @@ fn exit_code(s: &ExitStatus) -> u8 {
 
 /// The held updates that were ignored and are therefore still pending after a run.
 fn remaining_held(ignored: &[String], upgraded: &[Planned]) -> Vec<String> {
-    ignored.iter().filter(|n| !upgraded.iter().any(|p| &p.name == *n)).cloned().collect()
+    ignored
+        .iter()
+        .filter(|n| !upgraded.iter().any(|p| &p.name == *n))
+        .cloned()
+        .collect()
 }
 
 /// After a successful run: rewrite the tray state. A failure is added to the Done log.
 fn record_success(paths: &Paths, today: NaiveDate, remaining: &[String], done: &mut DoneState) {
     if let Err(e) = tray::after_successful_update(paths, today, remaining) {
-        done.log_tail.push(format!("Couldn't update the tray state: {e:#}"));
+        done.log_tail
+            .push(format!("Couldn't update the tray state: {e:#}"));
     }
 }
 
@@ -244,7 +249,9 @@ fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneS
         },
         Ok(s) => DoneState {
             ok: false,
-            error: Some(format!("\"sudo pacman -Syu\" did not finish successfully ({s}).")),
+            error: Some(format!(
+                "\"sudo pacman -Syu\" did not finish successfully ({s})."
+            )),
             ..Default::default()
         },
         Err(e) => DoneState {
@@ -258,7 +265,9 @@ fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneS
 /// `arch-update.conf`'s cache keep counts and diff program. A missing or unreadable file
 /// gives upstream's defaults.
 fn load_conf(path: &Path) -> ArchUpdateConf {
-    std::fs::read_to_string(path).map(|t| parse_arch_update_conf(&t)).unwrap_or_default()
+    std::fs::read_to_string(path)
+        .map(|t| parse_arch_update_conf(&t))
+        .unwrap_or_default()
 }
 
 /// Why a helper didn't start.
@@ -282,7 +291,9 @@ async fn launch_authenticated<C, E: std::fmt::Display, X>(
     if !sudo_ready().await && !reauth().await? {
         return Ok(Err(LaunchError::AuthFailed));
     }
-    Ok(launch().await.map_err(|e| LaunchError::Failed(e.to_string())))
+    Ok(launch()
+        .await
+        .map_err(|e| LaunchError::Failed(e.to_string())))
 }
 
 /// The upgrade's helper didn't start: back to the list. Refused authentication just says
@@ -329,7 +340,11 @@ fn diff_text(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
             if err.contains("Permission denied") {
                 DIFF_NEEDS_ROOT.into()
             } else {
-                let line = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("diff failed");
+                let line = err
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("diff failed");
                 format!("Couldn't show the diff: {line}")
             }
         }
@@ -339,21 +354,31 @@ fn diff_text(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
 
 /// The orphans from before the update; without a baseline (the local db couldn't be
 /// read at startup) none count as new.
-fn orphan_baseline_or(before: Option<BTreeSet<String>>, after: &BTreeSet<String>) -> BTreeSet<String> {
+fn orphan_baseline_or(
+    before: Option<BTreeSet<String>>,
+    after: &BTreeSet<String>,
+) -> BTreeSet<String> {
     before.unwrap_or_else(|| after.clone())
 }
 
 /// Orphaned packages in the real local db; None if it can't be opened.
 fn local_orphans() -> Option<BTreeSet<String>> {
-    nichy_alpm::open(&ConfPaths::default()).ok().map(|(alpm, _)| nichy_alpm::orphans(&alpm))
+    nichy_alpm::open(&ConfPaths::default())
+        .ok()
+        .map(|(alpm, _)| nichy_alpm::orphans(&alpm))
 }
 
 /// The unprivileged post-update scan (blocking: runs pacdiff and paccache dry runs).
-fn post_scan(conf: &ArchUpdateConf, kernel_updated: bool, before: Option<BTreeSet<String>>) -> PostFacts {
+fn post_scan(
+    conf: &ArchUpdateConf,
+    kernel_updated: bool,
+    before: Option<BTreeSet<String>>,
+) -> PostFacts {
     let (after, hook_installed) = match nichy_alpm::open(&ConfPaths::default()) {
-        Ok((alpm, _)) => {
-            (nichy_alpm::orphans(&alpm), nichy_alpm::is_installed(&alpm, "kernel-modules-hook"))
-        }
+        Ok((alpm, _)) => (
+            nichy_alpm::orphans(&alpm),
+            nichy_alpm::is_installed(&alpm, "kernel-modules-hook"),
+        ),
         // Unknown: don't offer installing the hook.
         Err(_) => (BTreeSet::new(), true),
     };
@@ -374,9 +399,14 @@ fn post_scan(conf: &ArchUpdateConf, kernel_updated: bool, before: Option<BTreeSe
 /// operation: its `Finished` never reaches the app (it would end a running operation).
 fn scan_event(app: &mut App, ev: Event) -> Effect {
     match ev {
-        Event::Finished { ok: false, error, .. } => {
+        Event::Finished {
+            ok: false, error, ..
+        } => {
             let why = error.unwrap_or_else(|| "the helper failed".into());
-            app.show_toast(format!("Service scan failed: {why}"), std::time::Instant::now());
+            app.show_toast(
+                format!("Service scan failed: {why}"),
+                std::time::Instant::now(),
+            );
             Effect::None
         }
         Event::Finished { .. } => Effect::None,
@@ -420,7 +450,10 @@ async fn reboot() -> Result<(), String> {
 fn check_updates(tmp: &Path, held: &BTreeSet<String>) -> Result<Vec<Update>> {
     let conf = ConfPaths::default().conf;
     let db = nichy_alpm::sync_temp(&conf, tmp, CHECK_TIMEOUT)?;
-    let (alpm, _) = nichy_alpm::open(&ConfPaths { conf, dbpath_override: Some(db) })?;
+    let (alpm, _) = nichy_alpm::open(&ConfPaths {
+        conf,
+        dbpath_override: Some(db),
+    })?;
     Ok(nichy_alpm::compute(&alpm, held))
 }
 
@@ -451,7 +484,9 @@ impl TerminalGuard {
             }
             chained(info);
         }));
-        let guard = TerminalGuard { previous_hook: Some(previous) };
+        let guard = TerminalGuard {
+            previous_hook: Some(previous),
+        };
         enter_tui()?;
         Ok(guard)
     }
@@ -495,7 +530,9 @@ struct Input {
 
 impl Input {
     fn new() -> Self {
-        Self { stream: Some(EventStream::new()) }
+        Self {
+            stream: Some(EventStream::new()),
+        }
     }
 
     /// Stops crossterm's tty reader thread. Parsed but unread events stay queued.
@@ -531,7 +568,10 @@ fn run_tui_blocking() -> Result<()> {
     // is only overwritten if the user changes a hold.
     let (holds, holds_error) = match Holds::load(&paths) {
         Ok(h) => (h, None),
-        Err(e) => (Holds::default(), Some(format!("Couldn't read holds.toml: {e:#}"))),
+        Err(e) => (
+            Holds::default(),
+            Some(format!("Couldn't read holds.toml: {e:#}")),
+        ),
     };
     let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
     let result = rt.block_on(run_tui(paths, holds, holds_error));
@@ -722,7 +762,9 @@ impl Tui {
     }
 
     fn draw(&mut self) -> Result<()> {
-        self.terminal.draw(|f| ui::draw(f, &self.app)).context("drawing")?;
+        self.terminal
+            .draw(|f| ui::draw(f, &self.app))
+            .context("drawing")?;
         self.dirty = false;
         Ok(())
     }
@@ -734,16 +776,18 @@ impl Tui {
         if self.check.take().is_some() {
             self.keep_check_dir();
         }
-        self.check = Some(match tempfile::Builder::new().prefix("cachy-nichy-").tempdir() {
-            Ok(dir) => {
-                let path = dir.path().to_path_buf();
-                self.check_dir = Some((dir, Instant::now()));
-                tokio::task::spawn_blocking(move || check_updates(&path, &held))
-            }
-            Err(e) => tokio::spawn(async move {
-                Err(anyhow::Error::new(e).context("creating a temporary directory"))
-            }),
-        });
+        self.check = Some(
+            match tempfile::Builder::new().prefix("cachy-nichy-").tempdir() {
+                Ok(dir) => {
+                    let path = dir.path().to_path_buf();
+                    self.check_dir = Some((dir, Instant::now()));
+                    tokio::task::spawn_blocking(move || check_updates(&path, &held))
+                }
+                Err(e) => tokio::spawn(async move {
+                    Err(anyhow::Error::new(e).context("creating a temporary directory"))
+                }),
+            },
+        );
     }
 
     /// Leaves the current check's temp dir on disk (a sync thread may still use it).
@@ -769,7 +813,8 @@ impl Tui {
     fn resume(&mut self) -> Result<()> {
         enter_tui().context("cannot set up the terminal")?;
         let size = self.terminal.size()?;
-        self.terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
+        self.terminal
+            .resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
         self.input.resume();
         self.dirty = true;
         Ok(())
@@ -796,7 +841,10 @@ impl Tui {
                 }
                 Effect::OpenUrl(url) => {
                     if let Err(e) = open_url(&url) {
-                        self.app.show_toast(format!("Couldn't open the link: {e}"), std::time::Instant::now());
+                        self.app.show_toast(
+                            format!("Couldn't open the link: {e}"),
+                            std::time::Instant::now(),
+                        );
                     }
                     Effect::None
                 }
@@ -830,7 +878,8 @@ impl Tui {
                 }
                 Effect::Reboot => {
                     if let Err(e) = reboot().await {
-                        self.app.show_toast(format!("Couldn't reboot: {e}"), std::time::Instant::now());
+                        self.app
+                            .show_toast(format!("Couldn't reboot: {e}"), std::time::Instant::now());
                     }
                     Effect::None
                 }
@@ -869,12 +918,15 @@ impl Tui {
             self.rescan = true;
             return;
         }
-        let Screen::Done(done) = &self.app.screen else { return };
+        let Screen::Done(done) = &self.app.screen else {
+            return;
+        };
         let kernel_updated = done.kernel_updated;
         let conf = self.app.conf.clone();
         let before = self.orphan_baseline().await;
-        self.post_scan =
-            Some(tokio::task::spawn_blocking(move || post_scan(&conf, kernel_updated, before)));
+        self.post_scan = Some(tokio::task::spawn_blocking(move || {
+            post_scan(&conf, kernel_updated, before)
+        }));
     }
 
     /// Hands the terminal to `sudo -v` (sudo wants a password), printing `why` first.
@@ -892,7 +944,12 @@ impl Tui {
         let launch = client::default_launch();
         let direct = matches!(launch, client::Launch::Direct(_));
         launch_authenticated(
-            async || direct || tokio::task::spawn_blocking(client::sudo_ready).await.unwrap_or(false),
+            async || {
+                direct
+                    || tokio::task::spawn_blocking(client::sudo_ready)
+                        .await
+                        .unwrap_or(false)
+            },
             async || self.reauthenticate(why).await,
             async || HelperClient::start(launch.clone(), &[]).await,
         )
@@ -905,11 +962,17 @@ impl Tui {
         let background = self.app.post_op.is_none();
         // Show the item as Busy: starting the helper can take a while.
         self.draw()?;
-        match self.launch_helper("Your sudo session has expired. Authenticating again…").await? {
+        match self
+            .launch_helper("Your sudo session has expired. Authenticating again…")
+            .await?
+        {
             Ok(c) => {
                 if let Err(e) = c.send(req).await {
                     // The helper then finishes on its own (input closed) and says why.
-                    self.app.show_toast(format!("Couldn't send to the helper: {e}"), std::time::Instant::now());
+                    self.app.show_toast(
+                        format!("Couldn't send to the helper: {e}"),
+                        std::time::Instant::now(),
+                    );
                 }
                 if background {
                     self.scan_client = Some(c);
@@ -958,7 +1021,10 @@ impl Tui {
         self.draw()?;
         // Asks for the password only if sudo wants one. Refused authentication goes back
         // to the list; only other failures offer the fallback.
-        match self.launch_helper("Authenticating to update the system…").await? {
+        match self
+            .launch_helper("Authenticating to update the system…")
+            .await?
+        {
             Ok(c) => {
                 // Only held packages with a pending update stay pending afterwards.
                 self.ignored = self.app.pending_held();
@@ -1036,7 +1102,12 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
     fn planned(name: &str) -> Planned {
-        Planned { name: name.into(), old: Some("1".into()), new: "2".into(), download_size: 1 }
+        Planned {
+            name: name.into(),
+            old: Some("1".into()),
+            new: "2".into(),
+            download_size: 1,
+        }
     }
 
     #[test]
@@ -1052,7 +1123,10 @@ mod tests {
 
     #[test]
     fn remaining_held_is_ignored_minus_upgraded() {
-        assert_eq!(remaining_held(&s(&["a", "b"]), &[planned("b"), planned("c")]), s(&["a"]));
+        assert_eq!(
+            remaining_held(&s(&["a", "b"]), &[planned("b"), planned("c")]),
+            s(&["a"])
+        );
         assert!(remaining_held(&[], &[planned("x")]).is_empty());
     }
 
@@ -1061,9 +1135,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = Paths::in_dir(d.path());
         std::fs::create_dir_all(&p.state_dir).unwrap();
-        std::fs::write(p.state_dir.join("last_updates_check_packages"), "a 1 -> 2\nb 1 -> 2\n").unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check_packages"),
+            "a 1 -> 2\nb 1 -> 2\n",
+        )
+        .unwrap();
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
-        let mut done = DoneState { ok: true, ..Default::default() };
+        let mut done = DoneState {
+            ok: true,
+            ..Default::default()
+        };
         record_success(&p, today, &s(&["a"]), &mut done);
         assert!(done.log_tail.is_empty());
         assert_eq!(
@@ -1080,10 +1161,22 @@ mod tests {
         // The state dir is a file: every write fails.
         std::fs::create_dir_all(p.state_dir.parent().unwrap()).unwrap();
         std::fs::write(&p.state_dir, "").unwrap();
-        let mut done = DoneState { ok: true, ..Default::default() };
-        record_success(&p, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(), &[], &mut done);
+        let mut done = DoneState {
+            ok: true,
+            ..Default::default()
+        };
+        record_success(
+            &p,
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+            &[],
+            &mut done,
+        );
         assert_eq!(done.log_tail.len(), 1);
-        assert!(done.log_tail[0].starts_with("Couldn't update the tray state"), "{:?}", done.log_tail);
+        assert!(
+            done.log_tail[0].starts_with("Couldn't update the tray state"),
+            "{:?}",
+            done.log_tail
+        );
     }
 
     #[test]
@@ -1091,7 +1184,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = Paths::in_dir(d.path());
         std::fs::create_dir_all(&p.state_dir).unwrap();
-        std::fs::write(p.state_dir.join("last_updates_check"), "mesa 1 -> 2\nfoo 1 -> 2\n").unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check"),
+            "mesa 1 -> 2\nfoo 1 -> 2\n",
+        )
+        .unwrap();
         let mut h = Holds::default();
         h.toggle("mesa");
         assert_eq!(save_holds(&p, &h), None);
@@ -1108,8 +1205,16 @@ mod tests {
         let p = Paths::in_dir(d.path());
         std::fs::create_dir_all(&p.state_dir).unwrap();
         let read = |n: &str| std::fs::read_to_string(p.state_dir.join(n)).unwrap();
-        std::fs::write(p.state_dir.join("last_updates_check_packages"), "mesa 1 -> 2\nfoo 1 -> 2\n").unwrap();
-        std::fs::write(p.state_dir.join("last_updates_check"), "mesa 1 -> 2\nfoo 1 -> 2\n").unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check_packages"),
+            "mesa 1 -> 2\nfoo 1 -> 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check"),
+            "mesa 1 -> 2\nfoo 1 -> 2\n",
+        )
+        .unwrap();
         let mut h = Holds::default();
         h.toggle("mesa");
         assert_eq!(save_holds(&p, &h), None);
@@ -1118,7 +1223,10 @@ mod tests {
         assert_eq!(save_holds(&p, &h), None);
         assert!(Holds::load(&p).unwrap().held.is_empty());
         assert_eq!(read("last_updates_check"), "mesa 1 -> 2\nfoo 1 -> 2\n");
-        assert_eq!(read("last_updates_check_packages"), "foo 1 -> 2\nmesa 1 -> 2\n");
+        assert_eq!(
+            read("last_updates_check_packages"),
+            "foo 1 -> 2\nmesa 1 -> 2\n"
+        );
     }
 
     #[test]
@@ -1150,7 +1258,10 @@ mod tests {
         let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), h);
         app.set_updates(Vec::new());
         // Neither hold has a pending update; both must still be ignored.
-        assert_eq!(fallback_args(&app.ignore_list()), s(&["pacman", "-Syu", "--ignore", "linux,mesa"]));
+        assert_eq!(
+            fallback_args(&app.ignore_list()),
+            s(&["pacman", "-Syu", "--ignore", "linux,mesa"])
+        );
         assert!(app.pending_held().is_empty());
     }
 
@@ -1204,15 +1315,24 @@ mod tests {
         h.save(&p).unwrap();
         let notified = d.path().join("notified");
         let updates = "mesa 1 -> 2\\nfoo 1 -> 2\\n";
-        assert_eq!(check_with(fake_check(d.path(), &p.state_dir, updates), &p), 0);
+        assert_eq!(
+            check_with(fake_check(d.path(), &p.state_dir, updates), &p),
+            0
+        );
         assert!(notified.exists(), "first check notifies");
         assert_eq!(
             std::fs::read_to_string(p.state_dir.join("last_updates_check")).unwrap(),
             "foo 1 -> 2\n"
         );
         std::fs::remove_file(&notified).unwrap();
-        assert_eq!(check_with(fake_check(d.path(), &p.state_dir, updates), &p), 0);
-        assert!(!notified.exists(), "nothing changed: no second notification");
+        assert_eq!(
+            check_with(fake_check(d.path(), &p.state_dir, updates), &p),
+            0
+        );
+        assert!(
+            !notified.exists(),
+            "nothing changed: no second notification"
+        );
         assert_eq!(
             std::fs::read_to_string(p.state_dir.join("last_updates_check")).unwrap(),
             "foo 1 -> 2\n"
@@ -1226,12 +1346,16 @@ mod tests {
         std::fs::create_dir_all(&p.state_dir).unwrap();
         std::fs::write(p.state_dir.join("last_updates_check"), "foo 1 -> 2\n").unwrap();
         std::fs::write(
-            p.state_dir.join("last_updates_check.cachy-nichy-unfiltered"),
+            p.state_dir
+                .join("last_updates_check.cachy-nichy-unfiltered"),
             "mesa 1 -> 2\nfoo 1 -> 2\n",
         )
         .unwrap();
         check_with(fake_check(d.path(), &p.state_dir, ""), &p);
-        assert_eq!(std::fs::read_to_string(d.path().join("seen")).unwrap(), "mesa 1 -> 2\nfoo 1 -> 2\n");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("seen")).unwrap(),
+            "mesa 1 -> 2\nfoo 1 -> 2\n"
+        );
     }
 
     fn spawn_error() -> client::ClientError {
@@ -1316,20 +1440,28 @@ mod tests {
             },
         )
         .await;
-        let Ok(Err(LaunchError::Failed(reason))) = r else { panic!("{r:?}") };
+        let Ok(Err(LaunchError::Failed(reason))) = r else {
+            panic!("{r:?}")
+        };
         assert!(reason.starts_with("could not start the helper"), "{reason}");
         assert_eq!((validates, launches), (0, 1));
     }
 
     #[test]
     fn refused_upgrade_authentication_returns_to_updates_without_fallback() {
-        let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), Holds::default());
+        let mut app = App::new(
+            Theme::detect(ThemeChoice::Dark, &|_| None),
+            Holds::default(),
+        );
         app.set_updates(Vec::new());
         app.begin_run();
         upgrade_launch_failed(&mut app, LaunchError::AuthFailed);
         assert!(matches!(app.screen, Screen::Updates));
         assert!(app.popup.is_none(), "{:?}", app.popup);
-        assert_eq!(app.live_toast(std::time::Instant::now()), Some("Authentication failed"));
+        assert_eq!(
+            app.live_toast(std::time::Instant::now()),
+            Some("Authentication failed")
+        );
         // Any other reason offers the fallback.
         app.begin_run();
         app.toast = None;
@@ -1342,43 +1474,84 @@ mod tests {
     fn scan_slot_finished_never_finishes_a_post_op() {
         use nichy_core::post::CacheDry;
         use nichy_tui::summary::{ItemKind, ItemState};
-        let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), Holds::default());
-        app.screen = Screen::Done(DoneState { ok: true, ..Default::default() });
+        let mut app = App::new(
+            Theme::detect(ThemeChoice::Dark, &|_| None),
+            Holds::default(),
+        );
+        app.screen = Screen::Done(DoneState {
+            ok: true,
+            ..Default::default()
+        });
         app.set_post_facts(PostFacts {
             kernel_reboot: false,
             hook_installed: true,
             pacnew: Ok(vec![]),
-            cache: Ok(CacheDry { candidates: 2, bytes: 9 }),
+            cache: Ok(CacheDry {
+                candidates: 2,
+                bytes: 9,
+            }),
             new_orphans: vec![],
         });
         // The user starts a cache cleanup while the background scan still runs.
-        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
-        let eff = app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
+        let eff = app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
         assert!(matches!(eff, Effect::HelperOp(Request::CleanCache { .. })));
         let busy = |a: &App| {
             let Screen::Done(d) = &a.screen else { panic!() };
-            d.post.items.iter().find(|(k, _)| *k == ItemKind::Cache).map(|(_, s)| s.clone())
+            d.post
+                .items
+                .iter()
+                .find(|(k, _)| *k == ItemKind::Cache)
+                .map(|(_, s)| s.clone())
         };
-        let ok = Event::Finished { ok: true, error: None, upgraded: vec![] };
+        let ok = Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![],
+        };
         assert_eq!(scan_event(&mut app, ok), Effect::None);
         assert_eq!(app.post_op, Some(ItemKind::Cache));
         assert_eq!(busy(&app), Some(ItemState::Busy));
-        let failed = Event::Finished { ok: false, error: Some("boom".into()), upgraded: vec![] };
+        let failed = Event::Finished {
+            ok: false,
+            error: Some("boom".into()),
+            upgraded: vec![],
+        };
         assert_eq!(scan_event(&mut app, failed), Effect::None);
         assert_eq!(app.post_op, Some(ItemKind::Cache));
-        assert_eq!(app.live_toast(std::time::Instant::now()), Some("Service scan failed: boom"));
+        assert_eq!(
+            app.live_toast(std::time::Instant::now()),
+            Some("Service scan failed: boom")
+        );
         // Its Services list does reach the summary.
-        scan_event(&mut app, Event::Services { units: vec!["cups.service".into()] });
-        let Screen::Done(d) = &app.screen else { panic!() };
+        scan_event(
+            &mut app,
+            Event::Services {
+                units: vec!["cups.service".into()],
+            },
+        );
+        let Screen::Done(d) = &app.screen else {
+            panic!()
+        };
         assert_eq!(d.post.restartable(), vec!["cups.service".to_string()]);
     }
 
     #[test]
     fn merge_command_uses_diff_prog() {
         assert_eq!(merge_args(None), s(&["pacdiff"]));
-        assert_eq!(merge_args(Some("meld")), s(&["env", "DIFFPROG=meld", "pacdiff"]));
+        assert_eq!(
+            merge_args(Some("meld")),
+            s(&["env", "DIFFPROG=meld", "pacdiff"])
+        );
         // A program with arguments stays one word: pacdiff splits $DIFFPROG itself.
-        assert_eq!(merge_args(Some("nvim -d")), s(&["env", "DIFFPROG=nvim -d", "pacdiff"]));
+        assert_eq!(
+            merge_args(Some("nvim -d")),
+            s(&["env", "DIFFPROG=nvim -d", "pacdiff"])
+        );
     }
 
     #[test]
@@ -1387,11 +1560,16 @@ mod tests {
         assert_eq!(merge_failure(&args, &Ok(ExitStatus::from_raw(0))), None);
         assert_eq!(
             merge_failure(&args, &Ok(ExitStatus::from_raw(1 << 8))).as_deref(),
-            Some("\n\"sudo env DIFFPROG=meld pacdiff\" did not finish successfully (exit status: 1).")
+            Some(
+                "\n\"sudo env DIFFPROG=meld pacdiff\" did not finish successfully (exit status: 1)."
+            )
         );
         let e = Err(io::Error::from(io::ErrorKind::NotFound));
         let msg = merge_failure(&args, &e).unwrap();
-        assert!(msg.starts_with("\nCouldn't run \"sudo env DIFFPROG=meld pacdiff\": "), "{msg}");
+        assert!(
+            msg.starts_with("\nCouldn't run \"sudo env DIFFPROG=meld pacdiff\": "),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -1400,10 +1578,16 @@ mod tests {
         let p = Paths::in_dir(d.path());
         assert_eq!(load_conf(&p.arch_update_conf), ArchUpdateConf::default());
         std::fs::create_dir_all(p.arch_update_conf.parent().unwrap()).unwrap();
-        std::fs::write(&p.arch_update_conf, "KeepOldPackages=5\nKeepUninstalledPackages=1\nDiffProg=meld\n")
-            .unwrap();
+        std::fs::write(
+            &p.arch_update_conf,
+            "KeepOldPackages=5\nKeepUninstalledPackages=1\nDiffProg=meld\n",
+        )
+        .unwrap();
         let c = load_conf(&p.arch_update_conf);
-        assert_eq!((c.keep_old, c.keep_uninstalled, c.diff_prog.as_deref()), (5, 1, Some("meld")));
+        assert_eq!(
+            (c.keep_old, c.keep_uninstalled, c.diff_prog.as_deref()),
+            (5, 1, Some("meld"))
+        );
     }
 
     #[test]
@@ -1411,14 +1595,21 @@ mod tests {
         assert_eq!(diff_text(Some(1), b"--- a\n+++ b\n", b""), "--- a\n+++ b\n");
         assert_eq!(diff_text(Some(0), b"", b""), "The files are identical.");
         assert_eq!(
-            diff_text(Some(2), b"", b"diff: /etc/shadow.pacnew: Permission denied\n"),
+            diff_text(
+                Some(2),
+                b"",
+                b"diff: /etc/shadow.pacnew: Permission denied\n"
+            ),
             "Can't read this file without root. Use m to review it with pacdiff."
         );
         assert_eq!(
             diff_text(Some(2), b"", b"diff: /etc/x: No such file or directory\n"),
             "Couldn't show the diff: diff: /etc/x: No such file or directory"
         );
-        assert_eq!(diff_text(None, b"", b""), "Couldn't show the diff: diff was killed");
+        assert_eq!(
+            diff_text(None, b"", b""),
+            "Couldn't show the diff: diff was killed"
+        );
     }
 
     #[test]

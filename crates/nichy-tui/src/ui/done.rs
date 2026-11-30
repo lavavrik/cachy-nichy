@@ -17,7 +17,10 @@ pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
         // The fallback (plain pacman) does not report what it upgraded.
         Span::styled(" ✓ System updated", t.style(Token::Ok))
     } else if d.ok {
-        Span::styled(format!(" ✓ System updated: {} packages", d.upgraded.len()), t.style(Token::Ok))
+        Span::styled(
+            format!(" ✓ System updated: {} packages", d.upgraded.len()),
+            t.style(Token::Ok),
+        )
     } else {
         Span::styled(" ✗ Update failed", t.style(Token::Err))
     };
@@ -33,9 +36,15 @@ pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
     let summary = d.post.facts.is_some() || !d.post.items.is_empty();
     if summary && !app.log_expanded {
         // The summary replaces the kernel hints and the log tail; `l` brings the log back.
-        let head_h = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(body.height);
+        let head_h = u16::try_from(lines.len())
+            .unwrap_or(u16::MAX)
+            .min(body.height);
         f.render_widget(Paragraph::new(lines), body);
-        let rest = Rect { y: body.y + head_h, height: body.height - head_h, ..body };
+        let rest = Rect {
+            y: body.y + head_h,
+            height: body.height - head_h,
+            ..body
+        };
         super::summary::draw(f, app, &d.post, rest);
         return;
     }

@@ -36,7 +36,10 @@ pub struct Dirs {
 impl Dirs {
     /// The defaults under `home`.
     pub fn from_home(home: &Path) -> Self {
-        Self { data_home: home.join(".local/share"), config_home: home.join(".config") }
+        Self {
+            data_home: home.join(".local/share"),
+            config_home: home.join(".config"),
+        }
     }
 
     /// From the XDG variables (absolute values only, as `Paths` does), else the defaults.
@@ -67,7 +70,8 @@ pub fn backup_path(d: &Dirs) -> PathBuf {
 
 /// `$XDG_CONFIG_HOME/systemd/user/arch-update.service.d/cachy-nichy.conf`
 pub fn dropin_path(d: &Dirs) -> PathBuf {
-    d.config_home.join("systemd/user/arch-update.service.d/cachy-nichy.conf")
+    d.config_home
+        .join("systemd/user/arch-update.service.d/cachy-nichy.conf")
 }
 
 /// `shipped` with the `Exec=` line of the `[Desktop Entry]` section replaced by
@@ -134,7 +138,10 @@ pub fn setup_from(
     systemctl: &dyn Fn(&[&str]) -> io::Result<()>,
 ) -> io::Result<()> {
     let shipped = fs::read_to_string(system_desktop).map_err(|e| {
-        io::Error::new(e.kind(), format!("reading {}: {e}", system_desktop.display()))
+        io::Error::new(
+            e.kind(),
+            format!("reading {}: {e}", system_desktop.display()),
+        )
     })?;
     let desktop = desktop_path(dirs);
     if let Some(existing) = read_opt(&desktop)?
@@ -178,11 +185,16 @@ pub fn unsetup(dirs: &Dirs, systemctl: &dyn Fn(&[&str]) -> io::Result<()>) -> io
 
 /// The real `systemctl`, with inherited stdio; a non-zero exit is an error.
 pub fn systemctl(args: &[&str]) -> io::Result<()> {
-    let status = std::process::Command::new("systemctl").args(args).status()?;
+    let status = std::process::Command::new("systemctl")
+        .args(args)
+        .status()?;
     if status.success() {
         Ok(())
     } else {
-        Err(io::Error::other(format!("systemctl {} failed ({status})", args.join(" "))))
+        Err(io::Error::other(format!(
+            "systemctl {} failed ({status})",
+            args.join(" ")
+        )))
     }
 }
 
@@ -198,7 +210,9 @@ mod tests {
 
     /// A fake `systemctl` that records its arguments.
     fn record(calls: &Calls, args: &[&str]) -> io::Result<()> {
-        calls.borrow_mut().push(args.iter().map(|s| s.to_string()).collect());
+        calls
+            .borrow_mut()
+            .push(args.iter().map(|s| s.to_string()).collect());
         Ok(())
     }
 
@@ -213,16 +227,28 @@ mod tests {
 
         let desktop = fs::read_to_string(desktop_path(&home)).unwrap();
         let lines: Vec<&str> = desktop.lines().collect();
-        assert!(lines.contains(&"Exec=/usr/lib/cachy-nichy/launch"), "{desktop}");
+        assert!(
+            lines.contains(&"Exec=/usr/lib/cachy-nichy/launch"),
+            "{desktop}"
+        );
         assert!(!lines.contains(&"Exec=arch-update"), "{desktop}");
         assert!(lines.contains(&"Icon=cachy-update-blue"));
         assert!(lines.contains(&"Terminal=true"));
         assert!(lines.contains(&"Name=Cachy-Update"));
-        assert_eq!(desktop, SHIPPED.replace("Exec=arch-update", "Exec=/usr/lib/cachy-nichy/launch"));
+        assert_eq!(
+            desktop,
+            SHIPPED.replace("Exec=arch-update", "Exec=/usr/lib/cachy-nichy/launch")
+        );
 
         let dropin = fs::read_to_string(dropin_path(&home)).unwrap();
-        assert_eq!(dropin, "[Service]\nExecStart=\nExecStart=/usr/lib/cachy-nichy/launch --check\n");
-        assert_eq!(*calls.borrow(), vec![vec!["--user".to_string(), "daemon-reload".to_string()]]);
+        assert_eq!(
+            dropin,
+            "[Service]\nExecStart=\nExecStart=/usr/lib/cachy-nichy/launch --check\n"
+        );
+        assert_eq!(
+            *calls.borrow(),
+            vec![vec!["--user".to_string(), "daemon-reload".to_string()]]
+        );
     }
 
     #[test]
@@ -245,7 +271,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let home = Dirs::from_home(&d.path().join("home"));
         let calls = Calls::default();
-        let r = setup_from(&home, &d.path().join("missing.desktop"), &|a| record(&calls, a));
+        let r = setup_from(&home, &d.path().join("missing.desktop"), &|a| {
+            record(&calls, a)
+        });
         assert!(r.is_err());
         assert!(!desktop_path(&home).exists());
         assert!(!dropin_path(&home).exists());
@@ -271,7 +299,10 @@ mod tests {
         assert_eq!(fs::read_to_string(&other_desktop).unwrap(), "x");
         assert_eq!(fs::read_to_string(&other_dropin).unwrap(), "y");
         assert_eq!(calls.borrow().len(), 2);
-        assert_eq!(calls.borrow()[1], vec!["--user".to_string(), "daemon-reload".to_string()]);
+        assert_eq!(
+            calls.borrow()[1],
+            vec!["--user".to_string(), "daemon-reload".to_string()]
+        );
     }
 
     #[test]
@@ -308,13 +339,19 @@ mod tests {
             _ => None,
         };
         let d = Dirs::from_env(Path::new("/h"), &env);
-        assert_eq!(desktop_path(&d), Path::new("/x/data/applications/arch-update.desktop"));
+        assert_eq!(
+            desktop_path(&d),
+            Path::new("/x/data/applications/arch-update.desktop")
+        );
         assert_eq!(
             dropin_path(&d),
             Path::new("/h/.config/systemd/user/arch-update.service.d/cachy-nichy.conf")
         );
         let d = Dirs::from_env(Path::new("/h"), &|_| None);
-        assert_eq!(desktop_path(&d), Path::new("/h/.local/share/applications/arch-update.desktop"));
+        assert_eq!(
+            desktop_path(&d),
+            Path::new("/h/.local/share/applications/arch-update.desktop")
+        );
         assert_eq!(
             backup_path(&d),
             Path::new("/h/.local/share/applications/arch-update.desktop.cachy-nichy-backup")
@@ -325,9 +362,13 @@ mod tests {
     fn ours_is_recognised_by_the_main_exec() {
         assert!(is_our_desktop(&rewrite_desktop(SHIPPED)));
         assert!(!is_our_desktop(SHIPPED));
-        assert!(!is_our_desktop("[Desktop Action a]\nExec=cachy-nichy\n[Desktop Entry]\nExec=x\n"));
+        assert!(!is_our_desktop(
+            "[Desktop Action a]\nExec=cachy-nichy\n[Desktop Entry]\nExec=x\n"
+        ));
         // Older setups ran cachy-nichy directly.
-        assert!(is_our_desktop(&SHIPPED.replace("Exec=arch-update", "Exec=cachy-nichy")));
+        assert!(is_our_desktop(
+            &SHIPPED.replace("Exec=arch-update", "Exec=cachy-nichy")
+        ));
     }
 
     #[test]
@@ -336,10 +377,17 @@ mod tests {
         let home = Dirs::from_home(&d.path().join("home"));
         let desktop = desktop_path(&home);
         fs::create_dir_all(desktop.parent().unwrap()).unwrap();
-        fs::write(&desktop, SHIPPED.replace("Exec=arch-update", "Exec=cachy-nichy")).unwrap();
+        fs::write(
+            &desktop,
+            SHIPPED.replace("Exec=arch-update", "Exec=cachy-nichy"),
+        )
+        .unwrap();
         fs::create_dir_all(dropin_path(&home).parent().unwrap()).unwrap();
-        fs::write(dropin_path(&home), "[Service]\nExecStart=\nExecStart=/usr/bin/cachy-nichy --check\n")
-            .unwrap();
+        fs::write(
+            dropin_path(&home),
+            "[Service]\nExecStart=\nExecStart=/usr/bin/cachy-nichy --check\n",
+        )
+        .unwrap();
         let calls = Calls::default();
         unsetup(&home, &|a| record(&calls, a)).unwrap();
         assert!(!desktop.exists());
@@ -355,7 +403,9 @@ mod tests {
         let calls = Calls::default();
         setup_from(&home, &shipped, &|a| record(&calls, a)).unwrap();
         assert_eq!(fs::read_to_string(backup_path(&home)).unwrap(), USERS_OWN);
-        assert!(is_our_desktop(&fs::read_to_string(desktop_path(&home)).unwrap()));
+        assert!(is_our_desktop(
+            &fs::read_to_string(desktop_path(&home)).unwrap()
+        ));
     }
 
     #[test]

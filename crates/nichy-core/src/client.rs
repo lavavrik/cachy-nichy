@@ -31,7 +31,10 @@ pub fn default_launch() -> Launch {
 
 /// Runs `sudo -v` on the inherited terminal. `Ok(false)` if sudo refused.
 pub fn sudo_validate() -> std::io::Result<bool> {
-    Ok(std::process::Command::new("sudo").arg("-v").status()?.success())
+    Ok(std::process::Command::new("sudo")
+        .arg("-v")
+        .status()?
+        .success())
 }
 
 /// `sudo -n true`: succeeds only if sudo runs without asking for a password.
@@ -97,7 +100,9 @@ fn describe(status: &std::io::Result<std::process::ExitStatus>) -> String {
 
 impl HelperClient {
     pub async fn start(launch: Launch, extra_args: &[String]) -> Result<Self, ClientError> {
-        let mut child = helper_command(&launch, extra_args).spawn().map_err(ClientError::Spawn)?;
+        let mut child = helper_command(&launch, extra_args)
+            .spawn()
+            .map_err(ClientError::Spawn)?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -108,7 +113,10 @@ impl HelperClient {
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let ev = Event::Log { level: LogLevel::Warning, line };
+                let ev = Event::Log {
+                    level: LogLevel::Warning,
+                    line,
+                };
                 // If the receiver is gone, keep reading (and discarding) so the
                 // helper never hits a closed pipe.
                 let _ = err_tx.send(ev).await;
@@ -116,7 +124,10 @@ impl HelperClient {
         });
         tokio::spawn(pump(child, BufReader::new(stdout), tx, stderr_task));
 
-        let expected = format!("proto {PROTO_VERSION}, libalpm {}", major(&nichy_alpm::libalpm_version()));
+        let expected = format!(
+            "proto {PROTO_VERSION}, libalpm {}",
+            major(&nichy_alpm::libalpm_version())
+        );
         // Stderr noise before Hello is not the handshake; collect it for error text.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut noise: Vec<String> = Vec::new();
@@ -137,7 +148,10 @@ impl HelperClient {
                 if proto == PROTO_VERSION
                     && major(&libalpm) == major(&nichy_alpm::libalpm_version()) =>
             {
-                Ok(HelperClient { events: rx, tx: Mutex::new(stdin) })
+                Ok(HelperClient {
+                    events: rx,
+                    tx: Mutex::new(stdin),
+                })
             }
             Ok(Some(Event::Hello { proto, libalpm, .. })) => Err(ClientError::Mismatch {
                 expected,
@@ -153,7 +167,10 @@ impl HelperClient {
                 expected,
                 got: with_noise(format!("unexpected first event {other:?}")),
             }),
-            Ok(None) => Err(ClientError::Mismatch { expected, got: with_noise("no output".into()) }),
+            Ok(None) => Err(ClientError::Mismatch {
+                expected,
+                got: with_noise("no output".into()),
+            }),
             Err(_) => Err(ClientError::Mismatch {
                 expected,
                 got: with_noise("no Hello within 10 seconds".into()),
@@ -244,7 +261,10 @@ async fn pump(
         }
     }
     // Let the last stderr lines (e.g. a panic message) through before the final event.
-    if tokio::time::timeout(Duration::from_millis(500), &mut stderr_task).await.is_err() {
+    if tokio::time::timeout(Duration::from_millis(500), &mut stderr_task)
+        .await
+        .is_err()
+    {
         stderr_task.abort();
     }
     let last = match pending_finish {
@@ -256,7 +276,10 @@ async fn pump(
             };
             Event::Finished {
                 ok: false,
-                error: Some(format!("The helper stopped unexpectedly ({})", describe(&status))),
+                error: Some(format!(
+                    "The helper stopped unexpectedly ({})",
+                    describe(&status)
+                )),
                 upgraded: vec![],
             }
         }

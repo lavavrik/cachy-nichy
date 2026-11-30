@@ -23,7 +23,12 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 }
                 _ => vec![("y/n", "choose"), ("↑↓", "move"), ("enter", "confirm")],
             },
-            Popup::News { .. } => vec![("←→", "prev/next"), ("j/k", "scroll"), ("o", "open"), ("esc", "close")],
+            Popup::News { .. } => vec![
+                ("←→", "prev/next"),
+                ("j/k", "scroll"),
+                ("o", "open"),
+                ("esc", "close"),
+            ],
             Popup::CantStop | Popup::Help => vec![("any key", "close")],
             Popup::ServicesPick { .. } => {
                 vec![
@@ -69,10 +74,17 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("?", "help"),
             ("q", "quit"),
         ],
-        Screen::Running(rs) if rs.stage >= Stage::Install => vec![("l", "log"), ("q", "can't stop now")],
+        Screen::Running(rs) if rs.stage >= Stage::Install => {
+            vec![("l", "log"), ("q", "can't stop now")]
+        }
         Screen::Running(_) => vec![("l", "log"), ("q", "cancel")],
         Screen::Done(d) if !d.post.items.is_empty() => {
-            vec![("↑↓", "choose"), ("enter", "act"), ("l", "log"), ("q", "quit")]
+            vec![
+                ("↑↓", "choose"),
+                ("enter", "act"),
+                ("l", "log"),
+                ("q", "quit"),
+            ]
         }
         Screen::Done(_) => vec![("l", "log"), ("q", "quit")],
     }
@@ -81,8 +93,14 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
 pub(super) fn draw(f: &mut Frame, app: &App, area: Rect, now: Instant) {
     let t = &app.theme;
     if let Some(msg) = app.live_toast(now) {
-        let text = format::truncate(&format!(" {}", format::display_safe(msg)), area.width as usize);
-        f.render_widget(Paragraph::new(Span::styled(text, t.style(Token::Warn))), area);
+        let text = format::truncate(
+            &format!(" {}", format::display_safe(msg)),
+            area.width as usize,
+        );
+        f.render_widget(
+            Paragraph::new(Span::styled(text, t.style(Token::Warn))),
+            area,
+        );
         return;
     }
     let mut spans = vec![Span::raw(" ")];

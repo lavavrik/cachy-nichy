@@ -487,15 +487,24 @@ mod tests {
     #[test]
     fn refusals_name_what_is_running() {
         let cancel = Stop::Request(StopRequest::Cancel);
-        assert_eq!(refusal(Phase::Committing, cancel).as_deref(), Some(CANT_STOP));
+        assert_eq!(
+            refusal(Phase::Committing, cancel).as_deref(),
+            Some(CANT_STOP)
+        );
         assert_eq!(
             refusal(Phase::Committing, Stop::Signal(15)).as_deref(),
             Some("Ignoring signal 15: packages are being installed.")
         );
         for why in [cancel, Stop::Request(StopRequest::Abort), Stop::Signal(2)] {
-            assert_eq!(refusal(Phase::Operating, why).as_deref(), Some(OP_CANT_STOP));
+            assert_eq!(
+                refusal(Phase::Operating, why).as_deref(),
+                Some(OP_CANT_STOP)
+            );
         }
-        assert_eq!(OP_CANT_STOP, "Can't stop now: this step is already running.");
+        assert_eq!(
+            OP_CANT_STOP,
+            "Can't stop now: this step is already running."
+        );
         assert_eq!(refusal(Phase::Done, cancel), None);
     }
 }
