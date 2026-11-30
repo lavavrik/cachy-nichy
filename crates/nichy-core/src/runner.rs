@@ -9,8 +9,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-/// After the child exits, only wait this long for *new* output.
-const DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// Hard cap on how long output is drained after the child exits.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageLine {
@@ -48,20 +48,40 @@ pub fn flatpak_args(refs: &[String]) -> Vec<String> {
     a
 }
 
-/// Removes ANSI CSI escape sequences (`ESC [` ... final byte in `@`-`~`).
+/// Removes terminal escape sequences: CSI (`ESC [` ... final byte `@`-`~`),
+/// charset selects (`ESC (`/`ESC )` + one byte), OSC (`ESC ]` ... BEL or
+/// `ESC \`), and any other `ESC` + one byte. Never panics on truncated input.
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let mut chars = s.chars();
     while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for n in chars.by_ref() {
-                if ('@'..='~').contains(&n) {
-                    break;
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
                 }
             }
-        } else {
-            out.push(c);
+            Some('(') | Some(')') => {
+                chars.next();
+            }
+            Some(']') => {
+                while let Some(n) = chars.next() {
+                    if n == '\x07' {
+                        break;
+                    }
+                    if n == '\x1b' {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -72,10 +92,25 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
     tx: mpsc::UnboundedSender<String>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(r).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            if tx.send(l).is_err() {
-                break;
+        let mut rd = BufReader::new(r);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match rd.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            // Split on CR too so progress redraws become separate lines.
+            for piece in buf.split(|&b| b == b'\n' || b == b'\r') {
+                if piece.is_empty() {
+                    continue;
+                }
+                if tx
+                    .send(String::from_utf8_lossy(piece).into_owned())
+                    .is_err()
+                {
+                    return;
+                }
             }
         }
     })
@@ -121,9 +156,10 @@ pub async fn run_stage(
     tokio::spawn(async move {
         let mut exit: Option<std::io::Result<std::process::ExitStatus>> = None;
         let mut rx_alive = true;
+        let mut deadline: Option<tokio::time::Instant> = None;
         loop {
-            let line = if exit.is_some() {
-                match tokio::time::timeout(DRAIN_GRACE, lrx.recv()).await {
+            let line = if let Some(dl) = deadline {
+                match tokio::time::timeout_at(dl, lrx.recv()).await {
                     Ok(l) => l,
                     Err(_) => break,
                 }
@@ -133,6 +169,7 @@ pub async fn run_stage(
                     l = lrx.recv() => l,
                     status = child.wait() => {
                         exit = Some(status);
+                        deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE);
                         continue;
                     }
                 }
@@ -287,7 +324,14 @@ mod tests {
     #[tokio::test]
     async fn runner_done_even_if_grandchild_holds_stdout() {
         let d = tempfile::tempdir().unwrap();
-        let p = script(&d, "echo hi; sleep 30 &\nexit 0");
+        let pidfile = d.path().join("pid");
+        let p = script(
+            &d,
+            &format!(
+                "echo hi; sleep 30 &\necho $! > {}\nexit 0",
+                pidfile.display()
+            ),
+        );
         let t = Instant::now();
         let v = collect(run_stage(&p, &[], StageKind::Aur).await).await;
         assert!(t.elapsed() < Duration::from_secs(3));
@@ -299,5 +343,56 @@ mod tests {
             }
         );
         assert!(matches!(&v[0], StageLine::Aur(_, raw) if raw == "hi"));
+        if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_survives_invalid_utf8_and_cr() {
+        let d = tempfile::tempdir().unwrap();
+        let p = script(&d, r"printf 'ok\n\377\376 bad\nafter\n10%%\r20%%\n'");
+        let v = collect(run_stage(&p, &[], StageKind::Flatpak).await).await;
+        let raws: Vec<&str> = v
+            .iter()
+            .filter_map(|l| match l {
+                StageLine::Flatpak(_, r) => Some(r.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(raws, ["ok", "\u{fffd}\u{fffd} bad", "after", "10%", "20%"]);
+        assert_eq!(
+            v.last().unwrap(),
+            &StageLine::Done {
+                ok: true,
+                code: Some(0)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn runner_spawn_failure() {
+        let v = collect(run_stage("/nonexistent/prog", &[], StageKind::Aur).await).await;
+        assert_eq!(v.len(), 2);
+        assert!(matches!(&v[0], StageLine::Aur(_, raw) if raw.contains("failed to start")));
+        assert_eq!(
+            v[1],
+            StageLine::Done {
+                ok: false,
+                code: None
+            }
+        );
+    }
+
+    #[test]
+    fn strip_ansi_variants() {
+        assert_eq!(strip_ansi("a\x1b[Kb"), "ab");
+        assert_eq!(strip_ansi("a\x1b(Bb"), "ab");
+        assert_eq!(strip_ansi("a\x1b]0;title\x07b"), "ab");
+        assert_eq!(strip_ansi("a\x1b]0;title\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\x1bXb"), "ab");
+        assert_eq!(strip_ansi("a\x1b["), "a");
+        assert_eq!(strip_ansi("a\x1b"), "a");
+        assert_eq!(strip_ansi("a\x1b("), "a");
     }
 }
