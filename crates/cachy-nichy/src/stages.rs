@@ -112,20 +112,28 @@ pub fn prebuild_check(
     Ok(bs.targets.iter().map(|t| t.name.clone()).collect())
 }
 
-/// paru's targets for a run: the approved names the user picked (approved
-/// dependencies are built by paru itself). All approved names if none was picked.
+/// Why the AUR stage is skipped when no picked package is left to build.
+pub const NOTHING_PICKED: &str = "Nothing left to build: every picked AUR package was dropped.";
+
+/// paru's targets for a run: the approved names the user picked, and nothing else.
+/// An approved dependency is built only because a target needs it (paru installs it
+/// as a dependency); it is never a target itself.
 pub fn run_targets(approved: &[String], picked: &[String]) -> Vec<String> {
-    let t: Vec<String> = approved
+    approved
         .iter()
         .filter(|n| picked.contains(n))
         .cloned()
-        .collect();
-    if t.is_empty() { approved.to_vec() } else { t }
+        .collect()
+}
+
+/// Why the AUR stage is skipped: no target left (see [`run_targets`]).
+pub fn aur_skip_reason(targets: &[String]) -> Option<&'static str> {
+    targets.is_empty().then_some(NOTHING_PICKED)
 }
 
 /// The targets for the terminal hand-off of `pkgs`: refused unless every one was
-/// approved in this run. The run's targets among `pkgs`, or all of them if `pkgs`
-/// holds only dependencies.
+/// approved in this run. The run's targets among `pkgs`, and nothing else; refused
+/// with [`NOTHING_PICKED`] when none is left.
 pub fn handoff_targets(
     pkgs: &[String],
     approved: &[String],
@@ -141,11 +149,10 @@ pub fn handoff_targets(
         .filter(|n| pkgs.contains(n))
         .cloned()
         .collect();
-    Ok(if t.is_empty() {
-        run_targets.to_vec()
-    } else {
-        t
-    })
+    if t.is_empty() {
+        return Err(NOTHING_PICKED.into());
+    }
+    Ok(t)
 }
 
 /// The AUR entries the local db shows at (or above) their new version, by `vercmp`.
@@ -453,7 +460,28 @@ mod tests {
             ),
             s(&["app", "other"])
         );
-        assert_eq!(run_targets(&s(&["a"]), &[]), s(&["a"]));
+        // No fallback: approved names nobody picked are never targets.
+        assert!(run_targets(&s(&["a"]), &[]).is_empty());
+    }
+
+    /// Pick `a`; `d` is a new dependency; approve `d`, drop `a`: nothing may be built,
+    /// `d` least of all (paru would install it as explicit).
+    #[test]
+    fn an_approved_dependency_alone_is_never_built() {
+        let approved = s(&["d"]);
+        let targets = run_targets(&approved, &s(&["a"]));
+        assert!(targets.is_empty());
+        assert_eq!(aur_skip_reason(&targets), Some(NOTHING_PICKED));
+        assert_eq!(
+            NOTHING_PICKED,
+            "Nothing left to build: every picked AUR package was dropped."
+        );
+        assert_eq!(aur_skip_reason(&s(&["a"])), None);
+        // The hand-off refuses the same way.
+        assert_eq!(
+            handoff_targets(&s(&["d"]), &approved, &targets),
+            Err(NOTHING_PICKED.to_string())
+        );
     }
 
     #[test]
@@ -464,10 +492,10 @@ mod tests {
             handoff_targets(&s(&["libfoo", "app"]), &approved, &targets),
             Ok(s(&["app"]))
         );
-        // Only a dependency is left: the run's targets pull it in.
+        // Only a dependency is left: no fallback to the run's targets.
         assert_eq!(
             handoff_targets(&s(&["libfoo"]), &approved, &targets),
-            Ok(targets.clone())
+            Err(NOTHING_PICKED.to_string())
         );
         assert_eq!(
             handoff_targets(&s(&["app", "evil"]), &approved, &targets),

@@ -1104,6 +1104,14 @@ impl Tui {
             // Before anything else: a stray Done is ignored unless its stage is active.
             self.app.begin_foreign_stage(stage);
             self.dirty = true;
+            if stage == ForeignStage::Aur
+                && let Some(why) = stages::aur_skip_reason(&self.aur_targets)
+            {
+                // Every picked package was dropped: no paru run at all.
+                let eff = self.app.foreign_stage_skipped(stage, why.into());
+                self.apply(eff).await?;
+                continue;
+            }
             let refused = match stage {
                 ForeignStage::Aur => self.start_aur(names).await?,
                 ForeignStage::Flatpak => self.start_flatpak(names).await,

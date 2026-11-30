@@ -108,6 +108,9 @@ pub struct StageProg {
     pub updated: Vec<String>,
     /// Why the stage was refused before it started.
     pub error: Option<String>,
+    /// Why the stage was skipped (nothing to do): shown as Info, not a failure.
+    /// `ok` is then `Some(true)`.
+    pub skipped: Option<String>,
     /// The stage's last output lines.
     pub tail: VecDeque<String>,
 }
@@ -297,6 +300,19 @@ impl RunState {
         }
     }
 
+    /// Ends a foreign stage that has nothing to do; not a failure.
+    pub fn skip_stage(&mut self, s: ForeignStage, msg: String) {
+        if let Some(p) = self.prog_mut(s) {
+            p.ok = Some(true);
+            p.current = None;
+            p.skipped = Some(msg.clone());
+        }
+        self.push_log(msg);
+        if self.foreign_stage == Some(s) {
+            self.foreign_stage = None;
+        }
+    }
+
     /// True once the repo stage (if any) and every foreign stage have ended.
     pub fn all_done(&self) -> bool {
         (!self.repo || self.repo_finished.is_some()) && self.pending_foreign().is_none()
@@ -417,6 +433,10 @@ pub fn finish(rs: &RunState, e: &Event, kernels: &BTreeSet<String>) -> DoneState
         aur: rs.aur.clone(),
         flatpak: rs.flatpak.clone(),
         aur_pins: Vec::new(),
+        notes: [&rs.aur, &rs.flatpak]
+            .into_iter()
+            .filter_map(|p| p.as_ref().and_then(|p| p.skipped.clone()))
+            .collect(),
     }
 }
 
@@ -459,6 +479,8 @@ pub struct DoneState {
     /// `(base, reviewed commit)` of the run's approved AUR packages, for re-verifying
     /// before the terminal hand-off.
     pub aur_pins: Vec<(String, String)>,
+    /// Informational lines under the result (a skipped stage, say).
+    pub notes: Vec<String>,
 }
 
 #[cfg(test)]

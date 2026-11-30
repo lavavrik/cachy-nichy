@@ -1456,3 +1456,50 @@ fn both_failures_block_layout_at_80x16() {
     assert!(body[7].starts_with("┌ After the update"), "{t}");
     assert!(t.contains("Reboot to start"), "{t}");
 }
+
+#[test]
+fn skipped_aur_stage_is_info_not_failure() {
+    use nichy_tui::run_state::StageProg;
+    let msg = "Nothing left to build: every picked AUR package was dropped.";
+    let skipped = StageProg {
+        total: 1,
+        ok: Some(true),
+        skipped: Some(msg.into()),
+        ..Default::default()
+    };
+    let mut a = foreign_app();
+    let mut rs = RunState::for_run(false, &["d".to_string()], &[]);
+    rs.aur = Some(skipped.clone());
+    a.screen = Screen::Running(rs);
+    let t = text(&a, 100, 30);
+    assert!(t.contains("AUR ─ skipped"), "{t}");
+    assert!(t.contains("Nothing left to build"), "{t}");
+    assert!(!t.contains('✗'), "{t}");
+
+    a.screen = Screen::Done(DoneState {
+        ok: true,
+        aur: Some(skipped),
+        notes: vec![msg.into()],
+        ..Default::default()
+    });
+    let t = text(&a, 100, 30);
+    assert!(t.contains(msg), "{t}");
+    assert!(!t.contains("AUR build failed") && !t.contains('✗'), "{t}");
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw_at(f, &a, SystemTime::now(), Instant::now(), 0))
+        .unwrap();
+    let buf = term.backend().buffer().clone();
+    let y = (0..30u16)
+        .find(|&y| {
+            (0..100u16)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .contains("Nothing left")
+        })
+        .unwrap();
+    let x = (0..100u16).find(|&x| buf[(x, y)].symbol() == "N").unwrap();
+    assert_eq!(
+        buf[(x, y)].fg,
+        a.theme.style(nichy_tui::theme::Token::Info).fg.unwrap()
+    );
+}

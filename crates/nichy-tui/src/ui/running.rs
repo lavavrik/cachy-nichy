@@ -139,12 +139,15 @@ fn foreign_pane(
     let t = &app.theme;
     let (done, total) = (p.done.len(), p.total);
     let tok = match p.ok {
+        _ if p.skipped.is_some() => Token::Info,
         Some(true) => Token::Ok,
         Some(false) => Token::Err,
         None if active => Token::Accent,
         None => Token::Dim,
     };
-    let title = if name == "AUR" {
+    let title = if p.skipped.is_some() {
+        format!(" {name} ─ skipped ")
+    } else if name == "AUR" {
         let status = match (p.ok, &p.current) {
             (Some(true), _) => "✓".to_string(),
             (Some(false), _) => "✗ AUR build failed".to_string(),
@@ -165,6 +168,7 @@ fn foreign_pane(
     let inner = block.inner(area);
     f.render_widget(block, area);
     let text = match (&p.error, p.ok) {
+        _ if p.skipped.is_some() => display_safe(p.skipped.as_deref().unwrap_or("")).into_owned(),
         (Some(e), _) => display_safe(e).into_owned(),
         (None, Some(true)) => "done".to_string(),
         (None, Some(false)) if name == "AUR" => "see the log below".to_string(),

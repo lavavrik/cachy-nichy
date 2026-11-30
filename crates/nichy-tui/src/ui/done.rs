@@ -25,6 +25,12 @@ pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
         Span::styled(" ✗ Update failed", t.style(Token::Err))
     };
     lines.push(Line::from(head));
+    for n in &d.notes {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", format::truncate(&display_safe(n), w)),
+            t.style(Token::Info),
+        )));
+    }
     let failed: Vec<(&StageProg, &str)> = [
         (&d.aur, "✗ AUR build failed"),
         (&d.flatpak, "✗ Flatpak update failed"),

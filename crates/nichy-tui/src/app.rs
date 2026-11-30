@@ -1336,6 +1336,15 @@ impl App {
         self.finish_run()
     }
 
+    /// A foreign stage has nothing to do (`msg` says why); the run goes on.
+    pub fn foreign_stage_skipped(&mut self, s: ForeignStage, msg: String) -> Effect {
+        let Screen::Running(rs) = &mut self.screen else {
+            return Effect::None;
+        };
+        rs.skip_stage(s, msg);
+        self.finish_run()
+    }
+
     /// Goes to Done once every stage of the run has ended. The repo outcome is recorded
     /// only when the repo stage ran.
     fn finish_run(&mut self) -> Effect {
@@ -3080,6 +3089,51 @@ mod foreign_tests {
         assert_eq!(d.aur_failed, None);
         assert_eq!(d.aur.as_ref().unwrap().error.as_deref(), Some(msg));
         assert!(d.post.items.is_empty());
+    }
+
+    /// Pick `a`; `d` is its new dependency; approve `d`, drop `a`. The run carries `d`
+    /// as approved, but with no picked target the AUR stage is skipped: an Info note,
+    /// not a failure, and no hand-off.
+    #[test]
+    fn approved_dependency_without_its_target_skips_the_aur_stage() {
+        let mut a = plain(&[], &["a"], &[]);
+        to_review(&mut a);
+        let mut needed_by = BTreeMap::new();
+        needed_by.insert("d".to_string(), s(&["a"]));
+        a.set_build_set(
+            a.review_gen,
+            BuildSet {
+                targets: vec![info("a")],
+                new_deps: vec![info("d")],
+                needed_by,
+                missing: vec![],
+            },
+        );
+        a.set_review_item(a.review_gen, "a", Ok(ritem("a")));
+        a.set_review_item(a.review_gen, "d", Ok(ritem("d")));
+        select_pkg(&mut a, "d");
+        a.handle_key(ch('a'));
+        select_pkg(&mut a, "a");
+        a.handle_key(ch('x'));
+        let Effect::StartUpgrade { aur, .. } = a.handle_key(key(KeyCode::Enter)) else {
+            panic!("no run")
+        };
+        assert_eq!(aur, s(&["d"]));
+        assert_eq!(a.picked_aur(), s(&["a"]));
+        let msg = "Nothing left to build: every picked AUR package was dropped.";
+        a.begin_foreign_stage(ForeignStage::Aur);
+        assert_eq!(
+            a.foreign_stage_skipped(ForeignStage::Aur, msg.into()),
+            Effect::PostScan
+        );
+        let Screen::Done(d) = &a.screen else { panic!() };
+        assert!(d.ok);
+        assert_eq!(d.notes, s(&[msg]));
+        let p = d.aur.as_ref().unwrap();
+        assert_eq!(p.skipped.as_deref(), Some(msg));
+        assert_ne!(p.ok, Some(false));
+        assert_eq!(d.aur_failed, None);
+        assert!(!d.post.items.iter().any(|(k, _)| *k == ItemKind::RunParu));
     }
 
     #[test]
