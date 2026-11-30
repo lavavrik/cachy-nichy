@@ -28,12 +28,13 @@ pub(super) fn draw(f: &mut Frame, app: &App, rs: &RunState, body: Rect, now: Ins
     let t = &app.theme;
     let cur = step(rs.stage);
     let label = if rs.stage == Stage::Prepare { "preparing" } else { STAGES[cur] };
+    let stage_h = if app.log_expanded { 0 } else { 3 };
     let [head, s0, s1, s2, s3, log] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Length(3),
+        Constraint::Length(stage_h),
+        Constraint::Length(stage_h),
+        Constraint::Length(stage_h),
+        Constraint::Length(stage_h),
         Constraint::Min(0),
     ])
     .areas(body);
@@ -44,7 +45,7 @@ pub(super) fn draw(f: &mut Frame, app: &App, rs: &RunState, body: Rect, now: Ins
         )),
         head,
     );
-    for (i, area) in [s0, s1, s2, s3].into_iter().enumerate() {
+    for (i, area) in [s0, s1, s2, s3].into_iter().enumerate().filter(|_| !app.log_expanded) {
         let (ratio, text) = progress_for(rs, i, cur, now);
         let tok = if i < cur { Token::Ok } else if i == cur { Token::Accent } else { Token::Dim };
         let title = format!(" {} {} ", i + 1, STAGES[i]);

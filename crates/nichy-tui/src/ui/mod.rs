@@ -16,6 +16,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use std::time::{Instant, SystemTime};
+use unicode_width::UnicodeWidthStr;
 
 /// From this width on, the detail pane sits right of the list.
 const WIDE_WIDTH: u16 = 110;
@@ -84,16 +85,16 @@ fn draw_title(f: &mut Frame, app: &App, area: Rect, now: SystemTime) {
     };
     let right = app.checked_at.map(|at| format!("⟳ checked {} ", checked_ago(at, now)));
     let w = area.width as usize;
-    let rw = right.as_deref().map_or(0, |r| r.chars().count());
+    let rw = right.as_deref().map_or(0, |r| r.width());
     if rw + 4 > w {
         left = format::truncate(&left, w);
     } else {
         left = format::truncate(&left, w - rw);
     }
-    let lw = left.chars().count();
+    let lw = left.width();
     let mut spans = vec![Span::styled(left, t.style(Token::Title))];
-    if let Some(r) = right.filter(|r| r.chars().count() + lw <= w) {
-        spans.push(Span::raw(" ".repeat(w - lw - r.chars().count())));
+    if let Some(r) = right.filter(|r| r.width() + lw <= w) {
+        spans.push(Span::raw(" ".repeat(w - lw - r.width())));
         spans.push(Span::styled(r, t.style(Token::Dim)));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);

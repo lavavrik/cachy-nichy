@@ -69,6 +69,10 @@ pub struct App {
     pub checked_at: Option<std::time::SystemTime>,
     pub theme: Theme,
     pub split: Split,
+    /// Running/Done: the log pane takes the whole body (toggled by `l`).
+    pub log_expanded: bool,
+    /// First visible row of a scrollable popup (Plan, News).
+    pub popup_scroll: u16,
 }
 
 /// pacman's default answer for a question, as the initial popup selection.
@@ -90,6 +94,21 @@ fn answer_for(q: &Question, sel: usize) -> Answer {
         Question::SelectProvider { .. } => Answer::Choice(sel),
         _ if sel == 0 => Answer::Yes,
         _ => Answer::No,
+    }
+}
+
+/// Identity of the open popup; the scroll resets when it changes.
+fn popup_id(p: &Option<Popup>) -> (u8, usize) {
+    match p {
+        None => (0, 0),
+        Some(Popup::ConfirmUpdate) => (1, 0),
+        Some(Popup::News { idx }) => (2, *idx),
+        Some(Popup::HoldWarning { .. }) => (3, 0),
+        Some(Popup::Question { id, .. }) => (4, *id as usize),
+        Some(Popup::Plan { .. }) => (5, 0),
+        Some(Popup::CantStop) => (6, 0),
+        Some(Popup::Fallback { .. }) => (7, 0),
+        Some(Popup::Help) => (8, 0),
     }
 }
 
@@ -116,6 +135,8 @@ impl App {
             checked_at: None,
             theme,
             split: Split::default(),
+            log_expanded: false,
+            popup_scroll: 0,
         }
     }
 
@@ -171,6 +192,15 @@ impl App {
     }
 
     pub fn handle_key(&mut self, k: KeyEvent) -> Effect {
+        let before = popup_id(&self.popup);
+        let e = self.handle_key_inner(k);
+        if popup_id(&self.popup) != before {
+            self.popup_scroll = 0;
+        }
+        e
+    }
+
+    fn handle_key_inner(&mut self, k: KeyEvent) -> Effect {
         if k.kind == KeyEventKind::Release {
             return Effect::None;
         }
@@ -207,8 +237,17 @@ impl App {
                 _ => Effect::None,
             },
             Screen::Updates => self.updates_key(k),
-            Screen::Running(_) => Effect::None,
+            Screen::Running(_) => {
+                if k.code == KeyCode::Char('l') {
+                    self.log_expanded = !self.log_expanded;
+                }
+                Effect::None
+            }
             Screen::Done(_) => match k.code {
+                KeyCode::Char('l') => {
+                    self.log_expanded = !self.log_expanded;
+                    Effect::None
+                }
                 KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => Effect::Quit,
                 _ => Effect::None,
             },
@@ -300,6 +339,27 @@ impl App {
         let Some(popup) = self.popup.clone() else {
             return Effect::None;
         };
+        let scroll_max = match &popup {
+            Popup::Plan { install, remove, .. } => Some((install.len() + remove.len() + 8).min(u16::MAX as usize) as u16),
+            Popup::News { idx } => self
+                .news
+                .get(*idx)
+                .map(|n| (n.body_text.lines().count() + 3).min(u16::MAX as usize) as u16),
+            _ => None,
+        };
+        if let Some(max) = scroll_max {
+            let delta: i32 = match k.code {
+                KeyCode::Down | KeyCode::Char('j') => 1,
+                KeyCode::Up | KeyCode::Char('k') => -1,
+                KeyCode::PageDown => 10,
+                KeyCode::PageUp => -10,
+                _ => 0,
+            };
+            if delta != 0 {
+                self.popup_scroll = (i32::from(self.popup_scroll) + delta).clamp(0, i32::from(max)) as u16;
+                return Effect::None;
+            }
+        }
         let yes = matches!(k.code, KeyCode::Enter | KeyCode::Char('y'));
         let no = matches!(k.code, KeyCode::Esc | KeyCode::Char('n'));
         match popup {
@@ -363,10 +423,10 @@ impl App {
             }
             Popup::News { idx } => match k.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.popup = None,
-                KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
+                KeyCode::Right | KeyCode::Char('l') => {
                     self.popup = Some(Popup::News { idx: (idx + 1).min(self.news.len().saturating_sub(1)) });
                 }
-                KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
+                KeyCode::Left | KeyCode::Char('h') => {
                     self.popup = Some(Popup::News { idx: idx.saturating_sub(1) });
                 }
                 KeyCode::Char('o') => {
@@ -391,6 +451,15 @@ impl App {
     }
 
     pub fn on_event(&mut self, e: Event) -> Effect {
+        let before = popup_id(&self.popup);
+        let eff = self.on_event_inner(e);
+        if popup_id(&self.popup) != before {
+            self.popup_scroll = 0;
+        }
+        eff
+    }
+
+    fn on_event_inner(&mut self, e: Event) -> Effect {
         match e.clone() {
             Event::Plan { install, remove, download_total } => {
                 if let Screen::Running(rs) = &mut self.screen {
@@ -616,6 +685,34 @@ mod tests {
         assert_eq!(a.unread_news, 2);
         a.handle_key(ch('n'));
         assert!(matches!(a.popup, Some(Popup::News { idx: 1 })));
+    }
+
+    #[test]
+    fn l_toggles_log_on_running_and_done() {
+        let mut a = running(Stage::Download);
+        assert!(!a.log_expanded);
+        a.handle_key(ch('l'));
+        assert!(a.log_expanded);
+        a.handle_key(ch('l'));
+        assert!(!a.log_expanded);
+        a.screen = Screen::Done(DoneState::default());
+        a.handle_key(ch('l'));
+        assert!(a.log_expanded);
+    }
+
+    #[test]
+    fn plan_popup_scrolls_and_resets() {
+        let mut a = app_with(&[("a", &[])]);
+        a.popup = Some(Popup::Plan { install: vec![], remove: vec![], download_total: 0 });
+        a.handle_key(ch('j'));
+        a.handle_key(key(KeyCode::PageDown));
+        assert_eq!(a.popup_scroll, 8);
+        a.handle_key(ch('k'));
+        assert_eq!(a.popup_scroll, 7);
+        a.popup_scroll = 0;
+        a.popup = None;
+        a.handle_key(ch('?'));
+        assert_eq!(a.popup_scroll, 0);
     }
 
     #[test]

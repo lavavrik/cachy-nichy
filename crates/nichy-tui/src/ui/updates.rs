@@ -8,6 +8,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn draw(f: &mut Frame, app: &App, body: Rect) {
     let t = &app.theme;
@@ -66,7 +67,7 @@ fn draw_rows(f: &mut Frame, app: &App, area: Rect) {
             "○"
         };
         let vers = format!("{} → {}", format::display_safe(&u.old), format::display_safe(&u.new));
-        let name_w = w.saturating_sub(2 + 2 + vers.chars().count()).max(1);
+        let name_w = w.saturating_sub(2 + 2 + vers.width()).max(1);
         let name = format::truncate(&format::display_safe(&u.name), name_w);
         let text = format::truncate(&format!("{marker} {name}  {vers}"), w);
         let selected = pos == app.sel;
@@ -76,7 +77,7 @@ fn draw_rows(f: &mut Frame, app: &App, area: Rect) {
         let tok = if u.held { Token::Dim } else { Token::Text };
         let mk = |s: String, tok: Token| {
             if selected {
-                let pad = w.saturating_sub(s.chars().count());
+                let pad = w.saturating_sub(s.width());
                 Line::from(Span::styled(s + &" ".repeat(pad), t.style(Token::Selected)))
             } else {
                 Line::from(Span::styled(s, t.style(tok)))

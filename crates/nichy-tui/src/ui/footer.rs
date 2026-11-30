@@ -14,14 +14,14 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Popup::ConfirmUpdate | Popup::HoldWarning { .. } | Popup::Fallback { .. } => {
                 vec![("enter", "yes"), ("esc", "no")]
             }
-            Popup::Plan { .. } => vec![("enter", "proceed"), ("esc", "abort")],
+            Popup::Plan { .. } => vec![("enter", "proceed"), ("esc", "abort"), ("j/k", "scroll")],
             Popup::Question { q, .. } => match q {
                 nichy_proto::Question::SelectProvider { .. } => {
                     vec![("↑↓", "choose"), ("1-9", "pick"), ("enter", "confirm")]
                 }
                 _ => vec![("y/n", "choose"), ("↑↓", "move"), ("enter", "confirm")],
             },
-            Popup::News { .. } => vec![("←→", "prev/next"), ("o", "open"), ("esc", "close")],
+            Popup::News { .. } => vec![("←→", "prev/next"), ("j/k", "scroll"), ("o", "open"), ("esc", "close")],
             Popup::CantStop | Popup::Help => vec![("any key", "close")],
         };
     }
@@ -41,9 +41,9 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("?", "help"),
             ("q", "quit"),
         ],
-        Screen::Running(rs) if rs.stage >= Stage::Install => vec![("q", "can't stop now")],
-        Screen::Running(_) => vec![("q", "cancel")],
-        Screen::Done(_) => vec![("q", "quit")],
+        Screen::Running(rs) if rs.stage >= Stage::Install => vec![("l", "log"), ("q", "can't stop now")],
+        Screen::Running(_) => vec![("l", "log"), ("q", "cancel")],
+        Screen::Done(_) => vec![("l", "log"), ("q", "quit")],
     }
 }
 

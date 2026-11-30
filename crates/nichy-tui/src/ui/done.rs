@@ -27,7 +27,7 @@ pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
             )));
         }
     }
-    if d.kernel_updated {
+    if d.kernel_updated && !app.log_expanded {
         lines.push(Line::raw(""));
         for s in [
             "A new kernel was installed. Reboot when convenient to start using it.",

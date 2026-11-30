@@ -176,7 +176,7 @@ fn popups_render() {
         sel: 1,
     });
     let t = text(&a, 100, 30);
-    assert!(t.contains(&REMOVE_PKGS_WARNING[..30]) && t.contains("foo"), "{t}");
+    assert!(t.contains(REMOVE_PKGS_WARNING) && t.contains("foo"), "{t}");
     a.popup = Some(Popup::Plan {
         install: vec![Planned { name: "mesa".into(), old: Some("1".into()), new: "2".into(), download_size: 5 }],
         remove: vec!["gone".into()],
@@ -214,4 +214,67 @@ fn renders_at_20x5_and_with_2000_rows() {
         a.screen = s;
         let _ = render(&a, 20, 5);
     }
+}
+
+fn plan_app(n: usize) -> App {
+    let mut a = sample();
+    a.popup = Some(Popup::Plan {
+        install: (0..n)
+            .map(|i| Planned { name: format!("inst{i:03}"), old: Some("1".into()), new: "2".into(), download_size: 1 })
+            .collect(),
+        remove: vec!["doomed-one".into(), "doomed-two".into()],
+        download_total: 10,
+    });
+    a
+}
+
+#[test]
+fn plan_popup_shows_removals_even_with_200_installs() {
+    let a = plan_app(200);
+    let t = text(&a, 80, 24);
+    assert!(t.contains("Will be REMOVED:"), "{t}");
+    assert!(t.contains("doomed-one") && t.contains("doomed-two"), "{t}");
+    assert!(t.contains("more"), "{t}");
+    assert!(!t.contains("inst199"), "{t}");
+}
+
+#[test]
+fn plan_popup_scrolling_reveals_later_rows() {
+    let mut a = plan_app(200);
+    assert!(!text(&a, 80, 24).contains("inst150"));
+    for _ in 0..30 {
+        a.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::PageDown));
+    }
+    let t = text(&a, 80, 24);
+    assert!(t.contains("inst19"), "{t}");
+    assert!(!t.contains("doomed-one"), "{t}");
+}
+
+#[test]
+fn log_expanded_hides_stage_rows() {
+    let mut a = sample();
+    let mut rs = RunState::new();
+    for i in 0..40 {
+        rs.apply(&Event::Log { line: format!("logline{i:02}"), level: nichy_proto::LogLevel::Info });
+    }
+    a.screen = Screen::Running(rs);
+    let t = text(&a, 100, 30);
+    assert!(t.contains("1 sync") && !t.contains("logline00"), "{t}");
+    assert!(t.contains("l log"), "{t}");
+    a.log_expanded = true;
+    let t = text(&a, 100, 30);
+    assert!(!t.contains("1 sync") && t.contains("logline39") && t.contains("logline15"), "{t}");
+    assert!(t.contains("Updating · step 1 of 4"), "{t}");
+}
+
+#[test]
+fn question_options_stay_visible_in_short_terminal() {
+    let mut a = sample();
+    a.popup = Some(Popup::Question {
+        id: 1,
+        q: Question::SelectProvider { dep: "d".into(), providers: (0..30).map(|i| format!("prov{i:02}")).collect() },
+        sel: 25,
+    });
+    let t = text(&a, 80, 12);
+    assert!(t.contains("26. prov25"), "{t}");
 }

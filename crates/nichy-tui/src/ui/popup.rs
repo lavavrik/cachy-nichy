@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
     let t = &app.theme;
     let dim = |s: String| Line::from(Span::styled(s, t.style(Token::Dim)));
+    let mut focus: Option<usize> = None;
     let (title, lines): (String, Vec<Line>) = match p {
         Popup::ConfirmUpdate => {
             let held: Vec<&str> =
@@ -38,7 +39,11 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
                 Line::from("Holding it back may break those packages. Hold anyway?"),
             ],
         ),
-        Popup::Question { q, sel, .. } => question(app, q, *sel),
+        Popup::Question { q, sel, .. } => {
+            let (title, lines, n_opts) = question(app, q, *sel);
+            focus = Some((lines.len() - n_opts) + *sel);
+            (title, lines)
+        }
         Popup::Plan { install, remove, download_total } => plan(app, install, remove, *download_total),
         Popup::CantStop => (" Can't stop ".into(), vec![Line::from(CANT_STOP_MESSAGE)]),
         Popup::Fallback { reason } => (
@@ -50,18 +55,54 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
         ),
         Popup::Help => (" Keys ".into(), help(app)),
     };
+    let to_u16 = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
     let max_w = area.width.saturating_sub(4).max(1);
-    let want = lines.iter().map(|l| l.width()).max().unwrap_or(0).max(title.width()) as u16 + 4;
+    let widest = lines.iter().map(|l| l.width()).max().unwrap_or(0).max(title.width());
+    let want = to_u16(widest).saturating_add(4);
     let w = want.max(30).min(max_w).min(area.width);
-    let inner_w = w.saturating_sub(2).max(1) as usize;
-    let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(inner_w)).sum();
-    let h = ((rows as u16).saturating_add(2)).min(area.height).max(3.min(area.height));
-    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    let inner_w = usize::from(w.saturating_sub(2).max(1));
+    let row_counts: Vec<usize> =
+        lines.iter().map(|l| l.width().max(1).div_ceil(inner_w)).collect();
+    let rows: usize = row_counts.iter().sum();
+    let h = to_u16(rows).saturating_add(2).min(area.height).max(3.min(area.height));
+    let r = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
     f.render_widget(Clear, r);
     let block = super::pane(t, &title, true);
     let inner = block.inner(r);
     f.render_widget(block, r);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let inner_h = usize::from(inner.height);
+    let clipped = rows > inner_h;
+    let viewport = if clipped && inner_h >= 2 { inner_h - 1 } else { inner_h };
+    let max_scroll = rows.saturating_sub(viewport);
+    let mut scroll = usize::from(app.popup_scroll);
+    if let Some(fl) = focus {
+        // Keep the focused line (the selected option) inside the viewport.
+        let start: usize = row_counts.iter().take(fl).sum();
+        let end = start + row_counts.get(fl).copied().unwrap_or(1);
+        scroll = end.saturating_sub(viewport);
+    }
+    let scroll = scroll.min(max_scroll);
+    let body = Rect { height: to_u16(viewport), ..inner };
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((to_u16(scroll), 0)),
+        body,
+    );
+    let more = rows.saturating_sub(scroll + viewport);
+    if clipped && more > 0 && inner_h >= 2 {
+        let y = Rect { y: inner.y + to_u16(viewport), height: 1, ..inner };
+        f.render_widget(
+            Paragraph::new(Span::styled(format!("↓ {more} more"), t.style(Token::Dim))),
+            y,
+        );
+    }
 }
 
 fn options<'a>(app: &App, opts: &[String], sel: usize) -> Vec<Line<'a>> {
@@ -75,7 +116,7 @@ fn options<'a>(app: &App, opts: &[String], sel: usize) -> Vec<Line<'a>> {
         .collect()
 }
 
-fn question<'a>(app: &App, q: &Question, sel: usize) -> (String, Vec<Line<'a>>) {
+fn question<'a>(app: &App, q: &Question, sel: usize) -> (String, Vec<Line<'a>>, usize) {
     let yn = || vec!["Yes".to_string(), "No".to_string()];
     let (title, mut head, opts): (&str, Vec<String>, Vec<String>) = match q {
         Question::InstallIgnorepkg { pkg } => (
@@ -124,7 +165,7 @@ fn question<'a>(app: &App, q: &Question, sel: usize) -> (String, Vec<Line<'a>>) 
         .collect();
     lines.push(Line::raw(""));
     lines.extend(options(app, &opts, sel));
-    (title.to_string(), lines)
+    (title.to_string(), lines, opts.len())
 }
 
 fn plan<'a>(app: &App, install: &[Planned], remove: &[String], total: u64) -> (String, Vec<Line<'a>>) {
@@ -138,19 +179,19 @@ fn plan<'a>(app: &App, install: &[Planned], remove: &[String], total: u64) -> (S
         )),
         Line::raw(""),
     ];
+    if !remove.is_empty() {
+        l.push(Line::from(Span::styled("Will be REMOVED:", t.style(Token::Warn))));
+        for r in remove {
+            l.push(Line::from(Span::styled(display_safe(r).into_owned(), t.style(Token::Warn))));
+        }
+        l.push(Line::raw(""));
+    }
     for p in install {
         let s = match &p.old {
             Some(o) => format!("{} {} → {}", p.name, o, p.new),
             None => format!("{} {}", p.name, p.new),
         };
         l.push(Line::from(display_safe(&s).into_owned()));
-    }
-    if !remove.is_empty() {
-        l.push(Line::raw(""));
-        l.push(Line::from(Span::styled("Remove:", t.style(Token::Warn))));
-        for r in remove {
-            l.push(Line::from(display_safe(r).into_owned()));
-        }
     }
     (" Transaction ".into(), l)
 }
