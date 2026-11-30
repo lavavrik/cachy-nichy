@@ -15,6 +15,18 @@ fn info_reports_reason_and_reverse_deps() {
     assert!(local_info(&alpm, "nope").is_none());
 }
 #[test]
+fn empty_url_is_none() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("blank", "1.0-1").url(""));
+    s.install_local(&FakePkg::new("site", "1.0-1").url("https://example.org"));
+    s.install_local(&FakePkg::new("none", "1.0-1"));
+    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: None }).unwrap();
+    assert_eq!(local_info(&alpm, "blank").unwrap().url, None);
+    assert_eq!(local_info(&alpm, "site").unwrap().url.as_deref(), Some("https://example.org"));
+    assert_eq!(local_info(&alpm, "none").unwrap().url, None);
+}
+
+#[test]
 fn kernel_detection() {
     assert!(is_kernel(["usr/lib/modules/7.3.7-1-cachyos/vmlinuz"]));
     assert!(!is_kernel(["usr/lib/modules/7.3.7-1-cachyos/kernel/foo.ko.zst", "usr/src/linux/vmlinuz"]));

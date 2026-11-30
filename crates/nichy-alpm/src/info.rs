@@ -35,7 +35,7 @@ pub fn local_info(alpm: &Alpm, name: &str) -> Option<PkgInfo> {
         name: pkg.name().to_string(),
         version: pkg.version().to_string(),
         desc: pkg.desc().unwrap_or_default().to_string(),
-        url: pkg.url().map(str::to_string),
+        url: pkg.url().filter(|u| !u.is_empty()).map(str::to_string),
         explicit: pkg.reason() == PackageReason::Explicit,
         required_by: pkg.required_by().iter().map(str::to_string).collect(),
         optional_for: pkg.optional_for().iter().map(str::to_string).collect(),
