@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 pub struct Paths {
     pub config_dir: PathBuf,
     pub state_dir: PathBuf,
+    /// `$XDG_CONFIG_HOME/arch-update/arch-update.conf` (read-only; cachy-update's config).
+    pub arch_update_conf: PathBuf,
 }
 
 impl Paths {
@@ -18,8 +20,10 @@ impl Paths {
                 _ => default.iter().fold(home.clone(), |a, s| a.join(s)),
             }
         };
+        let config_home = base("XDG_CONFIG_HOME", &[".config"]);
         Self {
-            config_dir: base("XDG_CONFIG_HOME", &[".config"]).join("cachy-nichy"),
+            arch_update_conf: config_home.join("arch-update").join("arch-update.conf"),
+            config_dir: config_home.join("cachy-nichy"),
             state_dir: base("XDG_STATE_HOME", &[".local", "state"]).join("arch-update"),
         }
     }
@@ -29,6 +33,7 @@ impl Paths {
         Self {
             config_dir: root.join("config").join("cachy-nichy"),
             state_dir: root.join("state").join("arch-update"),
+            arch_update_conf: root.join("config").join("arch-update").join("arch-update.conf"),
         }
     }
 }

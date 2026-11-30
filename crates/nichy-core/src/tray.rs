@@ -41,19 +41,47 @@ pub fn read_last_update_run(p: &Paths) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(read(p, LAST_RUN)?.trim(), "%Y-%m-%d").ok()
 }
 
-/// Update the tray icon from `last_updates_check`, keeping style and colourblind mode.
-fn set_icon(p: &Paths) -> Result<()> {
-    let current = read(p, ICON).unwrap_or_default();
+/// Style and colourblind flag from cachy-update's config file, as upstream does:
+/// `TrayIconStyle = blue|light|dark` and a bare `ColorblindMode` line.
+fn style_from_conf(conf: &str) -> (String, bool) {
+    let mut style = "blue";
+    let mut cb = false;
+    for line in conf.lines() {
+        let line = line.trim();
+        if line == "ColorblindMode" {
+            cb = true;
+        } else if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim();
+            if k.trim() == "TrayIconStyle" && matches!(v, "blue" | "light" | "dark") {
+                style = v;
+            }
+        }
+    }
+    (style.to_string(), cb)
+}
+
+/// Fallback when the config file is missing: derive from the current icon name.
+fn style_from_icon(current: &str) -> (String, bool) {
     let current = current.trim();
     let rest = current
         .strip_prefix("cachy-update_updates-available-")
         .or_else(|| current.strip_prefix("cachy-update-"))
         .unwrap_or("");
     let (style, cb) = match rest.strip_suffix("-cb") {
-        Some(s) => (s, "-cb"),
-        None => (rest, ""),
+        Some(s) => (s, true),
+        None => (rest, false),
     };
-    let style = if style.is_empty() { "blue" } else { style };
+    (if style.is_empty() { "blue" } else { style }.to_string(), cb)
+}
+
+/// Update the tray icon from `last_updates_check`. Like upstream, the up-to-date
+/// icon has no `-cb` suffix; the updates-available icon has it in colourblind mode.
+fn set_icon(p: &Paths) -> Result<()> {
+    let (style, cb) = match fs::read_to_string(&p.arch_update_conf) {
+        Ok(conf) => style_from_conf(&conf),
+        Err(_) => style_from_icon(&read(p, ICON).unwrap_or_default()),
+    };
+    let cb = if cb { "-cb" } else { "" };
     let has_updates = read(p, ALL).is_some_and(|s| !s.trim().is_empty());
     let icon = if has_updates {
         format!("cachy-update_updates-available-{style}{cb}\n")
@@ -125,11 +153,11 @@ mod tests {
         w(&p, "last_updates_check_packages", "mesa 1 -> 2\nfoo 1 -> 2\n");
         w(&p, "last_updates_check_aur", "mesa-git 1 -> 2\n");
         w(&p, "last_updates_check", "mesa 1 -> 2\nfoo 1 -> 2\nmesa-git 1 -> 2\n");
-        w(&p, "tray_icon", "cachy-update-green-cb\n");
+        w(&p, "tray_icon", "cachy-update_updates-available-light-cb\n");
         let held: BTreeSet<String> = ["mesa".to_string()].into();
         filter_held(&p, &held).unwrap();
         assert_eq!(r(&p, "last_updates_check"), "foo 1 -> 2\nmesa-git 1 -> 2\n");
-        assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-green-cb\n");
+        assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-light-cb\n");
     }
 
     #[test]
@@ -167,5 +195,27 @@ mod tests {
         assert_eq!(read_last_update_run(&p), None);
         filter_held(&p, &BTreeSet::new()).unwrap();
         assert_eq!(r(&p, "tray_icon"), "cachy-update-blue\n");
+    }
+
+    #[test]
+    fn config_sets_style_and_colourblind() {
+        let (_d, p) = setup();
+        fs::create_dir_all(p.arch_update_conf.parent().unwrap()).unwrap();
+        fs::write(&p.arch_update_conf, "# c\nTrayIconStyle = dark\nColorblindMode\n").unwrap();
+        w(&p, "tray_icon", "cachy-update-blue\n");
+        w(&p, "last_updates_check_packages", "mesa 1 -> 2\nfoo 1 -> 2\n");
+        w(&p, "last_updates_check", "mesa 1 -> 2\nfoo 1 -> 2\n");
+        let held: BTreeSet<String> = ["mesa".to_string()].into();
+        filter_held(&p, &held).unwrap();
+        assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-dark-cb\n");
+        let held: BTreeSet<String> = ["mesa".to_string(), "foo".to_string()].into();
+        filter_held(&p, &held).unwrap();
+        assert_eq!(r(&p, "tray_icon"), "cachy-update-dark\n");
+    }
+
+    #[test]
+    fn invalid_config_style_defaults_to_blue() {
+        assert_eq!(style_from_conf("TrayIconStyle = red\n"), ("blue".to_string(), false));
+        assert_eq!(style_from_conf("#ColorblindMode\n"), ("blue".to_string(), false));
     }
 }

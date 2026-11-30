@@ -38,14 +38,15 @@ pub fn parse_rss(xml: &str) -> Result<Vec<NewsItem>> {
             Event::End(e) => {
                 if e.name().as_ref() == b"item" {
                     in_item = false;
-                    let dt = chrono::DateTime::parse_from_rfc2822(date.trim())
-                        .with_context(|| format!("bad pubDate {date:?}"))?;
-                    items.push(NewsItem {
-                        title: title.trim().to_string(),
-                        link: link.trim().to_string(),
-                        date: dt.date_naive(),
-                        body_text: html_to_text(&desc),
-                    });
+                    // An item with an unparseable date is skipped, not fatal.
+                    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(date.trim()) {
+                        items.push(NewsItem {
+                            title: title.trim().to_string(),
+                            link: link.trim().to_string(),
+                            date: dt.date_naive(),
+                            body_text: html_to_text(&desc),
+                        });
+                    }
                 }
                 field = None;
             }
@@ -58,7 +59,7 @@ pub fn parse_rss(xml: &str) -> Result<Vec<NewsItem>> {
                 } else if let Some(s) = quick_xml::escape::resolve_predefined_entity(&name) {
                     s.to_string()
                 } else {
-                    String::new()
+                    format!("&{name};")
                 };
                 push_text(&mut field, in_item, &mut [&mut title, &mut link, &mut desc, &mut date], &s);
             }
@@ -193,6 +194,17 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '_' | '-')
 }
 
+/// True if `rest` (the text right after a match) continues the word. A trailing
+/// `. + - _` only continues it when followed by an alphanumeric character.
+fn continues_word(rest: &str) -> bool {
+    let mut it = rest.chars();
+    match it.next() {
+        Some(c) if c.is_ascii_alphanumeric() => true,
+        Some('+' | '.' | '_' | '-') => it.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+        _ => false,
+    }
+}
+
 /// Items whose title contains `pkg` as a whole word (case-insensitive).
 /// Names shorter than 3 characters never match.
 pub fn mentions<'a>(items: &'a [NewsItem], pkg: &str) -> Vec<&'a NewsItem> {
@@ -206,8 +218,7 @@ pub fn mentions<'a>(items: &'a [NewsItem], pkg: &str) -> Vec<&'a NewsItem> {
             let hay = i.title.to_lowercase();
             hay.match_indices(&needle).any(|(s, m)| {
                 let before = hay[..s].chars().next_back();
-                let after = hay[s + m.len()..].chars().next();
-                !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
+                !before.is_some_and(is_word_char) && !continues_word(&hay[s + m.len()..])
             })
         })
         .collect()
@@ -247,6 +258,17 @@ mod tests {
     }
 
     #[test]
+    fn bad_date_skips_item_and_unknown_entity_is_kept() {
+        let xml = "<rss><channel>\
+<item><title>bad</title><link>l</link><description>x</description><pubDate>nope</pubDate></item>\
+<item><title>T &foo; U</title><link>l2</link><description>d</description><pubDate>Wed, 21 Oct 2026 13:58:42 +0000</pubDate></item>\
+</channel></rss>";
+        let items = parse_rss(xml).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "T &foo; U");
+    }
+
+    #[test]
     fn unread_since_last_run() {
         let items = vec![item("a", d(2026, 10, 21)), item("b", d(2026, 9, 22))];
         let u = unread(&items, Some(d(2026, 10, 1)));
@@ -264,6 +286,12 @@ mod tests {
         let other = vec![item("mesamorph is out", d(2026, 1, 1))];
         assert!(mentions(&other, "mesa").is_empty());
         assert!(mentions(&items, "gc").is_empty());
+        for t in ["This affects mesa.", "mesa., really", "mesa, and more", "(mesa)"] {
+            assert_eq!(mentions(&[item(t, d(2026, 1, 1))], "mesa").len(), 1, "{t}");
+        }
+        for t in ["mesa.bin is new", "mesa-git is new", "libmesa", "mesa_x"] {
+            assert!(mentions(&[item(t, d(2026, 1, 1))], "mesa").is_empty(), "{t}");
+        }
         let gc = vec![item("gc gc", d(2026, 1, 1))];
         assert!(mentions(&gc, "gc").is_empty());
     }
