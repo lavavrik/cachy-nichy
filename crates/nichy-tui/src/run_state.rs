@@ -1,6 +1,8 @@
 //! Data and reducer for the Running and Done screens.
 
 use crate::summary::PostState;
+use nichy_core::post::{AurLine, FlatpakLine};
+use nichy_core::runner::StageLine;
 use nichy_proto::{Event, Op, Planned, Stage};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -55,6 +57,73 @@ pub struct RunState {
     pub log: VecDeque<String>,
     /// The post-upgrade service scan; it arrives before `Finished`.
     pub services: Option<Vec<String>>,
+    /// Whether the repo stage is part of this run (false: nothing from the repos).
+    pub repo: bool,
+    /// The AUR stage, when this run builds AUR packages.
+    pub aur: Option<StageProg>,
+    /// The flatpak stage, when this run updates flatpaks.
+    pub flatpak: Option<StageProg>,
+    /// The foreign stage running now, for the step line.
+    pub foreign_stage: Option<ForeignStage>,
+    /// The repo stage's `Finished`, held while foreign stages still run.
+    pub repo_finished: Option<Event>,
+}
+
+/// The stages that run after the repo upgrade, outside the helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignStage {
+    Aur,
+    Flatpak,
+}
+
+impl ForeignStage {
+    /// The 1-based step (of 6) and its label for the step line.
+    pub fn step(self) -> (usize, &'static str) {
+        match self {
+            ForeignStage::Aur => (5, "building AUR packages"),
+            ForeignStage::Flatpak => (6, "updating flatpaks"),
+        }
+    }
+}
+
+/// Progress of an AUR or flatpak stage.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageProg {
+    pub total: usize,
+    /// Built AUR packages, or updated flatpak apps.
+    pub done: Vec<String>,
+    pub current: Option<String>,
+    /// `None` until the stage ends.
+    pub ok: Option<bool>,
+    /// What the stage was asked for: AUR names or flatpak refs.
+    pub names: Vec<String>,
+    /// Why the stage was refused before it started.
+    pub error: Option<String>,
+    /// The stage's last output lines.
+    pub tail: VecDeque<String>,
+}
+
+impl StageProg {
+    fn new(names: &[String]) -> Self {
+        Self {
+            total: names.len(),
+            names: names.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn push_done(&mut self, name: String) {
+        if !self.done.contains(&name) {
+            self.done.push(name);
+        }
+    }
+
+    fn push_tail(&mut self, line: String) {
+        if self.tail.len() >= TAIL_LEN {
+            self.tail.pop_front();
+        }
+        self.tail.push_back(line);
+    }
 }
 
 impl RunState {
@@ -73,7 +142,129 @@ impl RunState {
             hook: None,
             log: VecDeque::new(),
             services: None,
+            repo: true,
+            aur: None,
+            flatpak: None,
+            foreign_stage: None,
+            repo_finished: None,
         }
+    }
+
+    /// A run of the repo stage (when `repo`), then the AUR and flatpak stages for
+    /// the non-empty lists. Without a repo stage it starts at the first foreign stage.
+    pub fn for_run(repo: bool, aur: &[String], flatpak: &[String]) -> Self {
+        let mut rs = Self::new();
+        rs.repo = repo;
+        rs.aur = (!aur.is_empty()).then(|| StageProg::new(aur));
+        rs.flatpak = (!flatpak.is_empty()).then(|| StageProg::new(flatpak));
+        if !repo {
+            // No helper runs: nothing to cancel, and the repo steps count as passed.
+            rs.stage = Stage::Done;
+            rs.foreign_stage = rs.pending_foreign();
+        }
+        rs
+    }
+
+    pub fn prog(&self, s: ForeignStage) -> Option<&StageProg> {
+        match s {
+            ForeignStage::Aur => self.aur.as_ref(),
+            ForeignStage::Flatpak => self.flatpak.as_ref(),
+        }
+    }
+
+    pub fn prog_mut(&mut self, s: ForeignStage) -> Option<&mut StageProg> {
+        match s {
+            ForeignStage::Aur => self.aur.as_mut(),
+            ForeignStage::Flatpak => self.flatpak.as_mut(),
+        }
+    }
+
+    /// The next foreign stage of this run that hasn't ended, in run order.
+    pub fn pending_foreign(&self) -> Option<ForeignStage> {
+        [ForeignStage::Aur, ForeignStage::Flatpak]
+            .into_iter()
+            .find(|s| self.prog(*s).is_some_and(|p| p.ok.is_none()))
+    }
+
+    fn push_log(&mut self, line: String) {
+        if self.log.len() >= LOG_CAP {
+            self.log.pop_front();
+        }
+        self.log.push_back(line);
+    }
+
+    /// Applies one line of the AUR or flatpak stage. Returns true when it ended the stage.
+    pub fn apply_stage_line(&mut self, l: StageLine) -> bool {
+        match l {
+            StageLine::Aur(line, text) => {
+                self.foreign_stage = Some(ForeignStage::Aur);
+                self.push_log(text.clone());
+                if let Some(p) = &mut self.aur {
+                    p.push_tail(text);
+                    match line {
+                        AurLine::Building(n) | AurLine::Installing(n) => p.current = Some(n),
+                        AurLine::Built(n) => {
+                            p.push_done(n);
+                            p.current = None;
+                        }
+                        AurLine::Other => {}
+                    }
+                }
+                false
+            }
+            StageLine::Flatpak(line, text) => {
+                self.foreign_stage = Some(ForeignStage::Flatpak);
+                self.push_log(text.clone());
+                if let Some(p) = &mut self.flatpak {
+                    p.push_tail(text);
+                    if let FlatpakLine::Updating(app) = line {
+                        // flatpak names each app as it starts; the previous one is done.
+                        if let Some(prev) = p.current.take()
+                            && prev != app
+                        {
+                            p.push_done(prev);
+                        }
+                        p.current = Some(app);
+                    }
+                }
+                false
+            }
+            StageLine::Done { ok, .. } => {
+                // A stage that printed nothing yet is still the pending one.
+                let Some(s) = self.foreign_stage.take().or_else(|| self.pending_foreign()) else {
+                    return false;
+                };
+                if let Some(p) = self.prog_mut(s) {
+                    // An AUR stage's `current` may be an install still in progress;
+                    // flatpak's is the last app updated.
+                    if let Some(c) = p.current.take()
+                        && ok
+                        && s == ForeignStage::Flatpak
+                    {
+                        p.push_done(c);
+                    }
+                    p.ok = Some(ok);
+                }
+                self.foreign_stage = self.pending_foreign();
+                true
+            }
+        }
+    }
+
+    /// Ends a foreign stage that was refused before it started.
+    pub fn refuse_stage(&mut self, s: ForeignStage, msg: String) {
+        if let Some(p) = self.prog_mut(s) {
+            p.ok = Some(false);
+            p.current = None;
+            p.error = Some(msg.clone());
+        }
+        self.push_log(msg);
+        self.foreign_stage = self.pending_foreign();
+    }
+
+    /// True once the repo stage (if any) and every foreign stage have ended.
+    pub fn all_done(&self) -> bool {
+        (!self.repo || self.repo_finished.is_some()) && self.pending_foreign().is_none()
     }
 }
 
@@ -148,12 +339,7 @@ impl RunState {
             } => {
                 self.hook = Some((name.clone(), *pos, *total));
             }
-            Event::Log { line, .. } => {
-                if self.log.len() >= LOG_CAP {
-                    self.log.pop_front();
-                }
-                self.log.push_back(line.clone());
-            }
+            Event::Log { line, .. } => self.push_log(line.clone()),
             Event::Hello { .. } | Event::Question { .. } | Event::Finished { .. } => {}
             Event::Services { units } => self.services = Some(units.clone()),
             // Restart results only come on the Done screen (routed by `App::on_event`).
@@ -178,8 +364,10 @@ pub fn finish(rs: &RunState, e: &Event, kernels: &BTreeSet<String>) -> DoneState
     };
     let kernel_updated = upgraded.iter().any(|p| kernels.contains(&p.name));
     let skip = rs.log.len().saturating_sub(TAIL_LEN);
+    let aur_failed = rs.aur.as_ref().and_then(aur_handoff);
     let mut post = PostState {
         services: rs.services.clone(),
+        run_paru: aur_failed.clone(),
         ..Default::default()
     };
     post.rebuild_items();
@@ -190,7 +378,30 @@ pub fn finish(rs: &RunState, e: &Event, kernels: &BTreeSet<String>) -> DoneState
         kernel_updated,
         log_tail: rs.log.iter().skip(skip).cloned().collect(),
         post,
+        aur_failed,
+        aur: rs.aur.clone(),
+        flatpak: rs.flatpak.clone(),
     }
+}
+
+/// The packages to finish in the terminal after paru failed: those not built yet, or
+/// all of them when they all were (the install failed). None when paru didn't fail,
+/// or when the stage was refused before it started (they must be reviewed again).
+fn aur_handoff(p: &StageProg) -> Option<Vec<String>> {
+    if p.ok != Some(false) || p.error.is_some() {
+        return None;
+    }
+    let rest: Vec<String> = p
+        .names
+        .iter()
+        .filter(|n| !p.done.contains(n))
+        .cloned()
+        .collect();
+    Some(if rest.is_empty() {
+        p.names.clone()
+    } else {
+        rest
+    })
 }
 
 impl Default for RunState {
@@ -207,6 +418,11 @@ pub struct DoneState {
     pub kernel_updated: bool,
     pub log_tail: Vec<String>,
     pub post: PostState,
+    /// Set when paru failed: the packages the summary offers to finish in the terminal.
+    pub aur_failed: Option<Vec<String>>,
+    /// How the AUR and flatpak stages ended, when they were part of the run.
+    pub aur: Option<StageProg>,
+    pub flatpak: Option<StageProg>,
 }
 
 #[cfg(test)]

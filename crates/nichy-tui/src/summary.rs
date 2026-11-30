@@ -4,6 +4,8 @@ use nichy_core::post::{PostFacts, is_network_unit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemKind {
+    /// paru failed: finish the AUR packages in the terminal.
+    RunParu,
     Reboot,
     Services,
     Pacnew,
@@ -27,6 +29,8 @@ pub struct PostState {
     pub service_results: Vec<(String, bool, String)>,
     pub items: Vec<(ItemKind, ItemState)>,
     pub sel: usize,
+    /// The AUR packages to finish with paru in the terminal, after paru failed.
+    pub run_paru: Option<Vec<String>>,
 }
 
 impl PostState {
@@ -53,6 +57,9 @@ impl PostState {
     /// Recomputes the applicable items in display order, keeping each one's state.
     pub fn rebuild_items(&mut self) {
         let mut kinds = Vec::new();
+        if self.run_paru.as_ref().is_some_and(|p| !p.is_empty()) {
+            kinds.push(ItemKind::RunParu);
+        }
         if let Some(f) = &self.facts
             && f.kernel_reboot
         {

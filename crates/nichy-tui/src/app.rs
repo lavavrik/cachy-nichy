@@ -1,19 +1,24 @@
 //! Pure application state: keys and events in, `Effect`s out. No I/O, no terminal.
 
-use crate::run_state::{DoneState, RunState, finish};
+use crate::review::ReviewState;
+use crate::run_state::{DoneState, ForeignStage, RunState, finish};
 use crate::split::Split;
 use crate::summary::{ItemKind, ItemState};
 use crate::theme::Theme;
 use chrono::NaiveDate;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use nichy_alpm::Update;
+use nichy_core::aur::{AurInfo, BuildSet, ReviewItem};
+use nichy_core::foreign::ForeignLists;
 use nichy_core::holds::Holds;
 use nichy_core::news::{self, NewsItem};
 use nichy_core::post::{
-    ArchUpdateConf, PostFacts, account_db_refusal, is_account_db, is_sensitive_config,
+    ArchUpdateConf, FlatpakUpdate, ForeignUpdate, PostFacts, account_db_refusal, is_account_db,
+    is_sensitive_config,
 };
+use nichy_core::runner::StageLine;
 use nichy_proto::{Answer, Event, PacnewAction, Planned, Question, Request, Stage};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Warning shown in the RemovePkgs question popup.
 pub const REMOVE_PKGS_WARNING: &str =
@@ -27,8 +32,29 @@ pub enum Screen {
     Checking,
     CheckFailed(String),
     Updates,
+    /// Reviewing the build files of every AUR package paru will build.
+    Review(ReviewState),
     Running(RunState),
     Done(DoneState),
+}
+
+/// One row of the main list, in display order. Headers can't be selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    /// Index into `App::updates`.
+    Repo(usize),
+    AurHeader,
+    /// Index into the AUR list.
+    Aur(usize),
+    FlatpakHeader,
+    /// Index into the flatpak list.
+    Flatpak(usize),
+}
+
+impl Row {
+    pub fn selectable(self) -> bool {
+        !matches!(self, Row::AurHeader | Row::FlatpakHeader)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -84,9 +110,17 @@ pub enum Effect {
     None,
     Quit,
     Recheck,
+    /// Run the repo stage (if there are repo updates), then build `aur` with paru,
+    /// then update the `flatpak` refs (`app//branch`).
     StartUpgrade {
         ignore: Vec<String>,
+        aur: Vec<String>,
+        flatpak: Vec<String>,
     },
+    /// Resolve what paru will build for these picked AUR names and fetch the build files.
+    PrepareReview(Vec<String>),
+    /// Finish these AUR packages with paru in the terminal.
+    RunParuInteractive(Vec<String>),
     Send(Request),
     SaveHolds,
     RunFallback,
@@ -109,6 +143,14 @@ pub struct App {
     pub screen: Screen,
     pub popup: Option<Popup>,
     pub updates: Vec<Update>,
+    /// AUR updates with their picked flag; `None` when paru isn't installed.
+    pub aur: Option<Result<Vec<(ForeignUpdate, bool)>, String>>,
+    /// Flatpak updates with their picked flag; `None` when flatpak isn't installed.
+    pub flatpak: Option<Result<Vec<(FlatpakUpdate, bool)>, String>>,
+    /// AUR details for the detail pane, by name.
+    pub aur_info: BTreeMap<String, AurInfo>,
+    /// `(base, reviewed commit)` of the approved AUR packages of the current run.
+    pub aur_pins: Vec<(String, String)>,
     /// Position within `visible()`.
     pub sel: usize,
     pub filter: Option<String>,
@@ -198,6 +240,10 @@ impl App {
             screen: Screen::Checking,
             popup: None,
             updates: Vec::new(),
+            aur: None,
+            flatpak: None,
+            aur_info: BTreeMap::new(),
+            aur_pins: Vec::new(),
             sel: 0,
             filter: None,
             filtering: false,
@@ -229,6 +275,112 @@ impl App {
         self.filtering = false;
         self.checked_at = Some(std::time::SystemTime::now());
         self.screen = Screen::Updates;
+        self.fix_sel();
+    }
+
+    /// Stores the AUR and flatpak lists. Everything starts picked but held AUR names.
+    pub fn set_foreign(&mut self, l: ForeignLists) {
+        self.aur = l.aur.map(|r| {
+            r.map(|v| {
+                v.into_iter()
+                    .map(|u| {
+                        let held = self.holds.held.contains(&u.name);
+                        (u, !held)
+                    })
+                    .collect()
+            })
+        });
+        self.flatpak = l
+            .flatpak
+            .map(|r| r.map(|v| v.into_iter().map(|u| (u, true)).collect()));
+        self.fix_sel();
+    }
+
+    fn aur_rows(&self) -> &[(ForeignUpdate, bool)] {
+        match &self.aur {
+            Some(Ok(v)) => v,
+            _ => &[],
+        }
+    }
+
+    fn flatpak_rows(&self) -> &[(FlatpakUpdate, bool)] {
+        match &self.flatpak {
+            Some(Ok(v)) => v,
+            _ => &[],
+        }
+    }
+
+    /// Repo packages the upgrade will update (held ones excluded).
+    pub fn repo_count(&self) -> usize {
+        self.updates.iter().filter(|u| !u.held).count()
+    }
+
+    /// Picked AUR names, in list order.
+    pub fn picked_aur(&self) -> Vec<String> {
+        self.aur_rows()
+            .iter()
+            .filter(|(_, p)| *p)
+            .map(|(u, _)| u.name.clone())
+            .collect()
+    }
+
+    /// Picked flatpak refs (`app//branch`), in list order.
+    pub fn picked_flatpak(&self) -> Vec<String> {
+        self.flatpak_rows()
+            .iter()
+            .filter(|(_, p)| *p)
+            .map(|(u, _)| format!("{}//{}", u.app, u.branch))
+            .collect()
+    }
+
+    /// Something in some section would be updated.
+    fn has_work(&self) -> bool {
+        self.repo_count() > 0 || !self.picked_aur().is_empty() || !self.picked_flatpak().is_empty()
+    }
+
+    /// The ConfirmUpdate question, naming each source with something to do.
+    pub fn confirm_text(&self) -> String {
+        let mut parts = Vec::new();
+        let (r, a, f) = (
+            self.repo_count(),
+            self.picked_aur().len(),
+            self.picked_flatpak().len(),
+        );
+        if r > 0 {
+            parts.push(format!("{r} repo packages"));
+        }
+        if a > 0 {
+            parts.push(format!("{a} AUR"));
+        }
+        if f > 0 {
+            parts.push(format!("{f} flatpak"));
+        }
+        if parts.is_empty() {
+            "Nothing to update.".into()
+        } else {
+            format!("Update {}?", parts.join(", "))
+        }
+    }
+
+    /// Stores the resolved build set on the review screen.
+    pub fn set_build_set(&mut self, bs: BuildSet) {
+        if let Screen::Review(r) = &mut self.screen {
+            r.set_build_set(bs);
+        }
+    }
+
+    /// Stores the build files (or the fetch error) for every package built from `base`.
+    pub fn set_review_item(&mut self, base: &str, item: Result<ReviewItem, String>) {
+        if let Screen::Review(r) = &mut self.screen {
+            r.set_item(base, item);
+        }
+    }
+
+    /// Resolving the build set failed.
+    pub fn review_failed(&mut self, msg: String) {
+        if let Screen::Review(r) = &mut self.screen {
+            r.error = Some(msg);
+        }
     }
 
     pub fn set_news(&mut self, items: Vec<NewsItem>, last_update_run: Option<NaiveDate>) {
@@ -237,25 +389,94 @@ impl App {
         self.last_update_run = last_update_run;
     }
 
-    /// Indexes into `updates` that pass the filter.
-    pub fn visible(&self) -> Vec<usize> {
+    /// The main list's rows that pass the filter: repo updates, then the AUR section,
+    /// then the flatpak section. A section shows when it has matching rows, or with
+    /// just its header when its check failed.
+    pub fn visible(&self) -> Vec<Row> {
         let needle = self.filter.as_deref().unwrap_or("").to_lowercase();
-        self.updates
+        let hit = |s: &str| needle.is_empty() || s.to_lowercase().contains(&needle);
+        let mut rows: Vec<Row> = self
+            .updates
             .iter()
             .enumerate()
-            .filter(|(_, u)| needle.is_empty() || u.name.to_lowercase().contains(&needle))
-            .map(|(i, _)| i)
-            .collect()
+            .filter(|(_, u)| hit(&u.name))
+            .map(|(i, _)| Row::Repo(i))
+            .collect();
+        let mut section = |header: Row, failed: bool, hits: Vec<Row>| {
+            if failed || !hits.is_empty() {
+                rows.push(header);
+                rows.extend(hits);
+            }
+        };
+        section(
+            Row::AurHeader,
+            matches!(self.aur, Some(Err(_))),
+            self.aur_rows()
+                .iter()
+                .enumerate()
+                .filter(|(_, (u, _))| hit(&u.name))
+                .map(|(i, _)| Row::Aur(i))
+                .collect(),
+        );
+        section(
+            Row::FlatpakHeader,
+            matches!(self.flatpak, Some(Err(_))),
+            self.flatpak_rows()
+                .iter()
+                .enumerate()
+                .filter(|(_, (u, _))| hit(&u.app))
+                .map(|(i, _)| Row::Flatpak(i))
+                .collect(),
+        );
+        rows
     }
 
-    /// Index into `updates` of the selected row.
-    pub fn selected(&self) -> Option<usize> {
+    /// The selected row (never a header unless nothing is selectable).
+    pub fn selected_row(&self) -> Option<Row> {
         self.visible().get(self.sel).copied()
     }
 
+    /// Index into `updates` of the selected row, when it is a repo row.
+    pub fn selected(&self) -> Option<usize> {
+        match self.selected_row() {
+            Some(Row::Repo(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// The selectable position nearest `pos`, searching in `dir` first.
+    fn snap(vis: &[Row], pos: usize, dir: isize) -> usize {
+        if vis.is_empty() {
+            return 0;
+        }
+        let pos = pos.min(vis.len() - 1);
+        let find = |d: isize| {
+            let mut i = pos as isize;
+            while i >= 0 && (i as usize) < vis.len() {
+                if vis[i as usize].selectable() {
+                    return Some(i as usize);
+                }
+                i += d;
+            }
+            None
+        };
+        find(dir).or_else(|| find(-dir)).unwrap_or(pos)
+    }
+
+    fn move_sel(&mut self, delta: isize) {
+        let vis = self.visible();
+        let to = self.sel.saturating_add_signed(delta);
+        self.sel = Self::snap(&vis, to, if delta < 0 { -1 } else { 1 });
+    }
+
+    /// Keeps `sel` on a selectable row after the list changed.
+    fn fix_sel(&mut self) {
+        let vis = self.visible();
+        self.sel = Self::snap(&vis, self.sel, 1);
+    }
+
     fn clamp_sel(&mut self) {
-        let n = self.visible().len();
-        self.sel = self.sel.min(n.saturating_sub(1));
+        self.fix_sel();
     }
 
     fn first_unread(&self) -> Option<usize> {
@@ -325,6 +546,7 @@ impl App {
                 _ => Effect::None,
             },
             Screen::Updates => self.updates_key(k),
+            Screen::Review(_) => self.review_key(k),
             Screen::Running(_) => {
                 if k.code == KeyCode::Char('l') {
                     self.log_expanded = !self.log_expanded;
@@ -390,6 +612,9 @@ impl App {
         };
         let facts_ok = |f: fn(&PostFacts) -> bool| p.facts.as_ref().is_some_and(f);
         self.popup = match kind {
+            ItemKind::RunParu => {
+                return Effect::RunParuInteractive(p.run_paru.clone().unwrap_or_default());
+            }
             ItemKind::Reboot => Some(Popup::ConfirmReboot),
             ItemKind::Services => {
                 let units = p.restartable();
@@ -450,22 +675,41 @@ impl App {
             self.clamp_sel();
             return Effect::None;
         }
-        let n = self.visible().len();
-        let last = n.saturating_sub(1);
+        let last = self.visible().len().saturating_sub(1);
         match k.code {
-            KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.sel = (self.sel + 1).min(last),
-            KeyCode::PageUp => self.sel = self.sel.saturating_sub(10),
-            KeyCode::PageDown => self.sel = (self.sel + 10).min(last),
-            KeyCode::Char('g') | KeyCode::Home => self.sel = 0,
-            KeyCode::Char('G') | KeyCode::End => self.sel = last,
+            KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
+            KeyCode::PageUp => self.move_sel(-10),
+            KeyCode::PageDown => self.move_sel(10),
+            KeyCode::Char('g') | KeyCode::Home => self.sel = Self::snap(&self.visible(), 0, 1),
+            KeyCode::Char('G') | KeyCode::End => {
+                self.sel = Self::snap(&self.visible(), last, -1);
+            }
             KeyCode::Char('u') => {
-                if !self.updates.is_empty() {
+                if !self.updates.is_empty()
+                    || !self.aur_rows().is_empty()
+                    || !self.flatpak_rows().is_empty()
+                {
                     self.popup = Some(Popup::ConfirmUpdate);
                 }
             }
-            KeyCode::Char('h') => {
-                if let Some(i) = self.selected() {
+            KeyCode::Char(' ') => match self.selected_row() {
+                Some(Row::Aur(i)) => {
+                    if let Some(Ok(v)) = &mut self.aur
+                        && !self.holds.held.contains(&v[i].0.name)
+                    {
+                        v[i].1 = !v[i].1;
+                    }
+                }
+                Some(Row::Flatpak(i)) => {
+                    if let Some(Ok(v)) = &mut self.flatpak {
+                        v[i].1 = !v[i].1;
+                    }
+                }
+                _ => {}
+            },
+            KeyCode::Char('h') => match self.selected_row() {
+                Some(Row::Repo(i)) => {
                     let u = &self.updates[i];
                     if !u.held && !u.info.required_by.is_empty() {
                         self.popup = Some(Popup::HoldWarning {
@@ -476,7 +720,16 @@ impl App {
                         return self.toggle_hold(i);
                     }
                 }
-            }
+                Some(Row::Aur(i)) => {
+                    if let Some(Ok(v)) = &mut self.aur {
+                        // Held or unheld, it stays unpicked until picked again.
+                        self.holds.toggle(&v[i].0.name);
+                        v[i].1 = false;
+                        return Effect::SaveHolds;
+                    }
+                }
+                _ => {}
+            },
             KeyCode::Char('/') => {
                 self.filtering = true;
                 self.filter.get_or_insert_with(String::new);
@@ -504,6 +757,63 @@ impl App {
             KeyCode::Char('?') => self.popup = Some(Popup::Help),
             KeyCode::Char('q') => return Effect::Quit,
             _ => {}
+        }
+        Effect::None
+    }
+
+    /// Switches to Running and starts the run: repo (when it has updates), `aur`,
+    /// then the picked flatpaks.
+    fn start_upgrade(&mut self, aur: Vec<String>) -> Effect {
+        let flatpak = self.picked_flatpak();
+        self.screen = Screen::Running(RunState::for_run(self.repo_count() > 0, &aur, &flatpak));
+        Effect::StartUpgrade {
+            ignore: self.ignore_list(),
+            aur,
+            flatpak,
+        }
+    }
+
+    fn review_key(&mut self, k: KeyEvent) -> Effect {
+        let other_work = self.repo_count() > 0 || !self.picked_flatpak().is_empty();
+        let Screen::Review(r) = &mut self.screen else {
+            return Effect::None;
+        };
+        let mut toast = None;
+        match k.code {
+            KeyCode::Up => r.move_sel(-1),
+            KeyCode::Down => r.move_sel(1),
+            KeyCode::Tab | KeyCode::Right => r.next_file(1),
+            KeyCode::BackTab | KeyCode::Left => r.next_file(-1),
+            KeyCode::Char('j') => r.scroll_by(1),
+            KeyCode::Char('k') => r.scroll_by(-1),
+            KeyCode::PageDown => r.scroll_by(10),
+            KeyCode::PageUp => r.scroll_by(-10),
+            KeyCode::Char('a') => toast = r.approve(r.sel).err(),
+            KeyCode::Char('x') => r.drop_pkg(r.sel),
+            KeyCode::Char('A') => r.approve_all(),
+            KeyCode::Enter => {
+                if !r.all_decided() {
+                    if r.ready {
+                        toast = Some("Approve or drop every package first.".into());
+                    }
+                } else {
+                    let aur = r.approved();
+                    if aur.is_empty() && !other_work {
+                        toast = Some("Nothing left to update.".into());
+                    } else {
+                        self.aur_pins = r.pins();
+                        return self.start_upgrade(aur);
+                    }
+                }
+            }
+            KeyCode::Esc => {
+                self.screen = Screen::Updates;
+                self.fix_sel();
+            }
+            _ => {}
+        }
+        if let Some(msg) = toast {
+            self.show_toast(msg, std::time::Instant::now());
         }
         Effect::None
     }
@@ -544,11 +854,17 @@ impl App {
         match popup {
             Popup::ConfirmUpdate => {
                 if yes {
+                    if !self.has_work() {
+                        return Effect::None;
+                    }
                     self.popup = None;
-                    self.screen = Screen::Running(RunState::new());
-                    return Effect::StartUpgrade {
-                        ignore: self.ignore_list(),
-                    };
+                    let aur = self.picked_aur();
+                    if !aur.is_empty() {
+                        self.screen = Screen::Review(ReviewState::new());
+                        return Effect::PrepareReview(aur);
+                    }
+                    self.aur_pins.clear();
+                    return self.start_upgrade(Vec::new());
                 }
                 if no {
                     self.popup = None;
@@ -878,12 +1194,17 @@ impl App {
                 return self.finish_post_op(ok, error);
             }
             Event::Finished { ok, .. } => {
-                let kernels: BTreeSet<String> = self
-                    .updates
-                    .iter()
-                    .filter(|u| u.info.is_kernel)
-                    .map(|u| u.name.clone())
-                    .collect();
+                // On success the AUR and flatpak stages still run; Done waits for them.
+                if ok
+                    && let Screen::Running(rs) = &mut self.screen
+                    && rs.pending_foreign().is_some()
+                {
+                    rs.repo_finished = Some(e);
+                    rs.stage = Stage::Done;
+                    rs.foreign_stage = rs.pending_foreign();
+                    return Effect::None;
+                }
+                let kernels = self.kernels();
                 let done = match &self.screen {
                     Screen::Running(rs) => finish(rs, &e, &kernels),
                     _ => finish(&RunState::new(), &e, &kernels),
@@ -912,6 +1233,67 @@ impl App {
             }
         }
         Effect::None
+    }
+
+    fn kernels(&self) -> BTreeSet<String> {
+        self.updates
+            .iter()
+            .filter(|u| u.info.is_kernel)
+            .map(|u| u.name.clone())
+            .collect()
+    }
+
+    /// Marks a foreign stage as the one running now (for the step line).
+    pub fn begin_foreign_stage(&mut self, s: ForeignStage) {
+        if let Screen::Running(rs) = &mut self.screen {
+            rs.foreign_stage = Some(s);
+        }
+    }
+
+    /// Feeds one line of the AUR or flatpak stage. When the last stage ends, the run
+    /// goes to Done.
+    pub fn on_stage_line(&mut self, l: StageLine) -> Effect {
+        let Screen::Running(rs) = &mut self.screen else {
+            return Effect::None;
+        };
+        if rs.apply_stage_line(l) {
+            return self.finish_run();
+        }
+        Effect::None
+    }
+
+    /// A foreign stage was refused before it started (`msg` says why); the run goes on.
+    pub fn foreign_stage_failed(&mut self, s: ForeignStage, msg: String) -> Effect {
+        let Screen::Running(rs) = &mut self.screen else {
+            return Effect::None;
+        };
+        rs.refuse_stage(s, msg);
+        self.finish_run()
+    }
+
+    /// Goes to Done once every stage of the run has ended. The repo outcome is recorded
+    /// only when the repo stage ran.
+    fn finish_run(&mut self) -> Effect {
+        let Screen::Running(rs) = &self.screen else {
+            return Effect::None;
+        };
+        if !rs.all_done() {
+            return Effect::None;
+        }
+        let repo = rs.repo;
+        let fin = rs.repo_finished.clone().unwrap_or(Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: Vec::new(),
+        });
+        let done = finish(rs, &fin, &self.kernels());
+        self.screen = Screen::Done(done);
+        self.popup = None;
+        if repo {
+            Effect::Many(vec![Effect::RecordSuccess, Effect::PostScan])
+        } else {
+            Effect::PostScan
+        }
     }
 
     /// The helper finished a post-update operation: mark its item and rescan.
@@ -1004,8 +1386,23 @@ impl App {
     }
 
     /// Switches to the Running screen; the main loop calls this before starting the helper.
+    /// The run's stages (set up by `StartUpgrade`) carry over.
     pub fn begin_run(&mut self) {
-        self.screen = Screen::Running(RunState::new());
+        let mut rs = RunState::new();
+        if let Screen::Running(old) = &self.screen {
+            rs = RunState::for_run(
+                old.repo,
+                &old.aur
+                    .as_ref()
+                    .map(|p| p.names.clone())
+                    .unwrap_or_default(),
+                &old.flatpak
+                    .as_ref()
+                    .map(|p| p.names.clone())
+                    .unwrap_or_default(),
+            );
+        }
+        self.screen = Screen::Running(rs);
         self.popup = None;
     }
 }
@@ -1079,7 +1476,9 @@ mod tests {
         assert_eq!(
             e,
             Effect::StartUpgrade {
-                ignore: vec!["b".into(), "zz-no-update".into()]
+                ignore: vec!["b".into(), "zz-no-update".into()],
+                aur: vec![],
+                flatpak: vec![],
             }
         );
         assert_eq!(a.pending_held(), vec!["b".to_string()]);
@@ -1280,10 +1679,10 @@ mod tests {
         a.handle_key(ch('a'));
         a.handle_key(ch('l'));
         a.handle_key(ch('p'));
-        assert_eq!(a.visible(), vec![0, 3]);
+        assert_eq!(a.visible(), vec![Row::Repo(0), Row::Repo(3)]);
         assert_eq!(a.sel, 1);
         a.handle_key(ch('i'));
-        assert_eq!(a.visible(), vec![3]);
+        assert_eq!(a.visible(), vec![Row::Repo(3)]);
         assert_eq!(a.sel, 0);
         a.handle_key(key(KeyCode::Esc));
         assert!(a.filter.is_none());
@@ -1931,5 +2330,636 @@ mod tests {
             &a.popup,
             Some(Popup::PacnewList { diff: None, .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod foreign_tests {
+    use super::*;
+    use crate::review::ReviewState;
+    use crate::run_state::{ForeignStage, StageProg};
+    use crate::summary::ItemKind;
+    use crate::theme::{Theme, ThemeChoice};
+    use nichy_alpm::PkgInfo;
+    use nichy_core::aur::{AurInfo, BuildSet, ReviewItem, ReviewKind};
+    use nichy_core::foreign::ForeignLists;
+    use nichy_core::post::{AurLine, FlatpakLine, FlatpakUpdate, ForeignUpdate};
+    use nichy_core::runner::StageLine;
+    use std::collections::BTreeMap;
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+    fn ch(c: char) -> KeyEvent {
+        key(KeyCode::Char(c))
+    }
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn upd(name: &str) -> Update {
+        Update {
+            name: name.into(),
+            old: "1".into(),
+            new: "2".into(),
+            repo: "core".into(),
+            download_size: 10,
+            info: PkgInfo {
+                name: name.into(),
+                version: "2".into(),
+                desc: String::new(),
+                url: None,
+                explicit: true,
+                required_by: vec![],
+                optional_for: vec![],
+                installed_size: 1,
+                is_kernel: false,
+            },
+            held: false,
+        }
+    }
+    fn fu(name: &str) -> ForeignUpdate {
+        ForeignUpdate {
+            name: name.into(),
+            old: "1".into(),
+            new: "2".into(),
+        }
+    }
+    fn fp(app: &str) -> FlatpakUpdate {
+        FlatpakUpdate {
+            app: app.into(),
+            branch: "stable".into(),
+            origin: "flathub".into(),
+            old: "1".into(),
+            new: "2".into(),
+            installation: "system".into(),
+        }
+    }
+    fn info(name: &str) -> AurInfo {
+        AurInfo {
+            name: name.into(),
+            base: name.into(),
+            version: "2-1".into(),
+            desc: None,
+            url: None,
+            depends: vec![],
+            make_depends: vec![],
+            check_depends: vec![],
+            maintainer: None,
+            last_modified: 0,
+        }
+    }
+    fn ritem(base: &str) -> ReviewItem {
+        ReviewItem {
+            base: base.into(),
+            commit: format!("c-{base}"),
+            kind: ReviewKind::Full,
+            files: vec![
+                ("PKGBUILD".into(), "pkgname=x".into()),
+                ("x.install".into(), "post_install() { :; }".into()),
+            ],
+            warning: None,
+        }
+    }
+
+    fn app(holds: Holds, repo: &[&str], aur: &[&str], flatpak: &[&str]) -> App {
+        let theme = Theme::detect(ThemeChoice::Dark, &|_| None);
+        let mut a = App::new(theme, holds);
+        a.set_updates(repo.iter().map(|n| upd(n)).collect());
+        a.set_foreign(ForeignLists {
+            aur: Some(Ok(aur.iter().map(|n| fu(n)).collect())),
+            flatpak: Some(Ok(flatpak.iter().map(|n| fp(n)).collect())),
+        });
+        a
+    }
+    fn plain(repo: &[&str], aur: &[&str], flatpak: &[&str]) -> App {
+        app(Holds::default(), repo, aur, flatpak)
+    }
+    fn aur_picked(a: &App) -> Vec<bool> {
+        a.aur
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(_, p)| *p)
+            .collect()
+    }
+    fn flatpak_picked(a: &App) -> Vec<bool> {
+        a.flatpak
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(_, p)| *p)
+            .collect()
+    }
+    fn review(a: &App) -> &ReviewState {
+        let Screen::Review(r) = &a.screen else {
+            panic!("not on the review screen")
+        };
+        r
+    }
+    fn select_pkg(a: &mut App, name: &str) {
+        let Screen::Review(r) = &mut a.screen else {
+            panic!()
+        };
+        r.sel = r.items.iter().position(|e| e.info.name == name).unwrap();
+    }
+    fn entry<'a>(a: &'a App, name: &str) -> &'a crate::review::ReviewEntry {
+        review(a)
+            .items
+            .iter()
+            .find(|e| e.info.name == name)
+            .unwrap()
+    }
+    fn run(a: &App) -> &RunState {
+        let Screen::Running(rs) = &a.screen else {
+            panic!("not running")
+        };
+        rs
+    }
+    fn to_review(a: &mut App) -> Effect {
+        a.handle_key(ch('u'));
+        a.handle_key(key(KeyCode::Enter))
+    }
+
+    #[test]
+    fn sections_and_picking() {
+        let mut a = plain(&["r1"], &["aa", "ab"], &["org.x.App"]);
+        assert_eq!(
+            a.visible(),
+            vec![
+                Row::Repo(0),
+                Row::AurHeader,
+                Row::Aur(0),
+                Row::Aur(1),
+                Row::FlatpakHeader,
+                Row::Flatpak(0),
+            ]
+        );
+        assert_eq!(aur_picked(&a), vec![true, true]);
+        assert_eq!(flatpak_picked(&a), vec![true]);
+        // Down skips the header.
+        a.handle_key(ch('j'));
+        assert_eq!(a.selected_row(), Some(Row::Aur(0)));
+        assert_eq!(a.selected(), None);
+        a.handle_key(ch(' '));
+        assert_eq!(aur_picked(&a), vec![false, true]);
+        a.handle_key(ch(' '));
+        assert_eq!(aur_picked(&a), vec![true, true]);
+        a.handle_key(ch('j'));
+        a.handle_key(ch('j'));
+        assert_eq!(a.selected_row(), Some(Row::Flatpak(0)));
+        a.handle_key(ch(' '));
+        assert_eq!(flatpak_picked(&a), vec![false]);
+        // Up skips the flatpak header back to the last AUR row.
+        a.handle_key(ch('k'));
+        assert_eq!(a.selected_row(), Some(Row::Aur(1)));
+        a.handle_key(ch('G'));
+        assert_eq!(a.selected_row(), Some(Row::Flatpak(0)));
+        a.handle_key(ch('g'));
+        assert_eq!(a.selected_row(), Some(Row::Repo(0)));
+        assert_eq!(a.selected(), Some(0));
+        // Space on a repo row picks nothing: repo packages aren't pickable.
+        a.handle_key(ch(' '));
+        assert_eq!(aur_picked(&a), vec![true, true]);
+
+        // No repo updates: the first selectable row is past the header, and Up can't
+        // land on it.
+        let mut b = plain(&[], &["aa"], &[]);
+        assert_eq!(b.visible(), vec![Row::AurHeader, Row::Aur(0)]);
+        assert_eq!(b.selected_row(), Some(Row::Aur(0)));
+        b.handle_key(ch('k'));
+        b.handle_key(key(KeyCode::PageUp));
+        assert_eq!(b.selected_row(), Some(Row::Aur(0)));
+
+        // A failed check keeps its header (it carries the error); an empty list has none.
+        let theme = Theme::detect(ThemeChoice::Dark, &|_| None);
+        let mut c = App::new(theme, Holds::default());
+        c.set_updates(vec![upd("r1")]);
+        c.set_foreign(ForeignLists {
+            aur: Some(Err("boom".into())),
+            flatpak: Some(Ok(vec![])),
+        });
+        assert_eq!(c.visible(), vec![Row::Repo(0), Row::AurHeader]);
+        c.handle_key(ch('G'));
+        assert_eq!(c.selected_row(), Some(Row::Repo(0)));
+
+        // The filter covers every section; a section with no match loses its header.
+        let mut d = plain(&["alpha"], &["alpine-aur", "zed"], &["org.alps.App"]);
+        d.handle_key(ch('/'));
+        for c in "alp".chars() {
+            d.handle_key(ch(c));
+        }
+        d.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            d.visible(),
+            vec![
+                Row::Repo(0),
+                Row::AurHeader,
+                Row::Aur(0),
+                Row::FlatpakHeader,
+                Row::Flatpak(0),
+            ]
+        );
+    }
+
+    #[test]
+    fn held_aur_unpicked() {
+        let mut holds = Holds::default();
+        holds.toggle("ab");
+        let mut a = app(holds, &["r1"], &["aa", "ab"], &[]);
+        assert_eq!(aur_picked(&a), vec![true, false]);
+        // Space can't pick a held package.
+        a.handle_key(ch('G'));
+        assert_eq!(a.selected_row(), Some(Row::Aur(1)));
+        a.handle_key(ch(' '));
+        assert_eq!(aur_picked(&a), vec![true, false]);
+        // `h` holds and unpicks, saved like repo holds.
+        a.handle_key(ch('k'));
+        assert_eq!(a.selected_row(), Some(Row::Aur(0)));
+        assert_eq!(a.handle_key(ch('h')), Effect::SaveHolds);
+        assert!(a.holds.held.contains("aa"));
+        assert_eq!(aur_picked(&a), vec![false, false]);
+        // Unholding saves too; it stays unpicked until picked.
+        assert_eq!(a.handle_key(ch('h')), Effect::SaveHolds);
+        assert!(!a.holds.held.contains("aa"));
+        assert_eq!(aur_picked(&a), vec![false, false]);
+        a.handle_key(ch(' '));
+        assert_eq!(aur_picked(&a), vec![true, false]);
+        // Held AUR names never reach the review.
+        assert_eq!(to_review(&mut a), Effect::PrepareReview(s(&["aa"])));
+    }
+
+    #[test]
+    fn confirm_with_aur_goes_to_review() {
+        let mut a = plain(&["r1", "r2"], &["aa", "ab"], &["org.x.App", "org.y.App"]);
+        a.handle_key(ch('j'));
+        a.handle_key(ch('j'));
+        a.handle_key(ch('j'));
+        a.handle_key(ch(' ')); // unpick ab
+        a.handle_key(ch('u'));
+        assert!(matches!(a.popup, Some(Popup::ConfirmUpdate)));
+        assert_eq!(
+            a.confirm_text(),
+            "Update 2 repo packages, 1 AUR, 2 flatpak?"
+        );
+        assert_eq!(
+            a.handle_key(key(KeyCode::Enter)),
+            Effect::PrepareReview(s(&["aa"]))
+        );
+        assert!(a.popup.is_none());
+        assert!(!review(&a).ready);
+        // Esc goes back to the list with the picks kept.
+        a.handle_key(key(KeyCode::Esc));
+        assert!(matches!(a.screen, Screen::Updates));
+        assert_eq!(aur_picked(&a), vec![true, false]);
+
+        // No AUR picked: straight to the upgrade, flatpak refs included.
+        let mut b = plain(&["r1"], &["aa"], &["org.x.App"]);
+        b.handle_key(ch('j'));
+        b.handle_key(ch(' '));
+        b.handle_key(ch('u'));
+        assert_eq!(b.confirm_text(), "Update 1 repo packages, 1 flatpak?");
+        assert_eq!(
+            b.handle_key(key(KeyCode::Enter)),
+            Effect::StartUpgrade {
+                ignore: vec![],
+                aur: vec![],
+                flatpak: s(&["org.x.App//stable"]),
+            }
+        );
+        let rs = run(&b);
+        assert!(rs.repo);
+        assert!(rs.aur.is_none());
+        assert_eq!(rs.flatpak.as_ref().map(|p| p.total), Some(1));
+
+        // Nothing to do anywhere: the confirm opens but Enter does nothing.
+        let mut c = plain(&[], &["aa"], &[]);
+        c.handle_key(ch(' '));
+        c.handle_key(ch('u'));
+        assert!(matches!(c.popup, Some(Popup::ConfirmUpdate)));
+        assert_eq!(c.handle_key(key(KeyCode::Enter)), Effect::None);
+        assert!(matches!(c.popup, Some(Popup::ConfirmUpdate)));
+        assert!(matches!(c.screen, Screen::Updates));
+    }
+
+    #[test]
+    fn enter_needs_every_decision() {
+        let mut a = plain(&[], &["aa", "ab"], &[]);
+        to_review(&mut a);
+        // Before the build set arrives there is nothing to decide, and nothing starts.
+        assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::None);
+        a.set_build_set(BuildSet {
+            targets: vec![info("aa"), info("ab")],
+            new_deps: vec![],
+            needed_by: BTreeMap::new(),
+            missing: vec![],
+        });
+        assert!(review(&a).ready);
+        a.set_review_item("aa", Ok(ritem("aa")));
+        select_pkg(&mut a, "aa");
+        a.handle_key(ch('a'));
+        assert_eq!(entry(&a, "aa").decision, Some(true));
+        assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::None);
+        assert!(matches!(a.screen, Screen::Review(_)));
+        // Material still loading: can't be approved.
+        select_pkg(&mut a, "ab");
+        a.handle_key(ch('a'));
+        assert_eq!(entry(&a, "ab").decision, None);
+        // A fetch error: can only be dropped.
+        a.set_review_item("ab", Err("network down".into()));
+        a.handle_key(ch('a'));
+        assert_eq!(entry(&a, "ab").decision, None);
+        a.handle_key(ch('x'));
+        assert_eq!(entry(&a, "ab").decision, Some(false));
+        assert_eq!(
+            a.handle_key(key(KeyCode::Enter)),
+            Effect::StartUpgrade {
+                ignore: vec![],
+                aur: s(&["aa"]),
+                flatpak: vec![],
+            }
+        );
+        assert_eq!(a.aur_pins, vec![("aa".to_string(), "c-aa".to_string())]);
+
+        // Everything dropped and nothing else to do: Enter does nothing.
+        let mut b = plain(&[], &["aa"], &[]);
+        to_review(&mut b);
+        b.set_build_set(BuildSet {
+            targets: vec![info("aa")],
+            new_deps: vec![],
+            needed_by: BTreeMap::new(),
+            missing: vec![],
+        });
+        b.handle_key(ch('x'));
+        assert_eq!(b.handle_key(key(KeyCode::Enter)), Effect::None);
+        assert!(matches!(b.screen, Screen::Review(_)));
+    }
+
+    #[test]
+    fn review_keys_move_and_scroll() {
+        let mut a = plain(&[], &["aa", "ab"], &[]);
+        to_review(&mut a);
+        a.set_build_set(BuildSet {
+            targets: vec![info("aa"), info("ab")],
+            new_deps: vec![],
+            needed_by: BTreeMap::new(),
+            missing: vec![],
+        });
+        a.set_review_item("aa", Ok(ritem("aa")));
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(review(&a).file_idx, 1);
+        a.handle_key(key(KeyCode::Tab));
+        assert_eq!(review(&a).file_idx, 0);
+        a.handle_key(key(KeyCode::Left));
+        assert_eq!(review(&a).file_idx, 1);
+        a.handle_key(ch('j'));
+        a.handle_key(key(KeyCode::PageDown));
+        assert_eq!(review(&a).scroll, 11);
+        a.handle_key(ch('k'));
+        assert_eq!(review(&a).scroll, 10);
+        // Another package starts at its first file, at the top.
+        a.handle_key(key(KeyCode::Down));
+        assert_eq!(review(&a).sel, 1);
+        assert_eq!((review(&a).file_idx, review(&a).scroll), (0, 0));
+        a.handle_key(key(KeyCode::Down));
+        assert_eq!(review(&a).sel, 1);
+    }
+
+    #[test]
+    fn dropping_a_dependency_drops_its_dependents() {
+        let mut a = plain(&[], &["app1", "app2"], &[]);
+        to_review(&mut a);
+        // app1 -> libA -> libB; app2 stands alone.
+        let mut needed_by = BTreeMap::new();
+        needed_by.insert("libA".to_string(), s(&["app1"]));
+        needed_by.insert("libB".to_string(), s(&["libA"]));
+        a.set_build_set(BuildSet {
+            targets: vec![info("app1"), info("app2")],
+            new_deps: vec![info("libA"), info("libB")],
+            needed_by,
+            missing: vec![],
+        });
+        assert!(entry(&a, "libA").is_dep);
+        assert_eq!(entry(&a, "libA").needed_by, s(&["app1"]));
+        assert!(!entry(&a, "app1").is_dep);
+        for n in ["app1", "app2", "libA", "libB"] {
+            a.set_review_item(n, Ok(ritem(n)));
+        }
+        select_pkg(&mut a, "libB");
+        a.handle_key(ch('x'));
+        assert_eq!(entry(&a, "libB").decision, Some(false));
+        assert_eq!(entry(&a, "libB").reason, None);
+        assert_eq!(entry(&a, "libA").decision, Some(false));
+        assert_eq!(entry(&a, "libA").reason.as_deref(), Some("needs libB"));
+        assert_eq!(entry(&a, "app1").decision, Some(false));
+        assert_eq!(entry(&a, "app1").reason.as_deref(), Some("needs libA"));
+        assert_eq!(entry(&a, "app2").decision, None);
+        // A dependent of a dropped dependency can't be approved on its own.
+        select_pkg(&mut a, "app1");
+        a.handle_key(ch('a'));
+        assert_eq!(entry(&a, "app1").decision, Some(false));
+        // Re-approving the dependency approves nothing else.
+        select_pkg(&mut a, "libB");
+        a.handle_key(ch('a'));
+        assert_eq!(entry(&a, "libB").decision, Some(true));
+        assert_eq!(entry(&a, "libA").decision, Some(false));
+        assert_eq!(entry(&a, "app1").decision, Some(false));
+        // Approve all leaves the dropped ones dropped.
+        a.handle_key(ch('A'));
+        assert_eq!(entry(&a, "app2").decision, Some(true));
+        assert_eq!(entry(&a, "libA").decision, Some(false));
+        // Once libA is approved again, app1 can be.
+        select_pkg(&mut a, "libA");
+        a.handle_key(ch('a'));
+        select_pkg(&mut a, "app1");
+        a.handle_key(ch('a'));
+        assert_eq!(entry(&a, "app1").decision, Some(true));
+        assert_eq!(entry(&a, "app1").reason, None);
+    }
+
+    #[test]
+    fn approved_set_reaches_start_upgrade() {
+        let mut holds = Holds::default();
+        holds.toggle("r2");
+        let mut a = app(
+            holds,
+            &["r1", "r2"],
+            &["aa", "gone"],
+            &["org.x.App", "org.y.App"],
+        );
+        a.handle_key(ch('G'));
+        a.handle_key(ch(' ')); // unpick org.y.App
+        to_review(&mut a);
+        let mut needed_by = BTreeMap::new();
+        needed_by.insert("libx".to_string(), s(&["aa"]));
+        a.set_build_set(BuildSet {
+            targets: vec![info("aa")],
+            new_deps: vec![info("libx")],
+            needed_by,
+            missing: s(&["gone"]),
+        });
+        // A picked package the AUR no longer has: listed, already dropped.
+        let g = entry(&a, "gone");
+        assert_eq!(g.decision, Some(false));
+        assert_eq!(g.reason.as_deref(), Some("no longer on the AUR"));
+        // Approve all only takes loaded material.
+        a.set_review_item("aa", Ok(ritem("aa")));
+        a.handle_key(ch('A'));
+        assert_eq!(entry(&a, "aa").decision, Some(true));
+        assert_eq!(entry(&a, "libx").decision, None);
+        a.set_review_item("libx", Ok(ritem("libx")));
+        a.handle_key(ch('A'));
+        assert_eq!(
+            a.handle_key(key(KeyCode::Enter)),
+            Effect::StartUpgrade {
+                ignore: s(&["r2"]),
+                aur: s(&["aa", "libx"]),
+                flatpak: s(&["org.x.App//stable"]),
+            }
+        );
+        assert_eq!(
+            a.aur_pins,
+            vec![
+                ("aa".to_string(), "c-aa".to_string()),
+                ("libx".to_string(), "c-libx".to_string())
+            ]
+        );
+        let rs = run(&a);
+        assert!(rs.repo);
+        assert_eq!(rs.aur.as_ref().map(|p| p.total), Some(2));
+        assert_eq!(rs.flatpak.as_ref().map(|p| p.total), Some(1));
+    }
+
+    #[test]
+    fn stage_lines_drive_progress() {
+        let mut a = plain(&["r1"], &[], &[]);
+        a.screen = Screen::Running(RunState::for_run(
+            true,
+            &s(&["aa", "ab"]),
+            &s(&["org.x.App//stable"]),
+        ));
+        // The repo stage finishing doesn't end the run while foreign stages remain.
+        let fin = Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![],
+        };
+        assert_eq!(a.on_event(fin), Effect::None);
+        assert_eq!(run(&a).pending_foreign(), Some(ForeignStage::Aur));
+        a.begin_foreign_stage(ForeignStage::Aur);
+        assert_eq!(run(&a).foreign_stage, Some(ForeignStage::Aur));
+        let aur = |l: AurLine| StageLine::Aur(l, "line".into());
+        a.on_stage_line(aur(AurLine::Building("aa".into())));
+        assert_eq!(run(&a).aur.as_ref().unwrap().current.as_deref(), Some("aa"));
+        a.on_stage_line(aur(AurLine::Built("aa".into())));
+        a.on_stage_line(aur(AurLine::Building("ab".into())));
+        a.on_stage_line(aur(AurLine::Built("ab".into())));
+        a.on_stage_line(aur(AurLine::Installing("ab".into())));
+        assert_eq!(
+            a.on_stage_line(StageLine::Done {
+                ok: true,
+                code: Some(0)
+            }),
+            Effect::None
+        );
+        let p: &StageProg = run(&a).aur.as_ref().unwrap();
+        assert_eq!(p.done, s(&["aa", "ab"]));
+        assert_eq!((p.ok, p.current.clone()), (Some(true), None));
+        assert_eq!(run(&a).pending_foreign(), Some(ForeignStage::Flatpak));
+        assert_eq!(run(&a).log.back().map(String::as_str), Some("line"));
+
+        a.on_stage_line(StageLine::Flatpak(
+            FlatpakLine::Updating("org.x.App".into()),
+            "Updating org.x.App".into(),
+        ));
+        assert_eq!(run(&a).foreign_stage, Some(ForeignStage::Flatpak));
+        assert_eq!(ForeignStage::Aur.step(), (5, "building AUR packages"));
+        assert_eq!(ForeignStage::Flatpak.step(), (6, "updating flatpaks"));
+        let e = a.on_stage_line(StageLine::Done {
+            ok: true,
+            code: Some(0),
+        });
+        assert_eq!(
+            e,
+            Effect::Many(vec![Effect::RecordSuccess, Effect::PostScan])
+        );
+        let Screen::Done(d) = &a.screen else { panic!() };
+        assert!(d.ok);
+        assert_eq!(d.aur_failed, None);
+        assert_eq!(d.flatpak.as_ref().unwrap().done, s(&["org.x.App"]));
+        assert!(!d.post.items.iter().any(|(k, _)| *k == ItemKind::RunParu));
+
+        // No repo stage: the run starts at the foreign stage, and a repo outcome
+        // isn't recorded.
+        let mut b = plain(&[], &[], &["org.x.App"]);
+        b.screen = Screen::Running(RunState::for_run(false, &[], &s(&["org.x.App//stable"])));
+        assert_eq!(run(&b).foreign_stage, Some(ForeignStage::Flatpak));
+        // A stop request can't cancel a helper that isn't running.
+        b.handle_key(ch('q'));
+        assert!(matches!(b.popup, Some(Popup::CantStop)));
+        b.popup = None;
+        assert_eq!(
+            b.on_stage_line(StageLine::Done {
+                ok: false,
+                code: Some(1)
+            }),
+            Effect::PostScan
+        );
+        let Screen::Done(d) = &b.screen else { panic!() };
+        assert_eq!(d.flatpak.as_ref().unwrap().ok, Some(false));
+
+        // A failed repo stage ends the run at once.
+        let mut c = plain(&["r1"], &[], &[]);
+        c.screen = Screen::Running(RunState::for_run(true, &s(&["aa"]), &[]));
+        c.on_event(Event::Finished {
+            ok: false,
+            error: Some("boom".into()),
+            upgraded: vec![],
+        });
+        let Screen::Done(d) = &c.screen else { panic!() };
+        assert!(!d.ok);
+        assert_eq!(d.aur_failed, None);
+    }
+
+    #[test]
+    fn aur_failure_offers_terminal_handoff() {
+        let mut a = plain(&[], &[], &[]);
+        a.screen = Screen::Running(RunState::for_run(false, &s(&["aa", "ab"]), &[]));
+        let aur = |l: AurLine| StageLine::Aur(l, "x".into());
+        a.on_stage_line(aur(AurLine::Building("aa".into())));
+        a.on_stage_line(aur(AurLine::Built("aa".into())));
+        a.on_stage_line(aur(AurLine::Building("ab".into())));
+        assert_eq!(
+            a.on_stage_line(StageLine::Done {
+                ok: false,
+                code: Some(1)
+            }),
+            Effect::PostScan
+        );
+        let Screen::Done(d) = &a.screen else { panic!() };
+        assert_eq!(d.aur_failed, Some(s(&["ab"])));
+        assert_eq!(d.post.items[0].0, ItemKind::RunParu);
+        assert_eq!(d.post.run_paru, Some(s(&["ab"])));
+        assert_eq!(
+            a.handle_key(key(KeyCode::Enter)),
+            Effect::RunParuInteractive(s(&["ab"]))
+        );
+
+        // Refused before it started (a package changed after review): reported, no hand-off.
+        let mut b = plain(&[], &[], &[]);
+        b.screen = Screen::Running(RunState::for_run(false, &s(&["aa"]), &[]));
+        let msg = "aa changed on the AUR after you reviewed it. Review it again before building.";
+        assert_eq!(
+            b.foreign_stage_failed(ForeignStage::Aur, msg.into()),
+            Effect::PostScan
+        );
+        let Screen::Done(d) = &b.screen else { panic!() };
+        assert_eq!(d.aur_failed, None);
+        assert_eq!(d.aur.as_ref().unwrap().error.as_deref(), Some(msg));
+        assert!(d.post.items.is_empty());
     }
 }

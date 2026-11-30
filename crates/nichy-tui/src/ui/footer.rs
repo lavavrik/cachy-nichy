@@ -87,6 +87,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ]
         }
         Screen::Done(_) => vec![("l", "log"), ("q", "quit")],
+        Screen::Review(_) => vec![],
     }
 }
 

@@ -176,6 +176,7 @@ fn done_screen_kernel_message() {
         kernel_updated: true,
         log_tail: vec!["all good".into()],
         post: Default::default(),
+        ..Default::default()
     });
     let t = text(&a, 100, 24);
     assert!(t.contains("✓ System updated: 1 packages"), "{t}");

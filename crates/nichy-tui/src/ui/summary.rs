@@ -29,6 +29,10 @@ fn first_three(names: &[String]) -> String {
 fn item_text(post: &PostState, kind: ItemKind) -> String {
     let facts = post.facts.as_ref();
     match kind {
+        ItemKind::RunParu => format!(
+            "▶ Run paru in the terminal to finish {}",
+            display_safe(&post.run_paru.as_deref().unwrap_or_default().join(" "))
+        ),
         ItemKind::Reboot => "⟳ Reboot to start the new kernel".into(),
         ItemKind::Services => {
             let all = post.services.as_deref().unwrap_or_default();

@@ -54,6 +54,8 @@ pub fn draw_at(f: &mut Frame, app: &App, now: SystemTime, inst: Instant, tick: u
             centered_msg(f, app, body, &msg, Some(Token::Err), tick);
         }
         Screen::Updates => updates::draw(f, app, body),
+        // Drawn in Task 7's review view.
+        Screen::Review(_) => {}
         Screen::Running(rs) => running::draw(f, app, rs, body, inst, tick),
         Screen::Done(d) => done::draw(f, app, d, body),
     }

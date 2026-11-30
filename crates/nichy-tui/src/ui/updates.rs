@@ -1,7 +1,7 @@
 //! The updates list and the detail pane beside or below it.
 
 use super::{WIDE_WIDTH, detail, pane};
-use crate::app::App;
+use crate::app::{App, Row};
 use crate::format;
 use crate::theme::Token;
 use ratatui::Frame;
@@ -72,7 +72,11 @@ fn draw_rows(f: &mut Frame, app: &App, area: Rect) {
     let vis = app.visible();
     let mut lines: Vec<Line> = Vec::with_capacity(vis.len() + 4);
     let (mut sel_start, mut sel_end) = (0usize, 0usize);
-    for (pos, &i) in vis.iter().enumerate() {
+    for (pos, row) in vis.iter().enumerate() {
+        // AUR and flatpak rows are drawn in Task 7.
+        let Row::Repo(i) = *row else {
+            continue;
+        };
         let u = &app.updates[i];
         let marker = if u.held {
             "⏸"

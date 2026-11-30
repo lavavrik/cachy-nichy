@@ -3,6 +3,7 @@
 pub mod app;
 pub mod format;
 pub mod progress;
+pub mod review;
 pub mod run_state;
 pub mod split;
 pub mod summary;

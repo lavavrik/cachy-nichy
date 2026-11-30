@@ -852,8 +852,11 @@ impl Tui {
                     self.send(req).await;
                     Effect::None
                 }
-                Effect::StartUpgrade { ignore } => self.start_upgrade(ignore).await?,
+                // The AUR and flatpak stages are wired in Task 8.
+                Effect::StartUpgrade { ignore, .. } => self.start_upgrade(ignore).await?,
                 Effect::RunFallback => self.run_fallback().await?,
+                // Wired in Task 8.
+                Effect::PrepareReview(_) | Effect::RunParuInteractive(_) => Effect::None,
                 Effect::RecordSuccess => {
                     let today = chrono::Local::now().date_naive();
                     if let Screen::Done(done) = &mut self.app.screen {
