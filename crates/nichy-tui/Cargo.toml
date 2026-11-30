@@ -1,0 +1,17 @@
+[package]
+name = "nichy-tui"
+description = "TUI state and widgets for cachy-nichy"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+ratatui.workspace = true
+crossterm.workspace = true
+serde.workspace = true
+chrono.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+nichy-proto = { path = "../nichy-proto" }
+nichy-alpm = { path = "../nichy-alpm" }
+nichy-core = { path = "../nichy-core" }

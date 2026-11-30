@@ -1,0 +1,9 @@
+//! cachy-nichy TUI: theme, widgets and the pure `App` state machine.
+
+pub mod app;
+pub mod format;
+pub mod progress;
+pub mod run_state;
+pub mod split;
+pub mod theme;
+pub mod widgets;
