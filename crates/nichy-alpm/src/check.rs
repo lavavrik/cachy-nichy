@@ -21,6 +21,9 @@ pub struct Update {
 }
 
 /// checkupdates-style: sync all repos into `tmp/db` (never the real DBPath) as a normal user.
+///
+/// The caller must keep `tmp` alive: after a timeout the background sync thread may still be
+/// using it.
 pub fn sync_temp(conf: &Path, tmp: &Path, timeout: Duration) -> Result<PathBuf> {
     let (_, pconf) = open(&ConfPaths { conf: conf.to_path_buf(), dbpath_override: None })?;
     let real = PathBuf::from(&pconf.db_path);
@@ -28,7 +31,7 @@ pub fn sync_temp(conf: &Path, tmp: &Path, timeout: Duration) -> Result<PathBuf> 
     let sync = db.join("sync");
     std::fs::create_dir_all(&sync).with_context(|| format!("creating {}", sync.display()))?;
     let local = db.join("local");
-    if !local.exists() {
+    if std::fs::symlink_metadata(&local).is_err() {
         std::os::unix::fs::symlink(real.join("local"), &local).context("linking local db")?;
     }
     // Do not seed from the real sync dir: a copied .db without a matching .sig makes
@@ -40,7 +43,7 @@ pub fn sync_temp(conf: &Path, tmp: &Path, timeout: Duration) -> Result<PathBuf> 
         let r = (|| -> Result<()> {
             let (mut alpm, _) = open(&ConfPaths { conf, dbpath_override: Some(dbp) })?;
             // Unprivileged: libalpm cannot drop to DownloadUser, so disable the sandbox.
-            alpm.set_sandbox_user(None::<String>).ok();
+            alpm.set_sandbox_user(None::<String>).context("disabling sandbox user")?;
             alpm.set_disable_sandbox_filesystem(true);
             alpm.set_disable_sandbox_syscalls(true);
             let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -53,7 +56,11 @@ pub fn sync_temp(conf: &Path, tmp: &Path, timeout: Duration) -> Result<PathBuf> 
             let res = alpm.syncdbs_mut().update(false);
             res.map_err(|e| {
                 let detail = log.lock().unwrap().join("; ");
-                anyhow!("syncing databases: {e} ({})", detail)
+                if detail.is_empty() {
+                    anyhow!("syncing databases: {e}")
+                } else {
+                    anyhow!("syncing databases: {e} ({detail})")
+                }
             })?;
             Ok(())
         })();
