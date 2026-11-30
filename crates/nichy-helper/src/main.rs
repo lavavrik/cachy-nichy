@@ -1,6 +1,6 @@
-//! cachy-nichy-helper: runs the full system upgrade (or installs kernel-modules-hook)
-//! through libalpm as root, and the post-update operations (service restarts, cache
-//! cleanup, .pacnew files).
+//! cachy-nichy-helper: runs the full system upgrade (or installs kernel-modules-hook, or
+//! removes packages) through libalpm as root, and the post-update operations (service
+//! restarts, cache cleanup, .pacnew files, install reasons).
 //!
 //! Protocol: JSON lines (nichy-proto). Events go to stdout, requests come from stdin.
 //! The alpm handle lives on the main thread; a reader thread forwards requests over a
@@ -329,7 +329,9 @@ fn first_request(out: &Out, rx: &Receiver<Msg>) -> Option<Request> {
                 | Request::RestartServices { .. }
                 | Request::CleanCache { .. }
                 | Request::Pacnew { .. }
-                | Request::RestoreConfig { .. }),
+                | Request::RestoreConfig { .. }
+                | Request::RemovePackages { .. }
+                | Request::SetReason { .. }),
             )) => return Some(r),
             Ok(Msg::Req(other)) => out.log(
                 LogLevel::Warning,
@@ -368,7 +370,12 @@ fn run(conf: &std::path::Path, out: &Arc<Out>, shared: &Arc<Shared>, rx: Receive
             }
             Ok(done)
         }
-        other => post_op(other, out, shared, &rx).map(|()| vec![]),
+        Request::RemovePackages { names } => {
+            txn::run_transaction(conf, txn::Kind::Remove { names }, out, shared, &rx)?;
+            shared.set_phase(Phase::Done);
+            Ok(vec![])
+        }
+        other => post_op(conf, other, out, shared, &rx).map(|()| vec![]),
     }));
     shared.set_phase(Phase::Done);
     let (ok, error, upgraded) = match res {
@@ -414,7 +421,13 @@ fn post_install_enable(out: &Out) {
 /// Runs a post-update operation. ScanServices only reads, so Cancel and signals stop it
 /// (phase Scanning). The others change the system and can't be interrupted halfway, so
 /// they run in phase Operating, where stop requests are refused.
-fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Result<(), String> {
+fn post_op(
+    conf: &std::path::Path,
+    req: Request,
+    out: &Out,
+    shared: &Shared,
+    rx: &Receiver<Msg>,
+) -> Result<(), String> {
     let sys = ops::RealSys;
     let emit = |e: Event| out.send(&e);
     if let Request::ScanServices = req {
@@ -460,6 +473,14 @@ fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Resu
         }
         Request::RestoreConfig { original } => {
             ops::restore(std::path::Path::new(ops::BACKUP_ROOT), &original)
+        }
+        Request::SetReason { names, explicit } => {
+            let (mut alpm, _) = nichy_alpm::open(&nichy_alpm::ConfPaths {
+                conf: conf.to_path_buf(),
+                dbpath_override: None,
+            })
+            .map_err(|e| format!("{e:#}"))?;
+            ops::set_reason(&mut alpm, &names, explicit, &emit)
         }
         other => Err(format!("Unexpected request: {other:?}")),
     }

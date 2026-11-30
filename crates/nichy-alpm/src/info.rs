@@ -135,6 +135,20 @@ pub fn file_owner(alpm: &Alpm, path: &str) -> Option<String> {
         .map(|p| p.name().to_string())
 }
 
+pub const SYSTEMD_DIR: &str = "/etc/systemd/system";
+
+/// The package owning the enabled `display-manager.service` (under `/etc/systemd/system`).
+pub fn display_manager_package(alpm: &Alpm) -> Option<String> {
+    display_manager_package_in(alpm, std::path::Path::new(SYSTEMD_DIR))
+}
+
+/// As [`display_manager_package`], with the systemd unit dir given.
+pub fn display_manager_package_in(alpm: &Alpm, systemd_dir: &std::path::Path) -> Option<String> {
+    let link = std::fs::read_link(systemd_dir.join("display-manager.service")).ok()?;
+    let unit = link.file_name()?.to_str()?;
+    file_owner(alpm, &format!("usr/lib/systemd/system/{unit}"))
+}
+
 pub fn is_installed(alpm: &Alpm, name: &str) -> bool {
     alpm.localdb().pkg(name).is_ok()
 }

@@ -153,7 +153,7 @@ fn upgrades_and_streams_events() {
         Event::Plan { .. } => Some(Request::Proceed),
         _ => None,
     });
-    assert!(matches!(&evs[0], Event::Hello { proto: 3, .. }));
+    assert!(matches!(&evs[0], Event::Hello { proto: 4, .. }));
     let plan = plan(&evs).unwrap();
     assert_eq!(
         plan,
@@ -1040,4 +1040,258 @@ fn install_uses_the_synced_dbs_without_syncing() {
     assert!(ok, "{error:?} {evs:#?}");
     assert!(s.dbpath.join("local/kernel-modules-hook-1-1").exists());
     assert!(!s.dbpath.join("db.lck").exists());
+}
+
+/// Asks to remove `names`, accepts the plan.
+fn remove(names: &[&str]) -> impl FnMut(&Event) -> Option<Request> {
+    let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+    move |e| match e {
+        Event::Hello { .. } => Some(Request::RemovePackages {
+            names: names.clone(),
+        }),
+        Event::Plan { .. } => Some(Request::Proceed),
+        _ => None,
+    }
+}
+
+/// The Plan's (install, remove) lists, remove sorted.
+fn remove_plan(evs: &[Event]) -> Option<(Vec<Planned>, Vec<String>)> {
+    evs.iter().find_map(|e| {
+        if let Event::Plan {
+            install, remove, ..
+        } = e
+        {
+            let mut r = remove.clone();
+            r.sort();
+            Some((install.clone(), r))
+        } else {
+            None
+        }
+    })
+}
+
+fn installed(s: &FakeSystem, dir: &str) -> bool {
+    s.dbpath.join("local").join(dir).exists()
+}
+
+/// Whether the local db records `dir` (name-version) as installed as a dependency.
+fn is_dep(s: &FakeSystem, dir: &str) -> bool {
+    let desc = std::fs::read_to_string(s.dbpath.join("local").join(dir).join("desc")).unwrap();
+    desc.contains("%REASON%\n1\n")
+}
+
+#[test]
+fn remove_orphan_and_cascade_after_plan() {
+    let s = FakeSystem::new();
+    // leftover is an orphan; libdeep goes with it; libshared stays (app needs it).
+    s.install_local(
+        &FakePkg::new("leftover", "1.0-1")
+            .as_dep()
+            .dep("libdeep")
+            .dep("libshared")
+            .file("usr/share/leftover/README", b"x"),
+    );
+    s.install_local(
+        &FakePkg::new("libdeep", "1.0-1")
+            .as_dep()
+            .file("usr/share/libdeep/README", b"x"),
+    );
+    s.install_local(&FakePkg::new("libshared", "1.0-1").as_dep());
+    s.install_local(&FakePkg::new("app", "1.0-1").dep("libshared"));
+    let evs = drive(&s.conf, remove(&["leftover"]));
+    let (install, removed) = remove_plan(&evs).expect("a Plan before removing");
+    assert!(install.is_empty());
+    assert_eq!(removed, vec!["leftover", "libdeep"]);
+    let (ok, error, upgraded) = finished(&evs);
+    assert!(ok, "{error:?} {evs:#?}");
+    assert!(upgraded.is_empty());
+    assert!(!installed(&s, "leftover-1.0-1"));
+    assert!(!installed(&s, "libdeep-1.0-1"));
+    assert!(installed(&s, "libshared-1.0-1"));
+    assert!(installed(&s, "app-1.0-1"));
+    assert!(!s.root.join("usr/share/leftover/README").exists());
+    assert!(!s.root.join("usr/share/libdeep/README").exists());
+    assert!(!s.dbpath.join("db.lck").exists());
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::Progress { op: Op::Remove, pkg, .. } if pkg == "leftover"))
+    );
+    // No db sync for a removal.
+    assert!(
+        !evs.iter().any(|e| matches!(
+            e,
+            Event::DbSync { .. } | Event::Stage { stage: Stage::Sync }
+        )),
+        "{evs:#?}"
+    );
+    let log = std::fs::read_to_string(s.dir.path().join("pacman.log")).unwrap();
+    assert!(log.contains("[cachy-nichy] removing leftover"), "{log}");
+}
+
+#[test]
+fn remove_refuses_protected_in_plan() {
+    let s = FakeSystem::new();
+    // An orphan whose cascade pulls in a protected package.
+    s.install_local(&FakePkg::new("leftover", "1.0-1").as_dep().dep("sudo"));
+    s.install_local(&FakePkg::new("sudo", "1.0-1").as_dep());
+    // And a protected target asked for directly.
+    s.install_local(&FakePkg::new("linux-zen", "6.0-1"));
+    for (names, refused) in [(vec!["leftover"], "sudo"), (vec!["linux-zen"], "linux-zen")] {
+        let evs = drive(&s.conf, remove(&names));
+        assert_eq!(
+            finished(&evs),
+            (
+                false,
+                Some(format!(
+                    "Refusing to remove {refused}: it's part of the protected system set."
+                )),
+                vec![]
+            ),
+            "{evs:#?}"
+        );
+        assert!(remove_plan(&evs).is_none(), "{evs:#?}");
+        assert!(!s.dbpath.join("db.lck").exists());
+    }
+    assert!(installed(&s, "leftover-1.0-1"));
+    assert!(installed(&s, "sudo-1.0-1"));
+    assert!(installed(&s, "linux-zen-6.0-1"));
+}
+
+#[test]
+fn plan_reflects_current_state() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("libbar", "1.0-1").as_dep());
+    s.install_local(&FakePkg::new("app", "1.0-1").dep("libbar"));
+    // libbar is required by app: libalpm's prepare refuses.
+    let evs = drive(&s.conf, remove(&["libbar"]));
+    let (ok, error, _) = finished(&evs);
+    assert!(!ok);
+    let error = error.unwrap();
+    assert!(
+        error.starts_with("could not satisfy dependencies"),
+        "{error}"
+    );
+    assert!(error.contains("app needs libbar"), "{error}");
+    assert!(remove_plan(&evs).is_none());
+    assert!(installed(&s, "libbar-1.0-1"));
+    assert!(installed(&s, "app-1.0-1"));
+    assert!(!s.dbpath.join("db.lck").exists());
+    // A name that isn't installed (any more).
+    let evs = drive(&s.conf, remove(&["ghost"]));
+    assert_eq!(
+        finished(&evs),
+        (false, Some("ghost isn't installed.".into()), vec![])
+    );
+    assert!(remove_plan(&evs).is_none());
+    assert!(!s.dbpath.join("db.lck").exists());
+}
+
+#[test]
+fn remove_abort_at_plan_changes_nothing() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("leftover", "1.0-1").as_dep());
+    for stop in [Request::Abort, Request::Cancel] {
+        let mut stop = Some(stop);
+        let evs = drive(&s.conf, |e| match e {
+            Event::Hello { .. } => Some(Request::RemovePackages {
+                names: vec!["leftover".into()],
+            }),
+            Event::Plan { .. } => stop.take(),
+            _ => None,
+        });
+        assert!(remove_plan(&evs).is_some());
+        assert_eq!(finished(&evs), (false, Some("Cancelled".into()), vec![]));
+        assert!(installed(&s, "leftover-1.0-1"));
+        assert!(!s.dbpath.join("db.lck").exists());
+    }
+    // A signal while the plan is shown is a Cancel too.
+    let (evs, status) = drive_with(&s.conf, |e| match e {
+        Event::Hello { .. } => Act::Send(Request::RemovePackages {
+            names: vec!["leftover".into()],
+        }),
+        Event::Plan { .. } => Act::Signal(vec![libc::SIGTERM]),
+        _ => Act::Nothing,
+    });
+    assert_eq!(finished(&evs), (false, Some("Cancelled".into()), vec![]));
+    assert!(!status.success());
+    // Input closing at the plan is a clean failure.
+    let (evs, status) = drive_with(&s.conf, |e| match e {
+        Event::Hello { .. } => Act::Send(Request::RemovePackages {
+            names: vec!["leftover".into()],
+        }),
+        Event::Plan { .. } => Act::CloseStdin,
+        _ => Act::Nothing,
+    });
+    assert!(!finished(&evs).0);
+    assert!(!status.success());
+    assert!(installed(&s, "leftover-1.0-1"));
+    assert!(!s.dbpath.join("db.lck").exists());
+}
+
+fn set_reason(s: &FakeSystem, names: &[&str], explicit: bool) -> Vec<Event> {
+    let mut r = Some(Request::SetReason {
+        names: names.iter().map(|n| n.to_string()).collect(),
+        explicit,
+    });
+    drive(&s.conf, move |e| match e {
+        Event::Hello { .. } => r.take(),
+        _ => None,
+    })
+}
+
+#[test]
+fn set_reason_explicit_and_back() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("libfoo", "1.0-1").as_dep());
+    s.install_local(&FakePkg::new("sudo", "1.0-1"));
+    assert!(is_dep(&s, "libfoo-1.0-1"));
+
+    let evs = set_reason(&s, &["libfoo"], true);
+    assert_eq!(finished(&evs), (true, None, vec![]), "{evs:#?}");
+    assert!(!is_dep(&s, "libfoo-1.0-1"));
+    assert!(!s.dbpath.join("db.lck").exists());
+
+    let evs = set_reason(&s, &["libfoo"], false);
+    assert_eq!(finished(&evs), (true, None, vec![]), "{evs:#?}");
+    assert!(is_dep(&s, "libfoo-1.0-1"));
+    assert!(!s.dbpath.join("db.lck").exists());
+
+    // A protected package is never made a dependency (it could then be cleaned up); the
+    // whole request is refused before anything changes.
+    let evs = set_reason(&s, &["libfoo", "sudo"], true);
+    assert!(finished(&evs).0);
+    let evs = set_reason(&s, &["libfoo", "sudo"], false);
+    assert_eq!(
+        finished(&evs),
+        (
+            false,
+            Some("Refusing to change sudo: it's part of the protected system set.".into()),
+            vec![]
+        )
+    );
+    assert!(!is_dep(&s, "sudo-1.0-1"));
+    assert!(!is_dep(&s, "libfoo-1.0-1"));
+
+    // Unknown names fail, also before anything changes.
+    let evs = set_reason(&s, &["libfoo", "ghost"], false);
+    assert_eq!(
+        finished(&evs),
+        (false, Some("ghost isn't installed.".into()), vec![])
+    );
+    assert!(!is_dep(&s, "libfoo-1.0-1"));
+    assert!(!s.dbpath.join("db.lck").exists());
+
+    // Someone else's lock: refused, and the lock stays.
+    std::fs::write(s.dbpath.join("db.lck"), "").unwrap();
+    let evs = set_reason(&s, &["libfoo"], false);
+    let (ok, error, _) = finished(&evs);
+    assert!(!ok);
+    assert!(
+        error
+            .unwrap()
+            .starts_with("Another package manager is running"),
+        "{evs:#?}"
+    );
+    assert!(!is_dep(&s, "libfoo-1.0-1"));
+    assert!(s.dbpath.join("db.lck").exists());
 }

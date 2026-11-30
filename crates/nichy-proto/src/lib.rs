@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const PROTO_VERSION: u32 = 3;
+pub const PROTO_VERSION: u32 = 4;
 
 /// The helper's Warning log line when it refuses a Cancel because packages are being
 /// installed. The TUI recognises it and shows its Can't stop popup.
@@ -40,6 +40,17 @@ pub enum Request {
     /// Copies the newest backup of `original` (an `/etc/` path) back into place.
     RestoreConfig {
         original: String,
+    },
+    /// Removes `names` with `pacman -Rns` semantics, after a Plan and Proceed. Refused if
+    /// the plan contains a protected package.
+    RemovePackages {
+        names: Vec<String>,
+    },
+    /// Marks `names` as explicitly installed (`explicit`) or as dependencies
+    /// (`pacman -D --asexplicit/--asdeps`).
+    SetReason {
+        names: Vec<String>,
+        explicit: bool,
     },
 }
 
@@ -277,7 +288,7 @@ mod tests {
     }
     #[test]
     fn request_v2_wire_format() {
-        assert_eq!(PROTO_VERSION, 3);
+        assert_eq!(PROTO_VERSION, 4);
         let mut buf = Vec::new();
         write_line(
             &mut buf,
@@ -314,7 +325,7 @@ mod tests {
     }
     #[test]
     fn proto_v3_round_trip() {
-        assert_eq!(PROTO_VERSION, 3);
+        assert_eq!(PROTO_VERSION, 4);
         let mut buf = Vec::new();
         write_line(
             &mut buf,
@@ -355,6 +366,31 @@ mod tests {
                 read_line::<Request>(std::str::from_utf8(&b).unwrap().trim_end()).unwrap(),
                 r
             );
+        }
+    }
+    #[test]
+    fn proto_v4_cleanup_requests() {
+        assert_eq!(PROTO_VERSION, 4);
+        let cases = [
+            (
+                Request::RemovePackages {
+                    names: vec!["a".into(), "b".into()],
+                },
+                "{\"type\":\"remove_packages\",\"names\":[\"a\",\"b\"]}\n",
+            ),
+            (
+                Request::SetReason {
+                    names: vec!["a".into()],
+                    explicit: true,
+                },
+                "{\"type\":\"set_reason\",\"names\":[\"a\"],\"explicit\":true}\n",
+            ),
+        ];
+        for (r, wire) in cases {
+            let mut b = Vec::new();
+            write_line(&mut b, &r).unwrap();
+            assert_eq!(String::from_utf8(b).unwrap(), wire);
+            assert_eq!(read_line::<Request>(wire.trim_end()).unwrap(), r);
         }
     }
     #[test]

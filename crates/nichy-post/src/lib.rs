@@ -548,6 +548,12 @@ pub fn protected_refusal(pkg: &str) -> String {
     format!("Refusing to remove {pkg}: it's part of the protected system set.")
 }
 
+/// Why marking a protected package as a dependency is refused (it would then show up as
+/// something the cleanup view can remove).
+pub fn protected_reason_refusal(pkg: &str) -> String {
+    format!("Refusing to change {pkg}: it's part of the protected system set.")
+}
+
 /// The ids from `flatpak uninstall --unused` output: the numbered table rows
 /// (`^\s*\d+\.\s+(\S+)`). `Nothing unused to uninstall` has none.
 pub fn parse_flatpak_unused(stdout: &str) -> Vec<String> {

@@ -126,7 +126,7 @@ async fn helper_crash_synthesizes_failure() {
     let p = script(
         &d,
         &format!(
-            "echo '{{\"type\":\"hello\",\"proto\":3,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; echo oops >&2; exit 3",
+            "echo '{{\"type\":\"hello\",\"proto\":4,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; echo oops >&2; exit 3",
             major()
         ),
     );
@@ -158,7 +158,7 @@ async fn open_stdout_after_exit_does_not_hang() {
     let p = script(
         &d,
         &format!(
-            "echo '{{\"type\":\"hello\",\"proto\":3,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; sleep 20 &\nexit 0",
+            "echo '{{\"type\":\"hello\",\"proto\":4,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; sleep 20 &\nexit 0",
             major()
         ),
     );
@@ -176,7 +176,7 @@ async fn real_finished_survives_slow_consumer_and_fast_exit() {
     let p = script(
         &d,
         &format!(
-            "echo '{{\"type\":\"hello\",\"proto\":3,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'
+            "echo '{{\"type\":\"hello\",\"proto\":4,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'
 i=0; while [ $i -lt 600 ]; do echo '{{\"type\":\"log\",\"level\":\"info\",\"line\":\"l\"}}'; i=$((i+1)); done
 echo '{{\"type\":\"finished\",\"ok\":true,\"error\":null,\"upgraded\":[]}}'",
             major()

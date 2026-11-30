@@ -1,5 +1,5 @@
-//! The libalpm transactions (sysupgrade, install): libalpm callbacks -> Events, errors ->
-//! user-facing text.
+//! The libalpm transactions (sysupgrade, install, remove): libalpm callbacks -> Events,
+//! errors -> user-facing text.
 
 use std::cell::Cell;
 use std::ffi::CStr;
@@ -118,7 +118,7 @@ pub fn describe(err: &Failure, held: &[String]) -> String {
     out.join("\n")
 }
 
-fn alpm_failure(e: alpm::Error, lockfile: &str) -> Failure {
+pub(crate) fn alpm_failure(e: alpm::Error, lockfile: &str) -> Failure {
     match e {
         alpm::Error::HandleLock => Failure::Locked {
             lockfile: lockfile.to_string(),
@@ -521,6 +521,42 @@ pub enum Kind {
     /// Install these packages from the sync dbs (each must be in `INSTALLABLE`);
     /// already up-to-date ones are skipped.
     Install { names: Vec<String> },
+    /// Remove these installed packages with `pacman -Rns` semantics (RECURSE | NO_SAVE).
+    /// Refused if the plan libalpm prepares contains a protected package.
+    Remove { names: Vec<String> },
+}
+
+/// The message for a package that is asked for by name but isn't in the local db.
+pub(crate) fn not_installed(name: &str) -> String {
+    format!("{name} isn't installed.")
+}
+
+/// User-facing text for a failed removal prepare: libalpm's message, then which
+/// installed package needs what is being removed.
+fn describe_remove(err: &Failure) -> String {
+    match err {
+        Failure::UnsatisfiedDeps { missing, msg } => {
+            let mut lines = vec![msg.clone()];
+            for m in missing {
+                let l = format!("{} needs {}", m.target, m.dep);
+                if !lines.contains(&l) {
+                    lines.push(l);
+                }
+            }
+            lines.join("\n")
+        }
+        other => describe(other, &[]),
+    }
+}
+
+/// The first package in `planned` that is protected, given the system's display manager.
+pub(crate) fn first_protected<'a>(
+    planned: impl IntoIterator<Item = &'a str>,
+    dm: Option<&str>,
+) -> Option<&'a str> {
+    planned
+        .into_iter()
+        .find(|n| nichy_post::is_protected(n, dm))
 }
 
 /// Runs the whole transaction: sync, prepare, Plan, wait for Proceed, commit. Returns
@@ -543,7 +579,7 @@ pub fn run_transaction(
     let empty = Vec::new();
     let ignore: &[String] = match &kind {
         Kind::SysUpgrade { ignore } => ignore,
-        Kind::Install { .. } => &empty,
+        Kind::Install { .. } | Kind::Remove { .. } => &empty,
     };
     let (mut alpm, _) = open(&ConfPaths {
         conf: conf.to_path_buf(),
@@ -589,6 +625,7 @@ pub fn run_transaction(
     let action = match &kind {
         Kind::SysUpgrade { .. } => "starting full system upgrade\n".to_string(),
         Kind::Install { names } => format!("installing {}\n", names.join(" ")),
+        Kind::Remove { names } => format!("removing {}\n", names.join(" ")),
     };
     if let Err(e) = alpm.log_action("cachy-nichy", action) {
         out.log(
@@ -601,7 +638,7 @@ pub fn run_transaction(
 
     // Sync, for the upgrade only. An install uses the dbs as they are (like `pacman -S`):
     // the upgrade before it has just synced them, and syncing without upgrading would
-    // make this a partial upgrade (`pacman -Sy pkg`).
+    // make this a partial upgrade (`pacman -Sy pkg`). A removal needs no sync dbs.
     if let Kind::SysUpgrade { .. } = &kind {
         shared.set_phase(Phase::Syncing);
         cb.stage(Stage::Sync);
@@ -618,6 +655,8 @@ pub fn run_transaction(
         Kind::SysUpgrade { .. } => TransFlag::NONE,
         // An installed, up-to-date package is skipped, not reinstalled.
         Kind::Install { .. } => TransFlag::NEEDED,
+        // `pacman -Rns`: unneeded dependencies go too, no .pacsave files.
+        Kind::Remove { .. } => TransFlag::RECURSE | TransFlag::NO_SAVE,
     };
     alpm.trans_init(flags)
         .map_err(|e| describe(&alpm_failure(e, &lockfile), ignore))?;
@@ -656,17 +695,50 @@ fn prepare_and_commit(
                     .map_err(|e| describe(&alpm_failure(e.error, lockfile), ignore))?;
             }
         }
+        Kind::Remove { names } => {
+            let mut seen: Vec<&str> = Vec::new();
+            for name in names {
+                if seen.contains(&name.as_str()) {
+                    continue;
+                }
+                seen.push(name);
+                // Installed packages only (like `pacman -R name`).
+                let pkg = alpm
+                    .localdb()
+                    .pkg(name.as_str())
+                    .map_err(|_| not_installed(name))?;
+                alpm.trans_remove_pkg(pkg)
+                    .map_err(|e| describe(&alpm_failure(e, lockfile), ignore))?;
+            }
+        }
     }
     let failed = alpm
         .trans_prepare()
         .err()
         .map(|e| prepare_failure(&e, lockfile));
     if let Some(mut f) = failed {
+        if let Kind::Remove { .. } = kind {
+            return Err(describe_remove(&f));
+        }
         find_providers(alpm, &mut f);
         return Err(describe(&f, ignore));
     }
     if cb.cancelled.get() {
         return Err(CANCELLED.into());
+    }
+    // The final plan, cascade included, is checked: a protected package never goes, no
+    // matter how it got into the plan. The display manager is the one this system
+    // actually runs; when that is unknown every known display manager counts.
+    if let Kind::Remove { .. } = kind {
+        let dm = nichy_alpm::display_manager_package(alpm);
+        let planned = alpm.trans_remove();
+        if let Some(bad) = first_protected(planned.iter().map(|p| p.name()), dm.as_deref()) {
+            return Err(nichy_post::protected_refusal(bad));
+        }
+        // A removal never installs anything.
+        if !alpm.trans_add().is_empty() {
+            return Err("Refusing to remove: the plan would also install packages".into());
+        }
     }
     let install: Vec<Planned> = alpm
         .trans_add()
@@ -708,7 +780,11 @@ fn prepare_and_commit(
                 format!("Ignoring unexpected request: {other:?}"),
             ),
             Ok(Msg::Closed) | Err(_) => {
-                return Err("Input closed before the update was confirmed".into());
+                return Err(match kind {
+                    Kind::Remove { .. } => "Input closed before the removal was confirmed",
+                    _ => "Input closed before the update was confirmed",
+                }
+                .into());
             }
         }
     }
@@ -742,6 +818,34 @@ mod tests {
 
     fn held(h: &[&str]) -> Vec<String> {
         h.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn protected_check_uses_the_real_display_manager() {
+        let plan = ["leftover", "gdm", "libfoo"];
+        // Unknown display manager: every known one is protected.
+        assert_eq!(first_protected(plan, None), Some("gdm"));
+        // This system runs sddm: gdm is just a package, sddm is protected.
+        assert_eq!(first_protected(plan, Some("sddm")), None);
+        assert_eq!(first_protected(["x", "sddm"], Some("sddm")), Some("sddm"));
+        assert_eq!(first_protected(["x", "sudo"], Some("sddm")), Some("sudo"));
+    }
+
+    #[test]
+    fn remove_prepare_failure_keeps_alpm_message() {
+        let f = Failure::UnsatisfiedDeps {
+            missing: vec![MissingDep {
+                target: "app".into(),
+                dep: "libbar".into(),
+                name: "libbar".into(),
+                providers: vec![],
+            }],
+            msg: "could not satisfy dependencies".into(),
+        };
+        assert_eq!(
+            describe_remove(&f),
+            "could not satisfy dependencies\napp needs libbar"
+        );
     }
 
     #[test]

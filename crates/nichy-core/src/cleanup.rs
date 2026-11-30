@@ -2,9 +2,11 @@
 
 use alpm::Alpm;
 use nichy_post::{ArchUpdateConf, CacheDry, is_protected, parse_flatpak_unused};
-use std::path::Path;
 
 use crate::post::{self, Runner};
+
+// The lookup lives in nichy-alpm so the root helper can use it too.
+pub use nichy_alpm::{SYSTEMD_DIR, display_manager_package, display_manager_package_in};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -26,20 +28,6 @@ pub struct CleanupFacts {
     pub cache: Result<CacheDry, String>,
     /// `None` when flatpak isn't installed.
     pub flatpak_unused: Option<Result<Vec<String>, String>>,
-}
-
-pub const SYSTEMD_DIR: &str = "/etc/systemd/system";
-
-/// The package owning the enabled `display-manager.service` (under `/etc/systemd/system`).
-pub fn display_manager_package(alpm: &Alpm) -> Option<String> {
-    display_manager_package_in(alpm, Path::new(SYSTEMD_DIR))
-}
-
-/// As [`display_manager_package`], with the systemd unit dir given.
-pub fn display_manager_package_in(alpm: &Alpm, systemd_dir: &Path) -> Option<String> {
-    let link = std::fs::read_link(systemd_dir.join("display-manager.service")).ok()?;
-    let unit = link.file_name()?.to_str()?;
-    nichy_alpm::file_owner(alpm, &format!("usr/lib/systemd/system/{unit}"))
 }
 
 fn candidates(

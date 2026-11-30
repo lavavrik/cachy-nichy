@@ -1,5 +1,5 @@
 //! Post-update operations: service scan and restarts, package cache cleanup, `.pacnew`
-//! replace/remove/backup and restoring a backed-up config.
+//! replace/remove/backup, restoring a backed-up config and changing install reasons.
 //!
 //! Every request is checked against a fresh scan done here, as root: unit names and paths
 //! that come from the TUI are never trusted on their own.
@@ -10,9 +10,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+use alpm::{Alpm, PackageReason, TransFlag};
 use nichy_post::{
     DM_UNITS, account_db_refusal, is_account_db, is_network_unit, parse_checkservices,
-    placed_without_backup, replace_risk, symlink_refusal,
+    placed_without_backup, protected_reason_refusal, replace_risk, symlink_refusal,
 };
 use nichy_proto::{Event, LogLevel, PacnewAction};
 
@@ -733,6 +734,74 @@ pub fn enable_modules_cleanup(sys: &dyn Sys, out: &dyn Fn(Event)) {
             format!("Couldn't enable linux-modules-cleanup.service: {e}"),
         ),
     }
+}
+
+/// `pacman -D --asexplicit` (`explicit`) or `--asdeps` for `names`. Like pacman, holds the
+/// db lock through an empty transaction while it writes the local db, so no other package
+/// manager runs meanwhile. Every name is checked (installed; a protected package is never
+/// made a dependency) after taking the lock and before anything changes.
+pub fn set_reason(
+    alpm: &mut Alpm,
+    names: &[String],
+    explicit: bool,
+    out: &dyn Fn(Event),
+) -> Result<(), String> {
+    let lockfile = alpm.lockfile().to_string();
+    alpm.trans_init(TransFlag::NONE)
+        .map_err(|e| crate::txn::describe(&crate::txn::alpm_failure(e, &lockfile), &[]))?;
+    let res = set_reason_locked(alpm, names, explicit, out);
+    if let Err(e) = alpm.trans_release() {
+        log(
+            out,
+            LogLevel::Warning,
+            format!("Releasing the database lock failed: {e}"),
+        );
+    }
+    res
+}
+
+fn set_reason_locked(
+    alpm: &Alpm,
+    names: &[String],
+    explicit: bool,
+    out: &dyn Fn(Event),
+) -> Result<(), String> {
+    let db = alpm.localdb();
+    for name in names {
+        db.pkg(name.as_str())
+            .map_err(|_| crate::txn::not_installed(name))?;
+    }
+    if !explicit {
+        let dm = nichy_alpm::display_manager_package(alpm);
+        if let Some(bad) =
+            crate::txn::first_protected(names.iter().map(String::as_str), dm.as_deref())
+        {
+            return Err(protected_reason_refusal(bad));
+        }
+    }
+    let (reason, what) = if explicit {
+        (PackageReason::Explicit, "explicitly installed")
+    } else {
+        (PackageReason::Depend, "a dependency")
+    };
+    for name in names {
+        let pkg = db
+            .pkg(name.as_str())
+            .map_err(|_| crate::txn::not_installed(name))?;
+        if pkg.reason() == reason {
+            continue;
+        }
+        pkg.set_reason(reason)
+            .map_err(|e| format!("Couldn't change the install reason of {name}: {e}"))?;
+        if let Err(e) = alpm.log_action("cachy-nichy", format!("marked {name} as {what}\n")) {
+            log(
+                out,
+                LogLevel::Warning,
+                format!("Could not write to the pacman log: {e}"),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
