@@ -331,12 +331,14 @@ pub fn parse_paru_line(line: &str) -> AurLine {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlatpakLine {
+    /// The ref being updated: `app//branch` when the line names the branch, else the
+    /// bare app id.
     Updating(String),
     Other,
 }
 
-/// Recognises flatpak's per-ref lines: `Updating org.x/...` and table rows such as
-/// ` 1. [✓] org.x ...` or ` 1.     org.x ...`.
+/// Recognises flatpak's per-ref lines: `Updating org.x/<arch>/<branch>` and table rows
+/// such as ` 1. [✓] org.x <branch> ...` or ` 1.     org.x <branch> ...`.
 pub fn parse_flatpak_line(line: &str) -> FlatpakLine {
     let l = line.trim();
     let is_app = |s: &str| {
@@ -345,12 +347,23 @@ pub fn parse_flatpak_line(line: &str) -> FlatpakLine {
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     };
+    // A table's Op column holds one letter (i/u/r); a branch is never that short.
+    let is_branch = |s: &str| {
+        s.len() > 1
+            && !s.starts_with(['-', '.'])
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    let with_branch = |app: &str, branch: Option<&str>| match branch.filter(|b| is_branch(b)) {
+        Some(b) => FlatpakLine::Updating(format!("{app}//{b}")),
+        None => FlatpakLine::Updating(app.into()),
+    };
     if let Some(r) = l.strip_prefix("Updating ")
         && let Some(t) = r.split_whitespace().next()
     {
-        let app = t.split('/').next().unwrap_or(t);
-        if is_app(app) {
-            return FlatpakLine::Updating(app.into());
+        let parts: Vec<&str> = t.split('/').collect();
+        if is_app(parts[0]) {
+            return with_branch(parts[0], parts.get(2).copied());
         }
     }
     let digits = l.chars().take_while(char::is_ascii_digit).count();
@@ -365,7 +378,7 @@ pub fn parse_flatpak_line(line: &str) -> FlatpakLine {
         if let Some(t) = t
             && is_app(t)
         {
-            return FlatpakLine::Updating(t.into());
+            return with_branch(t, toks.next());
         }
     }
     FlatpakLine::Other
@@ -565,16 +578,31 @@ org.freedesktop.Platform.VAAPI.nvidia\t\t26.08\tsystem\n";
     #[test]
     fn flatpak_lines() {
         use FlatpakLine::*;
+        // The branch is part of the line: the ref is `app//branch`.
         assert_eq!(
             parse_flatpak_line(" 1. [✓] org.freedesktop.Platform 26.08"),
-            Updating("org.freedesktop.Platform".into())
+            Updating("org.freedesktop.Platform//26.08".into())
         );
         assert_eq!(
             parse_flatpak_line(" 2.     com.x.App  stable  u  flathub"),
-            Updating("com.x.App".into())
+            Updating("com.x.App//stable".into())
         );
         assert_eq!(
             parse_flatpak_line("Updating org.x.App/x86_64/stable"),
+            Updating("org.x.App//stable".into())
+        );
+        // Without a branch on the line: the bare app id.
+        assert_eq!(
+            parse_flatpak_line("Updating org.x.App"),
+            Updating("org.x.App".into())
+        );
+        assert_eq!(
+            parse_flatpak_line(" 3. org.x.App"),
+            Updating("org.x.App".into())
+        );
+        // A one-letter op is not a branch.
+        assert_eq!(
+            parse_flatpak_line(" 4. org.x.App u flathub"),
             Updating("org.x.App".into())
         );
         assert_eq!(parse_flatpak_line("Installing… 50%"), Other);

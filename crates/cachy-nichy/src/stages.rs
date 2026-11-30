@@ -195,11 +195,19 @@ pub fn aur_remaining(rows: &[(ForeignUpdate, bool)], prog: &StageProg) -> Vec<Fo
         .collect()
 }
 
-/// Flatpak entries still pending after the flatpak stage.
+/// Flatpak entries still pending after the flatpak stage, tracked per ref
+/// (`app//branch`). A ref is updated when the stage succeeded and asked for it, or when
+/// flatpak's output named it. A line without a branch (bare app id) counts only when
+/// exactly one requested ref has that app; otherwise it is ambiguous and nothing is
+/// counted (the entry stays pending, the safe side).
 pub fn flatpak_remaining(rows: &[(FlatpakUpdate, bool)], prog: &StageProg) -> Vec<FlatpakUpdate> {
     let updated = |u: &FlatpakUpdate| {
-        prog.done.contains(&u.app)
-            || (prog.ok == Some(true) && prog.names.contains(&format!("{}//{}", u.app, u.branch)))
+        let r = format!("{}//{}", u.app, u.branch);
+        let prefix = format!("{}//", u.app);
+        let one_ref_for_app = prog.names.iter().filter(|n| n.starts_with(&prefix)).count() == 1;
+        prog.done.contains(&r)
+            || (prog.ok == Some(true) && prog.names.contains(&r))
+            || (prog.done.contains(&u.app) && one_ref_for_app && prog.names.contains(&r))
     };
     rows.iter()
         .filter(|(u, _)| !updated(u))
@@ -637,9 +645,29 @@ mod tests {
         let left = flatpak_remaining(&rows, &prog(&names, &[], Some(true)));
         assert_eq!(left, vec![fp("org.c")]);
         // flatpak failed after updating org.a.
-        let left = flatpak_remaining(&rows, &prog(&names, &["org.a"], Some(false)));
+        let left = flatpak_remaining(&rows, &prog(&names, &["org.a//stable"], Some(false)));
         assert_eq!(left, vec![fp("org.b"), fp("org.c")]);
         let left = flatpak_remaining(&rows, &prog(&names, &[], Some(false)));
         assert_eq!(left.len(), 3);
+    }
+
+    #[test]
+    fn flatpak_remaining_is_per_ref() {
+        let fpb = |app: &str, branch: &str| FlatpakUpdate {
+            branch: branch.into(),
+            ..fp(app)
+        };
+        let rows = vec![
+            (fpb("org.a", "stable"), true),
+            (fpb("org.a", "beta"), true),
+            (fpb("org.b", "stable"), true),
+        ];
+        let names = ["org.a//stable", "org.a//beta", "org.b//stable"];
+        // One branch of org.a updated: the other stays.
+        let left = flatpak_remaining(&rows, &prog(&names, &["org.a//stable"], Some(false)));
+        assert_eq!(left, vec![fpb("org.a", "beta"), fpb("org.b", "stable")]);
+        // A line without a branch: counts only when one requested ref has that app.
+        let left = flatpak_remaining(&rows, &prog(&names, &["org.a", "org.b"], Some(false)));
+        assert_eq!(left, vec![fpb("org.a", "stable"), fpb("org.a", "beta")]);
     }
 }
