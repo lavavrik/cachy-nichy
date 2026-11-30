@@ -1369,9 +1369,20 @@ impl App {
             self.popup = Some(Popup::CantStop);
         }
         if ended {
+            self.close_stale_stop_popup();
             return self.finish_run();
         }
         Effect::None
+    }
+
+    /// The stop question belongs to its stage: once that stage is no longer the
+    /// active one (it ended, or was refused or skipped), the question goes.
+    fn close_stale_stop_popup(&mut self) {
+        if let Some(Popup::ConfirmStop { stage }) = self.popup
+            && self.active_foreign_stage() != Some(stage)
+        {
+            self.popup = None;
+        }
     }
 
     /// A foreign stage was refused before it started (`msg` says why); the run goes on.
@@ -1380,6 +1391,7 @@ impl App {
             return Effect::None;
         };
         rs.refuse_stage(s, msg);
+        self.close_stale_stop_popup();
         self.finish_run()
     }
 
@@ -1389,6 +1401,7 @@ impl App {
             return Effect::None;
         };
         rs.skip_stage(s, msg);
+        self.close_stale_stop_popup();
         self.finish_run()
     }
 
@@ -1847,6 +1860,43 @@ mod tests {
             Effect::StopForeignStage(ForeignStage::Aur)
         );
         assert!(a.popup.is_none());
+    }
+
+    #[test]
+    fn the_stop_popup_closes_when_its_stage_ends() {
+        let both = || {
+            let mut a = running(Stage::Sync);
+            a.screen = Screen::Running(RunState::for_run(
+                false,
+                &["a".to_string()],
+                &["org.x//stable".to_string()],
+            ));
+            a.handle_key(ch('q'));
+            assert!(matches!(
+                a.popup,
+                Some(Popup::ConfirmStop {
+                    stage: ForeignStage::Aur
+                })
+            ));
+            a
+        };
+        // The AUR stage ends and the flatpak stage begins: yes stops nothing.
+        let mut a = both();
+        a.on_stage_line(StageLine::Done {
+            ok: true,
+            code: Some(0),
+        });
+        assert!(a.popup.is_none(), "{:?}", a.popup);
+        a.begin_foreign_stage(ForeignStage::Flatpak);
+        assert_eq!(a.handle_key(ch('y')), Effect::None);
+        assert!(a.popup.is_none());
+        // Refused or skipped: the popup goes too.
+        let mut a = both();
+        a.foreign_stage_failed(ForeignStage::Aur, "no".into());
+        assert!(a.popup.is_none(), "{:?}", a.popup);
+        let mut a = both();
+        a.foreign_stage_skipped(ForeignStage::Aur, "nothing".into());
+        assert!(a.popup.is_none(), "{:?}", a.popup);
     }
 
     #[test]

@@ -209,6 +209,34 @@ fn exit_code(s: &ExitStatus) -> u8 {
 // Pure helpers
 
 /// The held updates that were ignored and are therefore still pending after a run.
+/// What a confirmed stop of `requested` does.
+#[derive(Debug, PartialEq, Eq)]
+enum StopPlan {
+    /// The stage isn't the active one (a stale request): nothing.
+    Ignore,
+    /// Ask the runner to SIGINT the stage's child.
+    Signal,
+    /// The AUR checks run (no child yet): paru won't start.
+    BeforeBuild,
+}
+
+fn stop_plan(
+    requested: ForeignStage,
+    active: Option<ForeignStage>,
+    has_child: bool,
+    prebuild_running: bool,
+) -> StopPlan {
+    if active != Some(requested) {
+        StopPlan::Ignore
+    } else if has_child {
+        StopPlan::Signal
+    } else if prebuild_running && requested == ForeignStage::Aur {
+        StopPlan::BeforeBuild
+    } else {
+        StopPlan::Ignore
+    }
+}
+
 fn remaining_held(ignored: &[String], upgraded: &[Planned]) -> Vec<String> {
     ignored
         .iter()
@@ -1335,12 +1363,23 @@ impl Tui {
 
     /// A confirmed stop: the runner sends SIGINT to the stage's child only (never once
     /// it was reaped); the stage then ends through its usual `Done`. During the AUR
-    /// checks (no child yet) paru just won't start.
-    fn stop_foreign_stage(&mut self) {
-        if let Some(stop) = &self.stage_stop {
-            stop.stop();
-        } else if self.prebuild.is_some() {
-            self.stop_requested = true;
+    /// checks (no child yet) paru just won't start. Only the active stage is stopped:
+    /// a request for a stage that already ended is ignored.
+    fn stop_foreign_stage(&mut self, stage: ForeignStage) {
+        let plan = stop_plan(
+            stage,
+            self.app.active_foreign_stage(),
+            self.stage_stop.is_some(),
+            self.prebuild.is_some(),
+        );
+        match plan {
+            StopPlan::Ignore => {}
+            StopPlan::Signal => {
+                if let Some(stop) = &self.stage_stop {
+                    stop.stop();
+                }
+            }
+            StopPlan::BeforeBuild => self.stop_requested = true,
         }
     }
 
@@ -1412,8 +1451,8 @@ impl Tui {
                     flatpak,
                 } => self.start_upgrade(ignore, &aur, &flatpak).await?,
                 Effect::RunFallback => self.run_fallback().await?,
-                Effect::StopForeignStage(_) => {
-                    self.stop_foreign_stage();
+                Effect::StopForeignStage(stage) => {
+                    self.stop_foreign_stage(stage);
                     Effect::None
                 }
                 Effect::PrepareReview { generation, names } => {
@@ -2366,6 +2405,24 @@ mod tests {
             missing: vec!["gone".into()],
         };
         assert_eq!(review_bases(&bs), s(&["a", "dep-base"]));
+    }
+
+    #[test]
+    fn a_stop_for_a_stage_that_is_not_running_is_ignored() {
+        use ForeignStage::{Aur, Flatpak};
+        // A stale effect: the AUR stage ended and the flatpak stage runs now.
+        assert_eq!(stop_plan(Aur, Some(Flatpak), true, false), StopPlan::Ignore);
+        assert_eq!(stop_plan(Aur, None, false, true), StopPlan::Ignore);
+        assert_eq!(
+            stop_plan(Flatpak, Some(Flatpak), true, false),
+            StopPlan::Signal
+        );
+        // The AUR checks are running: paru just won't start.
+        assert_eq!(
+            stop_plan(Aur, Some(Aur), false, true),
+            StopPlan::BeforeBuild
+        );
+        assert_eq!(stop_plan(Aur, Some(Aur), false, false), StopPlan::Ignore);
     }
 
     #[test]
