@@ -11,7 +11,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use nichy_post::{
-    DM_UNITS, account_db_refusal, is_account_db, is_network_unit, parse_checkservices, replace_risk,
+    DM_UNITS, account_db_refusal, is_account_db, is_network_unit, parse_checkservices,
+    replace_risk, symlink_refusal,
 };
 use nichy_proto::{Event, LogLevel, PacnewAction};
 
@@ -489,9 +490,7 @@ fn pacnew_in(
             // points to.
             match std::fs::symlink_metadata(original) {
                 Ok(m) if m.file_type().is_symlink() => {
-                    return Err(format!(
-                        "Refusing to replace {original}: it's a symlink. Use m to merge it."
-                    ));
+                    return Err(symlink_refusal(original));
                 }
                 Ok(_) => {}
                 // No original: nothing to lose, so no risk check and no backup.
@@ -525,10 +524,17 @@ fn pacnew_in(
         PacnewAction::Remove => {
             std::fs::remove_file(path).map_err(|e| format!("Couldn't remove {path}: {e}"))
         }
-        PacnewAction::Backup => backups
-            .save(Path::new(original))
-            .map(|_| ())
-            .map_err(|e| format!("Couldn't back up {original}: {e}")),
+        PacnewAction::Backup => {
+            // The first step of a merge: merging through a symlink would edit whatever
+            // it points to, so it is refused like Replace.
+            if std::fs::symlink_metadata(original).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(symlink_refusal(original));
+            }
+            backups
+                .save(Path::new(original))
+                .map(|_| ())
+                .map_err(|e| format!("Couldn't back up {original}: {e}"))
+        }
     }
 }
 
@@ -1000,7 +1006,7 @@ mod tests {
         assert_eq!(
             pacnew(&sys, &nobk(), p, PacnewAction::Replace),
             Err(format!(
-                "Refusing to replace {o}: it's a symlink. Use m to merge it."
+                "Refusing to replace {o}: it's a symlink. Delete the .pacnew to keep yours, or edit the file it points to."
             ))
         );
         assert!(orig.symlink_metadata().unwrap().file_type().is_symlink());
@@ -1235,7 +1241,9 @@ mod tests {
                 link_new.to_str().unwrap(),
                 PacnewAction::Backup
             ),
-            Err(format!("Couldn't back up {l}: it's a symlink"))
+            Err(format!(
+                "Refusing to replace {l}: it's a symlink. Delete the .pacnew to keep yours, or edit the file it points to."
+            ))
         );
         assert!(!backup_path(&dir.path().join("backups"), STAMP, &link).exists());
         assert!(link_new.exists());

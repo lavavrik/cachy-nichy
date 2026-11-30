@@ -14,7 +14,7 @@ use nichy_core::holds::Holds;
 use nichy_core::news::{self, NewsItem};
 use nichy_core::post::{
     ArchUpdateConf, FlatpakUpdate, ForeignUpdate, PostFacts, account_db_refusal, is_account_db,
-    is_sensitive_config,
+    is_sensitive_config, symlink_refusal,
 };
 use nichy_core::runner::StageLine;
 use nichy_proto::{Answer, Event, PacnewAction, Planned, Question, Request, Stage};
@@ -202,6 +202,27 @@ pub struct App {
     post_op_target: Option<PostTarget>,
     /// The `.pacnew` to merge once the running backup op finishes ok.
     merge_after_backup: Option<String>,
+    /// What is at a `.pacnew`'s original path, checked before `m` and `r` send anything
+    /// (tests swap it out). The helper checks again; this only explains a refusal early.
+    pub original_probe: fn(&str) -> OriginalKind,
+}
+
+/// What is at the original path of a `.pacnew`, as far as the user can tell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OriginalKind {
+    /// A file (or anything else that isn't clearly a symlink or missing; the helper decides).
+    File,
+    Symlink,
+    Missing,
+}
+
+/// [`OriginalKind`] of `original` from `symlink_metadata` (never follows a symlink).
+pub fn probe_original(original: &str) -> OriginalKind {
+    match std::fs::symlink_metadata(original) {
+        Ok(m) if m.file_type().is_symlink() => OriginalKind::Symlink,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OriginalKind::Missing,
+        _ => OriginalKind::File,
+    }
 }
 
 /// The file a running `.pacnew` or restore op acts on.
@@ -298,6 +319,7 @@ impl App {
             post_op_done: String::new(),
             post_op_target: None,
             merge_after_backup: None,
+            original_probe: probe_original,
         }
     }
 
@@ -1181,6 +1203,15 @@ impl App {
                                 return Effect::None;
                             }
                             if k.code == KeyCode::Char('r')
+                                && (self.original_probe)(orig) == OriginalKind::Symlink
+                            {
+                                self.show_toast(
+                                    symlink_refusal(&crate::format::display_safe(orig)),
+                                    std::time::Instant::now(),
+                                );
+                                return Effect::None;
+                            }
+                            if k.code == KeyCode::Char('r')
                                 && let Some(reason) = self
                                     .post()
                                     .and_then(|p| p.pacnew_suggest.get(&path))
@@ -1214,6 +1245,14 @@ impl App {
                             self.already_changed_toast();
                             return Effect::None;
                         };
+                        let orig = path.strip_suffix(".pacnew").unwrap_or(&path);
+                        if (self.original_probe)(orig) == OriginalKind::Symlink {
+                            self.show_toast(
+                                symlink_refusal(&crate::format::display_safe(orig)),
+                                std::time::Instant::now(),
+                            );
+                            return Effect::None;
+                        }
                         self.popup = None;
                         if self.post_op.is_some() {
                             return self.busy_toast();
@@ -2513,8 +2552,40 @@ mod tests {
         let mut f = facts();
         f.pacnew = Ok(paths.iter().map(|s| s.to_string()).collect());
         let mut a = done_app(f, &[]);
+        // Test paths don't exist: treat every original as a regular file.
+        a.original_probe = |_| OriginalKind::File;
         a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
         a
+    }
+
+    #[test]
+    fn symlinked_original_is_refused_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.conf");
+        let orig = dir.path().join("a.conf");
+        std::fs::write(&target, "t").unwrap();
+        std::os::unix::fs::symlink(&target, &orig).unwrap();
+        let o = orig.to_str().unwrap().to_string();
+        let p = format!("{o}.pacnew");
+        std::fs::write(&p, "n").unwrap();
+        for k in ['m', 'r'] {
+            let mut a = pacnew_app(&[&p]);
+            // The real check, on the real (temp) file.
+            a.original_probe = probe_original;
+            assert_eq!(a.handle_key(ch(k)), Effect::None, "{k}");
+            assert!(matches!(a.popup, Some(Popup::PacnewList { .. })), "{k}");
+            assert_eq!(a.post_op, None, "{k}");
+            assert_eq!(
+                a.live_toast(std::time::Instant::now()),
+                Some(
+                    format!(
+                        "Refusing to replace {o}: it's a symlink. Delete the .pacnew to keep yours, or edit the file it points to."
+                    )
+                    .as_str()
+                ),
+                "{k}"
+            );
+        }
     }
 
     #[test]

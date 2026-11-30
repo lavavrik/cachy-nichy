@@ -973,6 +973,7 @@ dependencies = [
  "nichy-proto",
  "ratatui",
  "serde",
+ "tempfile",
  "unicode-segmentation",
  "unicode-width",
 ]

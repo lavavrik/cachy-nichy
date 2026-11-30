@@ -46,6 +46,15 @@ pub fn account_db_refusal(original: &str) -> String {
     format!("Refusing to replace {original}: it holds your user accounts. Use m to merge it.")
 }
 
+/// Why Replace (and the backup before a merge) is refused for a symlinked original: a
+/// rename would replace the link itself, and a merge would edit through it (the helper's
+/// error and the TUI's toast).
+pub fn symlink_refusal(original: &str) -> String {
+    format!(
+        "Refusing to replace {original}: it's a symlink. Delete the .pacnew to keep yours, or edit the file it points to."
+    )
+}
+
 pub fn is_sensitive_config(original: &str) -> bool {
     const SENSITIVE: &[&str] = &[
         "/etc/resolv.conf",
