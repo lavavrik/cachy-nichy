@@ -11,4 +11,5 @@ pacmanconf.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 nichy-fixtures = { path = "../nichy-fixtures" }

@@ -1,0 +1,32 @@
+use nichy_alpm::*;
+use nichy_fixtures::{FakePkg, FakeSystem};
+use std::time::Duration;
+
+#[test]
+fn finds_updates_and_marks_holds() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("foo", "1.0-1"));
+    s.install_local(&FakePkg::new("bar", "1.0-1"));
+    s.install_local(&FakePkg::new("linux-test", "7.3.6-1").file("usr/lib/modules/7.3.6/vmlinuz", b"k"));
+    s.publish("core", &[FakePkg::new("foo", "2.0-1"), FakePkg::new("bar", "1.0-1"),
+        FakePkg::new("linux-test", "7.3.7-1").file("usr/lib/modules/7.3.7/vmlinuz", b"k")]);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = sync_temp(&s.conf, tmp.path(), Duration::from_secs(10)).unwrap();
+    let (alpm, _) = open(&ConfPaths { conf: s.conf.clone(), dbpath_override: Some(db) }).unwrap();
+    let ups = compute(&alpm, &["foo".to_string()].into());
+    assert_eq!(ups.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["foo", "linux-test"]);
+    assert!(ups[0].held && ups[0].old == "1.0-1" && ups[0].new == "2.0-1" && ups[0].repo == "core");
+    assert!(ups[1].info.is_kernel);
+    // the real local db is never written to
+    assert!(!s.dbpath.join("sync").join("core.db").exists());
+}
+
+#[test]
+fn sync_times_out_and_reports() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let s = FakeSystem::new();
+    s.add_server("core", &format!("http://{}", l.local_addr().unwrap()));
+    let tmp = tempfile::tempdir().unwrap();
+    let err = sync_temp(&s.conf, tmp.path(), Duration::from_secs(2)).unwrap_err();
+    assert!(err.to_string().contains("timed out after 2s"));
+}
