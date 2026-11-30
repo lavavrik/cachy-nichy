@@ -208,7 +208,6 @@ fn exit_code(s: &ExitStatus) -> u8 {
 // ---------------------------------------------------------------------------------------
 // Pure helpers
 
-/// The held updates that were ignored and are therefore still pending after a run.
 /// What a confirmed stop of `requested` does.
 #[derive(Debug, PartialEq, Eq)]
 enum StopPlan {
@@ -237,6 +236,7 @@ fn stop_plan(
     }
 }
 
+/// The held updates that were ignored and are therefore still pending after a run.
 fn remaining_held(ignored: &[String], upgraded: &[Planned]) -> Vec<String> {
     ignored
         .iter()
@@ -1059,6 +1059,7 @@ impl Tui {
                                 )
                             });
                             self.flatpak_recheck = Some((check, l));
+                            self.app.begin_flatpak_check();
                             self.dirty = true;
                             continue;
                         }
@@ -2030,8 +2031,6 @@ mod tests {
         assert!(must_keep_check_dir(true, CHECK_TIMEOUT));
     }
 
-    /// A fake `arch-update --check` with upstream's notify-if-different logic: it
-    /// "finds" `updates` and touches `notified` when the list differs from the last one.
     /// A fake `arch-update --check`, run as `/bin/bash <script>`: the freshly written
     /// script is never exec'd, so a concurrent fork can't make it busy (ETXTBSY).
     fn fake_check(dir: &Path, state: &Path, updates: &str) -> std::process::Command {

@@ -1206,6 +1206,26 @@ fn running_shows_aur_and_flatpak_rows() {
 }
 
 #[test]
+fn running_flatpak_pane_names_the_current_ref_then_the_check() {
+    let mut a = foreign_app();
+    let mut rs = RunState::for_run(false, &[], &["org.x.App//stable".to_string()]);
+    rs.flatpak.as_mut().unwrap().current = Some("org.x.App//stable".into());
+    a.screen = Screen::Running(rs);
+    let t = text(&a, 100, 30);
+    assert!(
+        t.contains("Flatpak ─ 0/1 ─ updating org.x.App//stable"),
+        "{t}"
+    );
+    // flatpak has exited; the fresh check runs before the stage ends.
+    a.begin_flatpak_check();
+    let t = text(&a, 100, 30);
+    assert!(
+        t.contains("Flatpak ─ 0/1 ─ checking what was updated…"),
+        "{t}"
+    );
+}
+
+#[test]
 fn repo_only_run_has_no_foreign_rows() {
     let mut a = sample();
     a.screen = Screen::Running(RunState::new());

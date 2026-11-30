@@ -157,10 +157,12 @@ fn foreign_pane(
         };
         format!(" {name} ─ {done}/{total} ─ {status} ")
     } else {
-        let mark = match p.ok {
-            Some(true) => " ✓",
-            Some(false) => " ✗",
-            None => "",
+        let mark = match (p.ok, &p.current) {
+            (Some(true), _) => " ✓".to_string(),
+            (Some(false), _) => " ✗".to_string(),
+            (None, _) if p.checking => " ─ checking what was updated…".to_string(),
+            (None, Some(c)) => format!(" ─ updating {}", display_safe(c)),
+            (None, None) => String::new(),
         };
         format!(" {name} ─ {done}/{total}{mark} ")
     };

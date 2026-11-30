@@ -126,6 +126,9 @@ pub struct StageProg {
     pub skipped: Option<String>,
     /// The stage's last output lines.
     pub tail: VecDeque<String>,
+    /// Flatpak: flatpak has exited and the fresh check of what was updated runs; the
+    /// stage ends when it is done.
+    pub checking: bool,
 }
 
 impl StageProg {
@@ -324,6 +327,9 @@ impl RunState {
                 }
             }
             None => self.push_log(FLATPAK_UNCONFIRMED.into()),
+        }
+        if let Some(p) = &mut self.flatpak {
+            p.checking = false;
         }
     }
 

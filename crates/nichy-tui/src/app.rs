@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const REMOVE_PKGS_WARNING: &str =
     "Skipping these leaves a partial upgrade, which can break your system.";
 
+/// Shown on a stop request while the check after the flatpak stage runs.
+pub const FLATPAK_CHECKING: &str = "flatpak has finished; checking what was updated.";
 /// Shown in the CantStop popup; the same text as the helper's refusal log line.
 pub const CANT_STOP_MESSAGE: &str = nichy_proto::CANT_STOP;
 
@@ -558,6 +560,13 @@ impl App {
             let quit_key = ctrl_c || (self.popup.is_none() && k.code == KeyCode::Char('q'));
             if quit_key {
                 if self.popup.is_some() && !matches!(self.popup, Some(Popup::CantStop)) {
+                    return Effect::None;
+                }
+                if rs.foreign_stage == Some(ForeignStage::Flatpak)
+                    && rs.flatpak.as_ref().is_some_and(|p| p.checking)
+                {
+                    // Nothing left to stop: flatpak has exited.
+                    self.show_toast(FLATPAK_CHECKING, now);
                     return Effect::None;
                 }
                 if let Some(fs) = rs.foreign_stage {
@@ -1356,6 +1365,16 @@ impl App {
         }
     }
 
+    /// flatpak has exited; the check of what it updated runs until
+    /// [`Self::set_flatpak_updated`].
+    pub fn begin_flatpak_check(&mut self) {
+        if let Screen::Running(rs) = &mut self.screen
+            && let Some(p) = &mut rs.flatpak
+        {
+            p.checking = true;
+        }
+    }
+
     /// Marks a foreign stage as the one running now (for the step line).
     pub fn begin_foreign_stage(&mut self, s: ForeignStage) {
         if let Screen::Running(rs) = &mut self.screen {
@@ -1905,6 +1924,31 @@ mod tests {
         let mut a = both();
         a.foreign_stage_skipped(ForeignStage::Aur, "nothing".into());
         assert!(a.popup.is_none(), "{:?}", a.popup);
+    }
+
+    #[test]
+    fn quit_during_the_flatpak_check_explains_instead_of_asking() {
+        let mut a = running(Stage::Sync);
+        a.screen = Screen::Running(RunState::for_run(
+            false,
+            &[],
+            &["org.x//stable".to_string()],
+        ));
+        a.begin_flatpak_check();
+        for k in [ch('q'), ctrl_c()] {
+            assert_eq!(a.handle_key(k), Effect::None);
+            assert!(a.popup.is_none(), "{:?}", a.popup);
+            assert_eq!(
+                a.toast.as_ref().map(|t| t.0.as_str()),
+                Some("flatpak has finished; checking what was updated.")
+            );
+        }
+        // The check's result ends the checking state.
+        a.set_flatpak_updated(Some(vec![]));
+        let Screen::Running(rs) = &a.screen else {
+            panic!()
+        };
+        assert!(!rs.flatpak.as_ref().unwrap().checking);
     }
 
     #[test]
