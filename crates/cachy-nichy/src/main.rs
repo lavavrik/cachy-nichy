@@ -2032,8 +2032,9 @@ mod tests {
 
     /// A fake `arch-update --check` with upstream's notify-if-different logic: it
     /// "finds" `updates` and touches `notified` when the list differs from the last one.
+    /// A fake `arch-update --check`, run as `/bin/bash <script>`: the freshly written
+    /// script is never exec'd, so a concurrent fork can't make it busy (ETXTBSY).
     fn fake_check(dir: &Path, state: &Path, updates: &str) -> std::process::Command {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("arch-update");
         let body = format!(
             "#!/bin/bash\nset -e\ncd '{st}'\ncp last_updates_check '{d}/seen' 2>/dev/null || true\n\
@@ -2048,9 +2049,8 @@ mod tests {
             u = updates,
         );
         std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut c = std::process::Command::new(script);
-        c.arg("--check");
+        let mut c = std::process::Command::new("/bin/bash");
+        c.arg(script).arg("--check");
         c
     }
 

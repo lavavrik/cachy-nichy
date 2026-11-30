@@ -34,13 +34,51 @@ fn args_of(dir: &Path, name: &str) -> Option<String> {
         .map(|s| s.trim_end().to_string())
 }
 
+/// Runs the launcher, which must exec the freshly written fakes itself. A fork in a
+/// concurrent test can briefly hold a fake open for writing, and the exec then fails
+/// with ETXTBSY ("Text file busy"); that run is retried.
 fn run(bin: &Path, fallback: &Path, args: &[&str]) -> Output {
-    Command::new(launcher())
-        .args(args)
-        .env("CACHY_NICHY_BIN", bin)
-        .env("ARCH_UPDATE_BIN", fallback)
-        .output()
-        .unwrap()
+    let once = || {
+        Command::new(launcher())
+            .args(args)
+            .env("CACHY_NICHY_BIN", bin)
+            .env("ARCH_UPDATE_BIN", fallback)
+            // An untranslated "Text file busy" to look for.
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap()
+    };
+    for _ in 0..40 {
+        let out = once();
+        if !text_file_busy(&out) {
+            return out;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    once()
+}
+
+fn text_file_busy(out: &Output) -> bool {
+    String::from_utf8_lossy(&out.stderr).contains("Text file busy")
+}
+
+#[test]
+fn a_fake_busy_at_first_is_retried() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = fake(d.path(), "cachy-nichy", 0);
+    let au = fake(d.path(), "arch-update", 0);
+    // Open for writing, as a concurrent fork's copy of the fd would be: exec fails
+    // with ETXTBSY until it is closed.
+    let w = std::fs::OpenOptions::new().write(true).open(&bin).unwrap();
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(w);
+    });
+    let out = run(&bin, &au, &["--check"]);
+    h.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(args_of(d.path(), "cachy-nichy").as_deref(), Some("--check"));
+    assert_eq!(args_of(d.path(), "arch-update"), None);
 }
 
 #[test]
