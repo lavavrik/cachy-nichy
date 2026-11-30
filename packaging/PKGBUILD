@@ -3,7 +3,7 @@
 
 pkgname=cachy-nichy
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc="A terminal updater for CachyOS that replaces cachy-update's update step"
 arch=('x86_64')
 url=''

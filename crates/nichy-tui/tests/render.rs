@@ -64,8 +64,8 @@ fn updates_screen_shows_list_and_detail() {
     let t = text(&a, 120, 30);
     assert!(t.contains("Updates · 3 repo · 1 held"), "{t}");
     assert!(t.contains("⏸ mesa"), "{t}");
-    assert!(t.contains("○ libxkbcommon"), "{t}");
-    assert!(t.contains("● linux-cachyos"), "{t}");
+    assert!(t.contains("↳ libxkbcommon"), "{t}");
+    assert!(t.contains("★ linux-cachyos"), "{t}");
     assert!(t.contains("1.0-1 → 1.1-1"), "{t}");
     assert!(t.contains("  ⚠ kernel: reboot after"), "{t}");
     assert!(t.contains("mesa  1.0-1 → 1.1-1   (2.0 MiB)"), "{t}");

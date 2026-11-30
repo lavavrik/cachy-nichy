@@ -62,9 +62,9 @@ fn draw_rows(f: &mut Frame, app: &App, area: Rect) {
         let marker = if u.held {
             "⏸"
         } else if u.info.explicit {
-            "●"
+            "★"
         } else {
-            "○"
+            "↳"
         };
         let vers = format!("{} → {}", format::display_safe(&u.old), format::display_safe(&u.new));
         let name_w = w.saturating_sub(2 + 2 + vers.width()).max(1);

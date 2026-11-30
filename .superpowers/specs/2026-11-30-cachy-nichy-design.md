@@ -156,17 +156,17 @@ Puppy-style layout: list on the left, details on the right, footer with keys.
  Updates · 47 repo · 3 AUR · 2 flatpak            ⟳ checked 12 min ago
  ⓘ Arch news (Nov 28): ... (n to read)
 ┌──────────────────────────────────┬────────────────────────────────────┐
-│ ● linux-cachyos   7.3.6 → 7.3.7  │ mesa  25.2.4 → 25.3.0   (12.4 MiB) │
+│ ★ linux-cachyos   7.3.6 → 7.3.7  │ mesa  25.2.4 → 25.3.0   (12.4 MiB) │
 │   ⚠ kernel: reboot after         │ Open-source OpenGL/Vulkan drivers  │
-│ ● mesa           25.2.4 → 25.3.0 │                                    │
-│ ○ libxkbcommon    1.11 → 1.12    │ Why installed: dependency of       │
+│ ★ mesa           25.2.4 → 25.3.0 │                                    │
+│ ↳ libxkbcommon    1.11 → 1.12    │ Why installed: dependency of       │
 │ ⏸ some-pkg  held back            │   kwin, firefox, steam (+14)       │
-│ ● firefox        146.0 → 146.0.1 │ You installed: no                  │
+│ ★ firefox        146.0 → 146.0.1 │ You installed: no                  │
 │ ── AUR ──                        │ Services that restart: none        │
 │ [x] paru-bin     2.2.1 → 2.2.2   │ Upstream: https://mesa3d.org       │
 │ ── Flatpak ──                    │ Arch news mentioning it: —         │
 └──────────────────────────────────┴────────────────────────────────────┘
- ● you installed  ○ dependency   u update  h hold  / filter  c cleanup  ? help
+ ★ you installed  ↳ dependency   u update  h hold  / filter  c cleanup  ? help
 ```
 
 - **Finding updates without root:** like `checkupdates`, sync a copy of the sync
