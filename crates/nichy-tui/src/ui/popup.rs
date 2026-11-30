@@ -75,6 +75,7 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
     let block = super::pane(t, &title, true);
     let inner = block.inner(r);
     f.render_widget(block, r);
+    app.popup_max_scroll.set(0);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -90,6 +91,7 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
         scroll = end.saturating_sub(viewport);
     }
     let scroll = scroll.min(max_scroll);
+    app.popup_max_scroll.set(to_u16(max_scroll));
     let body = Rect { height: to_u16(viewport), ..inner };
     f.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((to_u16(scroll), 0)),

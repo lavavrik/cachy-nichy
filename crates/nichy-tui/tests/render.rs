@@ -278,3 +278,55 @@ fn question_options_stay_visible_in_short_terminal() {
     let t = text(&a, 80, 12);
     assert!(t.contains("26. prov25"), "{t}");
 }
+
+fn key(c: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+    crossterm::event::KeyEvent::from(c)
+}
+
+#[test]
+fn long_wrapped_news_body_scrolls_to_end() {
+    let mut a = sample();
+    let body = (0..400).map(|i| format!("w{i:03}")).collect::<Vec<_>>().join(" ");
+    a.news = vec![NewsItem {
+        title: "T".into(),
+        link: "l".into(),
+        date: chrono::NaiveDate::from_ymd_opt(2026, 3, 5).unwrap(),
+        body_text: format!("{body} LASTWORD"),
+    }];
+    a.popup = Some(Popup::News { idx: 0 });
+    assert!(!text(&a, 60, 20).contains("LASTWORD"));
+    for _ in 0..50 {
+        text(&a, 60, 20);
+        a.handle_key(key(crossterm::event::KeyCode::PageDown));
+    }
+    assert!(text(&a, 60, 20).contains("LASTWORD"));
+}
+
+#[test]
+fn scroll_up_is_immediate_after_overshoot() {
+    let mut a = plan_app(200);
+    text(&a, 80, 24);
+    for _ in 0..50 {
+        a.handle_key(key(crossterm::event::KeyCode::PageDown));
+        text(&a, 80, 24);
+    }
+    let max = a.popup_max_scroll.get();
+    assert_eq!(a.popup_scroll, max);
+    a.handle_key(key(crossterm::event::KeyCode::Char('k')));
+    assert_eq!(a.popup_scroll, max - 1);
+}
+
+#[test]
+fn done_log_toggle_renders() {
+    let mut a = sample();
+    a.screen = Screen::Done(DoneState {
+        ok: true,
+        kernel_updated: true,
+        log_tail: vec!["tail-line".into()],
+        ..Default::default()
+    });
+    assert!(text(&a, 100, 24).contains("A new kernel was installed"));
+    a.handle_key(key(crossterm::event::KeyCode::Char('l')));
+    let t = text(&a, 100, 24);
+    assert!(!t.contains("A new kernel was installed") && t.contains("tail-line"), "{t}");
+}

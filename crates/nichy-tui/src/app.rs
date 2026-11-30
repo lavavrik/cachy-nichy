@@ -73,6 +73,8 @@ pub struct App {
     pub log_expanded: bool,
     /// First visible row of a scrollable popup (Plan, News).
     pub popup_scroll: u16,
+    /// Largest useful `popup_scroll`, set by the popup renderer each frame.
+    pub popup_max_scroll: std::cell::Cell<u16>,
 }
 
 /// pacman's default answer for a question, as the initial popup selection.
@@ -137,6 +139,7 @@ impl App {
             split: Split::default(),
             log_expanded: false,
             popup_scroll: 0,
+            popup_max_scroll: std::cell::Cell::new(0),
         }
     }
 
@@ -339,14 +342,8 @@ impl App {
         let Some(popup) = self.popup.clone() else {
             return Effect::None;
         };
-        let scroll_max = match &popup {
-            Popup::Plan { install, remove, .. } => Some((install.len() + remove.len() + 8).min(u16::MAX as usize) as u16),
-            Popup::News { idx } => self
-                .news
-                .get(*idx)
-                .map(|n| (n.body_text.lines().count() + 3).min(u16::MAX as usize) as u16),
-            _ => None,
-        };
+        let scroll_max = matches!(popup, Popup::Plan { .. } | Popup::News { .. })
+            .then(|| self.popup_max_scroll.get());
         if let Some(max) = scroll_max {
             let delta: i32 = match k.code {
                 KeyCode::Down | KeyCode::Char('j') => 1,
@@ -704,6 +701,7 @@ mod tests {
     fn plan_popup_scrolls_and_resets() {
         let mut a = app_with(&[("a", &[])]);
         a.popup = Some(Popup::Plan { install: vec![], remove: vec![], download_total: 0 });
+        a.popup_max_scroll.set(8);
         a.handle_key(ch('j'));
         a.handle_key(key(KeyCode::PageDown));
         assert_eq!(a.popup_scroll, 8);
