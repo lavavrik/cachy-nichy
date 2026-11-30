@@ -13,6 +13,9 @@ const METER_WINDOW: Duration = Duration::from_secs(3);
 /// After an AUR install line, pacman may be mid-transaction for this long: the AUR
 /// stage can't be stopped then.
 pub const INSTALL_GRACE: Duration = Duration::from_secs(30);
+/// Logged when the local db can't be read after the AUR stage.
+pub const AUR_DB_UNREADABLE: &str =
+    "Couldn't read the package database; AUR updates stay listed until the next check.";
 /// Logged when the check after the flatpak stage failed.
 pub const FLATPAK_UNCONFIRMED: &str =
     "Couldn't confirm which flatpaks were updated; they stay listed until the next check.";
@@ -296,6 +299,18 @@ impl RunState {
                 }
                 true
             }
+        }
+    }
+
+    /// See [`crate::app::App::set_aur_updated`].
+    pub fn set_aur_updated(&mut self, updated: Option<Vec<String>>) {
+        match updated {
+            Some(v) => {
+                if let Some(p) = &mut self.aur {
+                    p.updated = v;
+                }
+            }
+            None => self.push_log(AUR_DB_UNREADABLE.into()),
         }
     }
 

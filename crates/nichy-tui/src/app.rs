@@ -1338,13 +1338,12 @@ impl App {
         }
     }
 
-    /// Records which AUR packages the local db shows updated after the AUR stage. The
+    /// Records which AUR packages the local db shows updated after the AUR stage
+    /// (`None`: the db couldn't be read, so nothing counts and the log says so). The
     /// caller reads the db right before passing the stage's `Done`.
-    pub fn set_aur_updated(&mut self, updated: Vec<String>) {
-        if let Screen::Running(rs) = &mut self.screen
-            && let Some(p) = &mut rs.aur
-        {
-            p.updated = updated;
+    pub fn set_aur_updated(&mut self, updated: Option<Vec<String>>) {
+        if let Screen::Running(rs) = &mut self.screen {
+            rs.set_aur_updated(updated);
         }
     }
 
@@ -3296,6 +3295,26 @@ mod foreign_tests {
     }
 
     #[test]
+    fn an_unreadable_db_after_the_aur_stage_is_logged() {
+        let mut a = plain(&[], &[], &[]);
+        a.screen = Screen::Running(RunState::for_run(false, &s(&["aa"]), &[]));
+        a.set_aur_targets(s(&["aa"]));
+        a.set_aur_updated(None);
+        a.on_stage_line(StageLine::Done {
+            ok: true,
+            code: Some(0),
+        });
+        let Screen::Done(d) = &a.screen else { panic!() };
+        assert!(d.aur.as_ref().unwrap().updated.is_empty());
+        assert!(
+            d.log_tail.iter().any(|l| l
+                == "Couldn't read the package database; AUR updates stay listed until the next check."),
+            "{:?}",
+            d.log_tail
+        );
+    }
+
+    #[test]
     fn aur_failure_offers_terminal_handoff() {
         let mut a = plain(&[], &[], &[]);
         a.aur_pins = vec![("aa".into(), "c-aa".into()), ("ab".into(), "c-ab".into())];
@@ -3310,7 +3329,7 @@ mod foreign_tests {
         a.on_stage_line(aur(AurLine::Built("ab".into())));
         // After the stage the local db says only `aa` is at its new version: `ab`
         // was built but never installed.
-        a.set_aur_updated(s(&["aa"]));
+        a.set_aur_updated(Some(s(&["aa"])));
         assert_eq!(
             a.on_stage_line(StageLine::Done {
                 ok: false,

@@ -1070,7 +1070,8 @@ impl Tui {
                                 stages::aur_updated(&ConfPaths::default(), &rows)
                             })
                             .await
-                            .unwrap_or_default();
+                            .ok()
+                            .flatten();
                             self.app.set_aur_updated(updated);
                         }
                     }

@@ -175,15 +175,16 @@ pub fn handoff_targets(
 }
 
 /// The AUR entries the local db shows at (or above) their new version, by `vercmp`.
-/// Read right after the AUR stage; an unreadable db counts nothing as updated.
-pub fn aur_updated(conf: &ConfPaths, rows: &[(ForeignUpdate, bool)]) -> Vec<String> {
-    let Ok((alpm, _)) = nichy_alpm::open(conf) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .filter(|(u, _)| nichy_alpm::installed_at_least(&alpm, &u.name, &u.new))
-        .map(|(u, _)| u.name.clone())
-        .collect()
+/// Read right after the AUR stage. `None` when the db can't be read: then nothing is
+/// known to be updated.
+pub fn aur_updated(conf: &ConfPaths, rows: &[(ForeignUpdate, bool)]) -> Option<Vec<String>> {
+    let (alpm, _) = nichy_alpm::open(conf).ok()?;
+    Some(
+        rows.iter()
+            .filter(|(u, _)| nichy_alpm::installed_at_least(&alpm, &u.name, &u.new))
+            .map(|(u, _)| u.name.clone())
+            .collect(),
+    )
 }
 
 /// AUR entries still pending after the AUR stage: all but those the local db showed
@@ -619,7 +620,7 @@ mod tests {
             (fu_v("gone", "2-1"), true),
             (fu_v("held", "2-1"), false),
         ];
-        let updated = aur_updated(&conf_of(&sys), &rows);
+        let updated = aur_updated(&conf_of(&sys), &rows).unwrap();
         assert_eq!(updated, s(&["aa", "newer"]));
         // Both were built; only what the local db shows at the new version is removed.
         let mut p = prog(&["aa", "foo"], &["aa", "foo"], Some(false));
@@ -633,12 +634,12 @@ mod tests {
         let mut refused = prog(&["aa"], &[], Some(false));
         refused.error = Some("changed".into());
         assert_eq!(aur_remaining(&rows, &refused).len(), 5);
-        // An unreadable db updates nothing.
+        // An unreadable db: nothing is known to be updated.
         let bad = nichy_alpm::ConfPaths {
             conf: sys.dir.path().join("missing.conf"),
             dbpath_override: None,
         };
-        assert!(aur_updated(&bad, &rows).is_empty());
+        assert_eq!(aur_updated(&bad, &rows), None);
     }
 
     fn fpb(app: &str, branch: &str) -> FlatpakUpdate {
