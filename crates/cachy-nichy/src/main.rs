@@ -200,11 +200,14 @@ fn record_success(paths: &Paths, today: NaiveDate, remaining: &[String], done: &
 }
 
 /// Saves the holds and drops held packages from the tray state. Returns a toast on failure.
+/// Packages whose hold was released go back into the tray state.
 fn save_holds(paths: &Paths, holds: &Holds) -> Option<String> {
+    let before = Holds::load(paths).map(|h| h.held).unwrap_or_default();
     if let Err(e) = holds.save(paths) {
         return Some(format!("Couldn't save holds: {e:#}"));
     }
-    tray::filter_held(paths, &holds.held)
+    let released: BTreeSet<String> = before.difference(&holds.held).cloned().collect();
+    tray::release_holds(paths, &released, &holds.held)
         .err()
         .map(|e| format!("Couldn't update the tray state: {e:#}"))
 }
@@ -769,6 +772,25 @@ mod tests {
             std::fs::read_to_string(p.state_dir.join("last_updates_check")).unwrap(),
             "foo 1 -> 2\n"
         );
+    }
+
+    #[test]
+    fn save_holds_puts_a_released_package_back_in_the_tray() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(d.path());
+        std::fs::create_dir_all(&p.state_dir).unwrap();
+        let read = |n: &str| std::fs::read_to_string(p.state_dir.join(n)).unwrap();
+        std::fs::write(p.state_dir.join("last_updates_check_packages"), "mesa 1 -> 2\nfoo 1 -> 2\n").unwrap();
+        std::fs::write(p.state_dir.join("last_updates_check"), "mesa 1 -> 2\nfoo 1 -> 2\n").unwrap();
+        let mut h = Holds::default();
+        h.toggle("mesa");
+        assert_eq!(save_holds(&p, &h), None);
+        assert_eq!(read("last_updates_check"), "foo 1 -> 2\n");
+        h.toggle("mesa");
+        assert_eq!(save_holds(&p, &h), None);
+        assert!(Holds::load(&p).unwrap().held.is_empty());
+        assert_eq!(read("last_updates_check"), "mesa 1 -> 2\nfoo 1 -> 2\n");
+        assert_eq!(read("last_updates_check_packages"), "foo 1 -> 2\nmesa 1 -> 2\n");
     }
 
     #[test]

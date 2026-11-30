@@ -144,6 +144,29 @@ pub fn save_unfiltered(p: &Paths) -> Result<()> {
     }
 }
 
+/// After holds were released: put the released packages' lines back from the unfiltered
+/// copy (if there is one), then filter with the remaining holds and refresh the icon.
+/// The unfiltered copy only has the combined list, so released lines go back into
+/// `last_updates_check_packages` (holds are on repo packages) unless a sub-list has them.
+pub fn release_holds(p: &Paths, released: &BTreeSet<String>, held: &BTreeSet<String>) -> Result<()> {
+    if let Some(unfiltered) = read(p, UNFILTERED) {
+        let present: BTreeSet<String> = [PACKAGES, AUR, FLATPAK]
+            .iter()
+            .filter_map(|n| read(p, n))
+            .flat_map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
+            .collect();
+        let back = keep_lines(&unfiltered, |w| released.contains(w));
+        let back: String = back.lines().filter(|l| !present.contains(*l)).map(|l| format!("{l}\n")).collect();
+        if !back.is_empty() {
+            let mut pkgs = keep_lines(&read(p, PACKAGES).unwrap_or_default(), |_| true);
+            pkgs.push_str(&back);
+            write_atomic(p, PACKAGES, &pkgs)?;
+        }
+        write_atomic(p, ALL, &unfiltered)?;
+    }
+    filter_held(p, held)
+}
+
 /// Drop held packages from the pending-update lists and refresh the icon.
 /// Saves the unfiltered list first if there is no copy yet.
 pub fn filter_held(p: &Paths, held: &BTreeSet<String>) -> Result<()> {
@@ -310,6 +333,47 @@ mod tests {
         after_successful_update(&p, today, &["foo".to_string()]).unwrap();
         assert_eq!(r(&p, UNFILTERED), "foo 1 -> 2\n");
         assert_eq!(r(&p, UNFILTERED), r(&p, "last_updates_check"));
+    }
+
+    #[test]
+    fn released_holds_come_back_from_the_side_file() {
+        let (_d, p) = setup();
+        w(&p, "last_updates_check_packages", "mesa 1 -> 2\nfoo 1 -> 2\nlinux 1 -> 2\n");
+        w(&p, "last_updates_check_aur", "yay 1 -> 2\n");
+        w(&p, "last_updates_check", "mesa 1 -> 2\nfoo 1 -> 2\nlinux 1 -> 2\nyay 1 -> 2\n");
+        w(&p, "tray_icon", "cachy-update_updates-available-blue\n");
+        let all: BTreeSet<String> = ["mesa".to_string(), "foo".to_string(), "linux".to_string()].into();
+        let yay: BTreeSet<String> = ["yay".to_string()].into();
+        let both: BTreeSet<String> = all.union(&yay).cloned().collect();
+        filter_held(&p, &both).unwrap();
+        assert_eq!(r(&p, "last_updates_check"), "");
+        assert_eq!(r(&p, "tray_icon"), "cachy-update-blue\n");
+
+        let released: BTreeSet<String> = ["mesa".to_string()].into();
+        let held: BTreeSet<String> = ["foo".to_string(), "linux".to_string(), "yay".to_string()].into();
+        release_holds(&p, &released, &held).unwrap();
+        assert_eq!(r(&p, "last_updates_check"), "mesa 1 -> 2\n");
+        assert_eq!(r(&p, "last_updates_check_packages"), "mesa 1 -> 2\n");
+        assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-blue\n");
+        // The side file still holds the full list.
+        assert_eq!(r(&p, UNFILTERED), "mesa 1 -> 2\nfoo 1 -> 2\nlinux 1 -> 2\nyay 1 -> 2\n");
+
+        let released: BTreeSet<String> = ["linux".to_string()].into();
+        let held: BTreeSet<String> = ["foo".to_string(), "yay".to_string()].into();
+        release_holds(&p, &released, &held).unwrap();
+        assert_eq!(r(&p, "last_updates_check"), "mesa 1 -> 2\nlinux 1 -> 2\n");
+        assert_eq!(r(&p, "last_updates_check_packages"), "mesa 1 -> 2\nlinux 1 -> 2\n");
+    }
+
+    #[test]
+    fn release_without_a_side_file_just_filters() {
+        let (_d, p) = setup();
+        w(&p, "last_updates_check_packages", "foo 1 -> 2\n");
+        w(&p, "last_updates_check", "foo 1 -> 2\n");
+        let released: BTreeSet<String> = ["mesa".to_string()].into();
+        release_holds(&p, &released, &BTreeSet::new()).unwrap();
+        assert_eq!(r(&p, "last_updates_check"), "foo 1 -> 2\n");
+        assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-blue\n");
     }
 
     #[test]
