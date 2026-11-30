@@ -939,6 +939,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nichy-post"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "nichy-proto"
 version = "0.1.0"
 dependencies = [
