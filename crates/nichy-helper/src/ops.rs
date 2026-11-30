@@ -337,9 +337,39 @@ enum Place {
 /// times. Symlinks are never followed: `src` is opened with O_NOFOLLOW, and the copy is
 /// written to a new temp file next to `dst`, then renamed over it (a symlink at `dst` is
 /// replaced, not written through) or, with [`Place::NoReplace`], hard-linked to it (an
-/// existing `dst` is an error). The directory is fsynced afterwards. On error `dst` is
-/// untouched and the temp file removed.
-fn copy_preserving(src: &Path, dst: &Path, place: Place, warn: &dyn Fn(String)) -> io::Result<()> {
+/// existing `dst` is an error). The directory is fsynced afterwards. On
+/// [`CopyError::NotPlaced`] `dst` is untouched and the temp file removed; on
+/// [`CopyError::Unsynced`] the copy is in place but the folder sync failed.
+fn copy_preserving(
+    src: &Path,
+    dst: &Path,
+    place: Place,
+    warn: &dyn Fn(String),
+) -> Result<(), CopyError> {
+    copy_to_place(src, dst, place, warn).map_err(CopyError::NotPlaced)?;
+    let dir = dst.parent().unwrap_or(Path::new("/"));
+    sync_dir(dir).map_err(CopyError::Unsynced)
+}
+
+/// Why [`copy_preserving`] failed: before or after the copy was put at `dst`.
+#[derive(Debug)]
+enum CopyError {
+    /// Nothing changed at `dst`.
+    NotPlaced(io::Error),
+    /// The copy is at `dst`; only the folder's fsync failed.
+    Unsynced(io::Error),
+}
+
+impl std::fmt::Display for CopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CopyError::NotPlaced(e) | CopyError::Unsynced(e) => e.fmt(f),
+        }
+    }
+}
+
+/// [`copy_preserving`] up to putting the copy in place, without the folder sync.
+fn copy_to_place(src: &Path, dst: &Path, place: Place, warn: &dyn Fn(String)) -> io::Result<()> {
     let mut from = std::fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -390,7 +420,21 @@ fn copy_preserving(src: &Path, dst: &Path, place: Place, warn: &dyn Fn(String)) 
             tmp.display()
         ));
     }
-    written?;
+    written
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: make [`sync_dir`] fail, as if the folder couldn't be synced.
+    static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// fsyncs the folder `dir`.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_DIR_SYNC.get() {
+        return Err(io::Error::other("injected sync failure"));
+    }
     std::fs::File::open(dir)?.sync_all()
 }
 
@@ -596,13 +640,23 @@ fn restore_in(prefix: &str, backups_root: &Path, original: &str) -> Result<(), S
     } else {
         None
     };
-    copy_preserving(&saved, path, Place::Replace, &|_| {}).map_err(|e| {
-        // The original is untouched: drop the extra name it was given.
-        if let Some(p) = &kept {
-            let _ = std::fs::remove_file(p);
+    match copy_preserving(&saved, path, Place::Replace, &|_| {}) {
+        Ok(()) => Ok(()),
+        // Restored: the .pacnew is now the only name of the replaced version; keep it.
+        Err(CopyError::Unsynced(e)) => Err(format!(
+            "Restored {original}, but couldn't sync the folder: {e}"
+        )),
+        Err(CopyError::NotPlaced(e)) => {
+            // The original is untouched: drop the extra name it was given.
+            if let Some(p) = &kept {
+                let _ = std::fs::remove_file(p);
+            }
+            Err(format!(
+                "Couldn't restore {original} from {}: {e}",
+                saved.display()
+            ))
         }
-        format!("Couldn't restore {original} from {}: {e}", saved.display())
-    })
+    }
 }
 
 /// Before restoring `saved` over `original`: if the current file differs from it, gives
@@ -611,18 +665,9 @@ fn restore_in(prefix: &str, backups_root: &Path, original: &str) -> Result<(), S
 /// the original name away from it, so the current file ends up only at the `.pacnew`.
 /// Returns the `.pacnew` path if it was made.
 fn keep_as_pacnew(original: &str, saved: &Path) -> Result<Option<String>, String> {
-    let read = |p: &Path| {
-        std::fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(p)
-            .and_then(|mut f| {
-                let mut b = Vec::new();
-                io::Read::read_to_end(&mut f, &mut b).map(|_| b)
-            })
-            .map_err(|e| format!("Couldn't restore {original}: {e}"))
-    };
-    if read(Path::new(original))? == read(saved)? {
+    if same_content(Path::new(original), saved)
+        .map_err(|e| format!("Couldn't restore {original}: {e}"))?
+    {
         return Ok(None);
     }
     let pending = format!("{original}.pacnew");
@@ -632,6 +677,41 @@ fn keep_as_pacnew(original: &str, saved: &Path) -> Result<Option<String>, String
         Err(e) => Err(format!(
             "Couldn't restore {original}: couldn't keep the current version as {pending}: {e}"
         )),
+    }
+}
+
+/// Whether regular files `a` and `b` (opened without following symlinks) hold the same
+/// bytes: sizes first, then contents in 64 KiB chunks.
+fn same_content(a: &Path, b: &Path) -> io::Result<bool> {
+    use io::Read;
+    let open = |p: &Path| {
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(p)
+    };
+    let (mut fa, mut fb) = (open(a)?, open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let n = fa.read(&mut ba)?;
+        if n == 0 {
+            // Same size, so b should be at its end too (unless it grew meanwhile).
+            return Ok(fb.read(&mut bb[..1])? == 0);
+        }
+        // Read exactly n bytes of b to line up with a's chunk.
+        if let Err(e) = fb.read_exact(&mut bb[..n]) {
+            return if e.kind() == io::ErrorKind::UnexpectedEof {
+                Ok(false)
+            } else {
+                Err(e)
+            };
+        }
+        if ba[..n] != bb[..n] {
+            return Ok(false);
+        }
     }
 }
 
@@ -1380,6 +1460,47 @@ mod tests {
         assert_eq!(restore_in(&prefix, &root, o), Ok(()));
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(&pending).unwrap(), "newer upstream");
+    }
+
+    #[test]
+    fn restore_keeps_the_pacnew_when_only_the_folder_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = format!("{}/etc/", dir.path().display());
+        let root = dir.path().join("backups");
+        let orig = dir.path().join("etc/a.conf");
+        let pending = dir.path().join("etc/a.conf.pacnew");
+        let o = orig.to_str().unwrap();
+        write_file(&backup_path(&root, STAMP, &orig), "mine", 0o644);
+        write_file(&orig, "upstream", 0o644);
+        FAIL_DIR_SYNC.set(true);
+        let res = restore_in(&prefix, &root, o);
+        FAIL_DIR_SYNC.set(false);
+        assert_eq!(
+            res,
+            Err(format!(
+                "Restored {o}, but couldn't sync the folder: injected sync failure"
+            ))
+        );
+        assert_eq!(std::fs::read_to_string(&orig).unwrap(), "mine");
+        // The upstream version's only name is kept.
+        assert_eq!(std::fs::read_to_string(&pending).unwrap(), "upstream");
+    }
+
+    #[test]
+    fn same_content_compares_sizes_then_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&a, &big).unwrap();
+        std::fs::write(&b, &big).unwrap();
+        assert!(same_content(&a, &b).unwrap());
+        let mut other = big.clone();
+        *other.last_mut().unwrap() ^= 1;
+        std::fs::write(&b, &other).unwrap();
+        assert!(!same_content(&a, &b).unwrap());
+        std::fs::write(&b, &big[..big.len() - 1]).unwrap();
+        assert!(!same_content(&a, &b).unwrap());
     }
 
     #[test]

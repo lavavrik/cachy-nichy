@@ -42,9 +42,9 @@ the red icon opens cachy-nichy instead of the chain of y/N prompts.
   mirrorlist with no active servers, a `pacman.conf` that drops repositories, a
   generated file) and refuses such a replace. A symlinked file is never replaced or
   merged. Before replacing or merging, the original is backed up under
-  `/var/lib/cachy-nichy/backups/`, and `u` restores it for files changed this session. Undoing a replace keeps the
-  replaced version as the `.pacnew` (unless one is already there), so it can be merged
-  later.
+  `/var/lib/cachy-nichy/backups/`, and `u` restores it for files changed this session.
+  Undoing a replace keeps the replaced version as the `.pacnew` (unless one is already
+  there), so it can be merged later.
 
 ## Install
 
