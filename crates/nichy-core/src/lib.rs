@@ -1,5 +1,6 @@
 pub mod aur;
 pub mod client;
+pub mod foreign;
 pub mod holds;
 pub mod news;
 pub mod paths;
