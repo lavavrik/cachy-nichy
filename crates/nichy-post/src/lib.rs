@@ -43,7 +43,9 @@ pub fn is_account_db(original: &str) -> bool {
 
 /// Why Replace is refused for an account database (the helper's error and the TUI's toast).
 pub fn account_db_refusal(original: &str) -> String {
-    format!("Refusing to replace {original}: it holds your user accounts. Use m to merge it with pacdiff.")
+    format!(
+        "Refusing to replace {original}: it holds your user accounts. Use m to merge it with pacdiff."
+    )
 }
 
 pub fn is_sensitive_config(original: &str) -> bool {
@@ -176,6 +178,189 @@ pub fn kernel_reboot_needed(modules_root: &Path, running_release: &str) -> bool 
         || !modules_root.join(running_release).is_dir()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignUpdate {
+    pub name: String,
+    pub old: String,
+    pub new: String,
+}
+
+/// Parses `paru -Qua` output (`name old -> new`), dropping `[ignored]` and malformed lines.
+pub fn parse_paru_qua(stdout: &str) -> Vec<ForeignUpdate> {
+    stdout
+        .lines()
+        .filter_map(|l| {
+            let t: Vec<&str> = l.split_whitespace().collect();
+            if t.last() == Some(&"[ignored]") {
+                return None;
+            }
+            match t.as_slice() {
+                [name, old, "->", new] => Some(ForeignUpdate {
+                    name: (*name).into(),
+                    old: (*old).into(),
+                    new: (*new).into(),
+                }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatpakUpdate {
+    pub app: String,
+    pub branch: String,
+    pub origin: String,
+    pub old: String,
+    pub new: String,
+    pub installation: String,
+}
+
+/// One pattern per non-empty line of `flatpak mask`.
+pub fn parse_flatpak_mask(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Glob match where `*` matches any run of characters.
+fn glob_match(pat: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == text;
+    }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !text.starts_with(first) {
+        return false;
+    }
+    let mut rest = &text[first.len()..];
+    for p in &parts[1..parts.len() - 1] {
+        match rest.find(p) {
+            Some(i) => rest = &rest[i + p.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
+pub fn parse_flatpak_updates(remote_ls: &str, list: &str, masks: &[String]) -> Vec<FlatpakUpdate> {
+    let installed: Vec<Vec<&str>> = list.lines().map(|l| l.split('\t').collect()).collect();
+    remote_ls
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let app = f.first().copied().unwrap_or("").trim();
+            if app.is_empty() || f.len() < 3 {
+                return None;
+            }
+            if masks.iter().any(|m| glob_match(m, app)) {
+                return None;
+            }
+            let branch = f[2].trim();
+            let origin = f.get(3).copied().unwrap_or("").trim();
+            let inst = installed
+                .iter()
+                .find(|i| i.len() >= 3 && i[0].trim() == app && i[2].trim() == branch);
+            let old_v = inst.map_or("", |i| i[1].trim());
+            let pick = |v: &str| if v.is_empty() { branch } else { v }.to_string();
+            Some(FlatpakUpdate {
+                app: app.into(),
+                branch: branch.into(),
+                origin: origin.into(),
+                old: if inst.is_some() {
+                    pick(old_v)
+                } else {
+                    String::new()
+                },
+                new: pick(f[1].trim()),
+                installation: inst
+                    .and_then(|i| i.get(3))
+                    .map_or(String::new(), |s| s.trim().to_string()),
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AurLine {
+    Building(String),
+    Built(String),
+    Installing(String),
+    Other,
+}
+
+pub fn parse_paru_line(line: &str) -> AurLine {
+    let l = line.trim();
+    let name = |rest: &str| rest.split_whitespace().next().map(String::from);
+    if let Some(r) = l.strip_prefix("==> Making package:") {
+        return name(r).map_or(AurLine::Other, AurLine::Building);
+    }
+    if let Some(r) = l.strip_prefix("==> Finished making:") {
+        return name(r).map_or(AurLine::Other, AurLine::Built);
+    }
+    if let Some(r) = l.strip_prefix('(')
+        && let Some((prog, rest)) = r.split_once(')')
+        && let Some((i, n)) = prog.split_once('/')
+        && i.chars().all(|c| c.is_ascii_digit())
+        && n.chars().all(|c| c.is_ascii_digit())
+        && !i.is_empty()
+        && !n.is_empty()
+    {
+        let rest = rest.trim_start();
+        for verb in ["installing ", "upgrading "] {
+            if let Some(r) = rest.strip_prefix(verb) {
+                return name(r).map_or(AurLine::Other, AurLine::Installing);
+            }
+        }
+    }
+    AurLine::Other
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlatpakLine {
+    Updating(String),
+    Other,
+}
+
+/// Recognises flatpak's per-ref lines: `Updating org.x/...` and table rows such as
+/// ` 1. [✓] org.x ...` or ` 1.     org.x ...`.
+pub fn parse_flatpak_line(line: &str) -> FlatpakLine {
+    let l = line.trim();
+    let is_app = |s: &str| {
+        s.contains('.')
+            && !s.starts_with('.')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    if let Some(r) = l.strip_prefix("Updating ")
+        && let Some(t) = r.split_whitespace().next()
+    {
+        let app = t.split('/').next().unwrap_or(t);
+        if is_app(app) {
+            return FlatpakLine::Updating(app.into());
+        }
+    }
+    let digits = l.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0
+        && let Some(r) = l[digits..].strip_prefix('.')
+    {
+        let mut toks = r.split_whitespace();
+        let mut t = toks.next();
+        if t.is_some_and(|x| x.starts_with('[') && x.ends_with(']')) {
+            t = toks.next();
+        }
+        if let Some(t) = t
+            && is_app(t)
+        {
+            return FlatpakLine::Updating(t.into());
+        }
+    }
+    FlatpakLine::Other
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +467,94 @@ mod tests {
         std::fs::create_dir(t.path().join("6.18.65-1-cachyos-lts")).unwrap();
         assert!(kernel_reboot_needed(t.path(), "7.3.6-3-cachyos"));
         assert!(!kernel_reboot_needed(t.path(), "6.18.65-1-cachyos-lts"));
+    }
+
+    #[test]
+    fn paru_qua() {
+        let r = parse_paru_qua(
+            "  nct6687d-dkms-git r123-1 -> r130-1\nfoo 1-1 -> 2-1 [ignored]\njunk\n",
+        );
+        assert_eq!(
+            r,
+            vec![ForeignUpdate {
+                name: "nct6687d-dkms-git".into(),
+                old: "r123-1".into(),
+                new: "r130-1".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn flatpak_join_and_masks() {
+        let remote = "org.freedesktop.Platform\tfreedesktop-sdk-26.08.5\t26.08\tflathub\n\
+org.freedesktop.Platform.VAAPI.nvidia\t\t26.08\tflathub\n\
+com.discordapp.Discord\t1.0.172\tstable\tflathub\n\
+org.gtk.Gtk3theme.Adwaita\t3.22\t3.22\tflathub\n";
+        let list = "org.freedesktop.Platform\tfreedesktop-sdk-26.08.4\t26.08\tsystem\n\
+org.freedesktop.Platform.VAAPI.nvidia\t\t26.08\tsystem\n";
+        let r = parse_flatpak_updates(
+            remote,
+            list,
+            &[
+                "org.gtk.*".to_string(),
+                "com.discordapp.Discord".to_string(),
+            ],
+        );
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].old, "freedesktop-sdk-26.08.4");
+        assert_eq!(r[0].new, "freedesktop-sdk-26.08.5");
+        assert_eq!(r[0].installation, "system");
+        assert_eq!(r[0].origin, "flathub");
+        assert_eq!((r[1].old.as_str(), r[1].new.as_str()), ("26.08", "26.08"));
+        let r = parse_flatpak_updates(remote, "", &[]);
+        assert_eq!(r[2].old, "");
+        assert_eq!(r[2].new, "1.0.172");
+        assert_eq!(parse_flatpak_mask("a.b*\n\n  c.d \n"), vec!["a.b*", "c.d"]);
+    }
+
+    #[test]
+    fn paru_lines() {
+        use AurLine::*;
+        assert_eq!(
+            parse_paru_line("==> Making package: foo-git r1-1 (Mon 01 Jan)"),
+            Building("foo-git".into())
+        );
+        assert_eq!(
+            parse_paru_line("==> Finished making: foo-git r1-1 (Mon 01 Jan)"),
+            Built("foo-git".into())
+        );
+        assert_eq!(
+            parse_paru_line("(1/2) installing foo-git"),
+            Installing("foo-git".into())
+        );
+        assert_eq!(
+            parse_paru_line("(2/2) upgrading bar"),
+            Installing("bar".into())
+        );
+        assert_eq!(parse_paru_line("(1/2) checking keys"), Other);
+        assert_eq!(parse_paru_line("hello"), Other);
+    }
+
+    #[test]
+    fn flatpak_lines() {
+        use FlatpakLine::*;
+        assert_eq!(
+            parse_flatpak_line(" 1. [✓] org.freedesktop.Platform 26.08"),
+            Updating("org.freedesktop.Platform".into())
+        );
+        assert_eq!(
+            parse_flatpak_line(" 2.     com.x.App  stable  u  flathub"),
+            Updating("com.x.App".into())
+        );
+        assert_eq!(
+            parse_flatpak_line("Updating org.x.App/x86_64/stable"),
+            Updating("org.x.App".into())
+        );
+        assert_eq!(parse_flatpak_line("Installing… 50%"), Other);
+        assert_eq!(
+            parse_flatpak_line("Proceed with these changes? [Y/n]:"),
+            Other
+        );
+        assert_eq!(parse_flatpak_line("1. nodots"), Other);
     }
 }
