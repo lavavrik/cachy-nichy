@@ -146,7 +146,18 @@ fn setup_dirs() -> Result<setup::Dirs> {
 /// `--check`: arch-update's own check (notifications, AUR, flatpak), then drop held
 /// packages from the tray state. Exits with arch-update's status.
 fn run_check() -> ExitCode {
-    let status = std::process::Command::new("arch-update").arg("--check").status();
+    let mut cmd = std::process::Command::new("arch-update");
+    cmd.arg("--check");
+    ExitCode::from(check_with(cmd, &Paths::from_env()))
+}
+
+/// [`run_check`] with the command injected. Around the command, the unfiltered list is
+/// restored (so cachy-update notifies only on real changes) and saved again.
+fn check_with(mut cmd: std::process::Command, paths: &Paths) -> u8 {
+    if let Err(e) = tray::restore_unfiltered(paths) {
+        eprintln!("cachy-nichy: {e:#}");
+    }
+    let status = cmd.status();
     let code = match &status {
         Ok(s) => exit_code(s),
         Err(e) => {
@@ -154,16 +165,18 @@ fn run_check() -> ExitCode {
             1
         }
     };
-    let paths = Paths::from_env();
-    match Holds::load(&paths) {
+    if let Err(e) = tray::save_unfiltered(paths) {
+        eprintln!("cachy-nichy: couldn't save the update list: {e:#}");
+    }
+    match Holds::load(paths) {
         Ok(h) => {
-            if let Err(e) = tray::filter_held(&paths, &h.held) {
+            if let Err(e) = tray::filter_held(paths, &h.held) {
                 eprintln!("cachy-nichy: couldn't update the tray state: {e:#}");
             }
         }
         Err(e) => eprintln!("cachy-nichy: {e:#}"),
     }
-    ExitCode::from(code)
+    code
 }
 
 /// The exit code to pass on for a child's status (1 if it died from a signal).
@@ -794,6 +807,70 @@ mod tests {
         assert!(!must_keep_check_dir(false, CHECK_TIMEOUT * 2));
         assert!(!must_keep_check_dir(true, Duration::from_secs(1)));
         assert!(must_keep_check_dir(true, CHECK_TIMEOUT));
+    }
+
+    /// A fake `arch-update --check` with upstream's notify-if-different logic: it
+    /// "finds" `updates` and touches `notified` when the list differs from the last one.
+    fn fake_check(dir: &Path, state: &Path, updates: &str) -> std::process::Command {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("arch-update");
+        let body = format!(
+            "#!/bin/bash\nset -e\ncd '{st}'\ncp last_updates_check '{d}/seen' 2>/dev/null || true\n\
+             printf '{u}' > last_updates_check_packages\n\
+             touch last_updates_check last_updates_check_aur last_updates_check_flatpak\n\
+             update_available=$(cat last_updates_check_{{packages,aur,flatpak}})\n\
+             echo \"$update_available\" > current_updates_check\n\
+             if [ -n \"$update_available\" ] && ! diff current_updates_check last_updates_check >/dev/null; then\n\
+             touch '{d}/notified'\nfi\nmv -f current_updates_check last_updates_check\n",
+            st = state.display(),
+            d = dir.display(),
+            u = updates,
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut c = std::process::Command::new(script);
+        c.arg("--check");
+        c
+    }
+
+    #[test]
+    fn check_with_a_held_update_notifies_only_once() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(&d.path().join("home"));
+        std::fs::create_dir_all(&p.state_dir).unwrap();
+        let mut h = Holds::default();
+        h.toggle("mesa");
+        h.save(&p).unwrap();
+        let notified = d.path().join("notified");
+        let updates = "mesa 1 -> 2\\nfoo 1 -> 2\\n";
+        assert_eq!(check_with(fake_check(d.path(), &p.state_dir, updates), &p), 0);
+        assert!(notified.exists(), "first check notifies");
+        assert_eq!(
+            std::fs::read_to_string(p.state_dir.join("last_updates_check")).unwrap(),
+            "foo 1 -> 2\n"
+        );
+        std::fs::remove_file(&notified).unwrap();
+        assert_eq!(check_with(fake_check(d.path(), &p.state_dir, updates), &p), 0);
+        assert!(!notified.exists(), "nothing changed: no second notification");
+        assert_eq!(
+            std::fs::read_to_string(p.state_dir.join("last_updates_check")).unwrap(),
+            "foo 1 -> 2\n"
+        );
+    }
+
+    #[test]
+    fn check_with_restores_the_unfiltered_list_first() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(&d.path().join("home"));
+        std::fs::create_dir_all(&p.state_dir).unwrap();
+        std::fs::write(p.state_dir.join("last_updates_check"), "foo 1 -> 2\n").unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check.cachy-nichy-unfiltered"),
+            "mesa 1 -> 2\nfoo 1 -> 2\n",
+        )
+        .unwrap();
+        check_with(fake_check(d.path(), &p.state_dir, ""), &p);
+        assert_eq!(std::fs::read_to_string(d.path().join("seen")).unwrap(), "mesa 1 -> 2\nfoo 1 -> 2\n");
     }
 
     #[test]

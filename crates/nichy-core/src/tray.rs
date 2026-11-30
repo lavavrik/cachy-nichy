@@ -10,6 +10,9 @@ const FLATPAK: &str = "last_updates_check_flatpak";
 const ALL: &str = "last_updates_check";
 const ICON: &str = "tray_icon";
 const LAST_RUN: &str = "last_update_run";
+/// Unfiltered copy of `last_updates_check`, so cachy-update's "notify if the list
+/// changed" compares against the real previous list, not our held-filtered one.
+const UNFILTERED: &str = "last_updates_check.cachy-nichy-unfiltered";
 
 fn read(p: &Paths, name: &str) -> Option<String> {
     fs::read_to_string(p.state_dir.join(name)).ok()
@@ -120,12 +123,33 @@ pub fn after_successful_update(p: &Paths, today: NaiveDate, remaining_held: &[St
         }
     }
     write_atomic(p, ALL, &all)?;
+    write_atomic(p, UNFILTERED, &all)?;
     write_atomic(p, LAST_RUN, &format!("{}\n", today.format("%Y-%m-%d")))?;
     set_icon(p)
 }
 
+/// Before `arch-update --check`: put the unfiltered list back as `last_updates_check`.
+pub fn restore_unfiltered(p: &Paths) -> Result<()> {
+    match read(p, UNFILTERED) {
+        Some(s) => fs::write(p.state_dir.join(ALL), s).context("restoring last_updates_check"),
+        None => Ok(()),
+    }
+}
+
+/// After `arch-update --check`: keep an unfiltered copy of `last_updates_check`.
+pub fn save_unfiltered(p: &Paths) -> Result<()> {
+    match read(p, ALL) {
+        Some(s) => write_atomic(p, UNFILTERED, &s),
+        None => Ok(()),
+    }
+}
+
 /// Drop held packages from the pending-update lists and refresh the icon.
+/// Saves the unfiltered list first if there is no copy yet.
 pub fn filter_held(p: &Paths, held: &BTreeSet<String>) -> Result<()> {
+    if read(p, UNFILTERED).is_none() {
+        save_unfiltered(p)?;
+    }
     for name in [PACKAGES, AUR, ALL] {
         if let Some(s) = read(p, name) {
             write_atomic(p, name, &keep_lines(&s, |w| !held.contains(w)))?;
@@ -248,6 +272,44 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         after_successful_update(&p, today, &[]).unwrap();
         assert_eq!(ino(&p), before, "after_successful_update");
+    }
+
+    #[test]
+    fn filter_held_saves_the_unfiltered_list_once() {
+        let (_d, p) = setup();
+        w(&p, "last_updates_check", "mesa 1 -> 2\nfoo 1 -> 2\n");
+        let held: BTreeSet<String> = ["mesa".to_string()].into();
+        filter_held(&p, &held).unwrap();
+        assert_eq!(r(&p, UNFILTERED), "mesa 1 -> 2\nfoo 1 -> 2\n");
+        // An existing side file is the truth; filtering again doesn't overwrite it.
+        let held: BTreeSet<String> = ["mesa".to_string(), "foo".to_string()].into();
+        filter_held(&p, &held).unwrap();
+        assert_eq!(r(&p, UNFILTERED), "mesa 1 -> 2\nfoo 1 -> 2\n");
+        assert_eq!(r(&p, "last_updates_check"), "");
+    }
+
+    #[test]
+    fn save_and_restore_unfiltered() {
+        let (_d, p) = setup();
+        restore_unfiltered(&p).unwrap(); // no side file: nothing happens
+        assert!(!p.state_dir.join(ALL).exists());
+        w(&p, "last_updates_check", "a 1 -> 2\nb 1 -> 2\n");
+        save_unfiltered(&p).unwrap();
+        assert_eq!(r(&p, UNFILTERED), "a 1 -> 2\nb 1 -> 2\n");
+        w(&p, "last_updates_check", "b 1 -> 2\n");
+        restore_unfiltered(&p).unwrap();
+        assert_eq!(r(&p, "last_updates_check"), "a 1 -> 2\nb 1 -> 2\n");
+    }
+
+    #[test]
+    fn successful_update_rewrites_the_side_file() {
+        let (_d, p) = setup();
+        w(&p, "last_updates_check_packages", "foo 1 -> 2\nbar 1 -> 2\n");
+        w(&p, UNFILTERED, "foo 1 -> 2\nbar 1 -> 2\nbaz 1 -> 2\n");
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        after_successful_update(&p, today, &["foo".to_string()]).unwrap();
+        assert_eq!(r(&p, UNFILTERED), "foo 1 -> 2\n");
+        assert_eq!(r(&p, UNFILTERED), r(&p, "last_updates_check"));
     }
 
     #[test]
