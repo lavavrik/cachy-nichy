@@ -41,6 +41,10 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Popup::PacnewList { diff: Some(_), .. } => {
                 vec![("↑↓", "scroll"), ("esc", "back to list")]
             }
+            // A "Changed this session" row: only undo applies.
+            Popup::PacnewList { sel, .. } if *sel >= app.pacnew_paths().len() => {
+                vec![("u", "undo"), ("esc", "close")]
+            }
             Popup::PacnewList { sel, .. } => {
                 let mut v = vec![
                     ("j/k", "move"),
@@ -49,14 +53,10 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                     ("x", "delete"),
                     ("m", "merge"),
                 ];
-                let paths = app.pacnew_paths();
-                let changed = app.changed_originals();
-                let can_undo = match paths.get(*sel) {
-                    Some(p) => app.changed_this_session(p.strip_suffix(".pacnew").unwrap_or(p)),
-                    None => sel
-                        .checked_sub(paths.len())
-                        .is_some_and(|i| i < changed.len()),
-                };
+                // A pending row: undo if the file was changed (e.g. backed up for a merge).
+                let can_undo = app.pacnew_paths().get(*sel).is_some_and(|p| {
+                    app.changed_this_session(p.strip_suffix(".pacnew").unwrap_or(p))
+                });
                 if can_undo {
                     v.push(("u", "undo"));
                 }

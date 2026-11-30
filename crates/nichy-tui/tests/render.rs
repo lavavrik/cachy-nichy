@@ -1603,4 +1603,9 @@ fn changed_section_renders_and_is_selectable() {
     assert!(t.contains("Changed this session"), "{t}");
     assert!(t.contains("/etc/z  — changed (u to undo)"), "{t}");
     assert!(t.contains("u undo"), "{t}");
+    // Only the keys that do something on a changed row.
+    for k in ["j/k move", "d diff", "r replace", "x delete", "m merge"] {
+        assert!(!t.contains(k), "{k}: {t}");
+    }
+    assert!(t.contains("esc close"), "{t}");
 }
