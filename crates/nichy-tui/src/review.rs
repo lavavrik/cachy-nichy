@@ -116,13 +116,21 @@ impl ReviewState {
         self.scroll = 0;
     }
 
-    /// Stores the build files for every package built from `base`.
+    /// Stores the build files for every package built from `base`. Loaded material is
+    /// never replaced: what the user saw (and may have approved) is what gets built. A
+    /// fetch error may be replaced, and the user's own decision then resets.
     pub fn set_item(&mut self, base: &str, r: Result<ReviewItem, String>) {
         for e in self.items.iter_mut().filter(|e| e.info.base == base) {
-            // A package the AUR no longer has keeps its reason.
-            if e.reason.as_deref() != Some(MISSING_REASON) {
-                e.item = Some(r.clone());
+            match &e.item {
+                Some(Ok(_)) => continue,
+                // A package the AUR no longer has keeps its reason.
+                _ if e.reason.as_deref() == Some(MISSING_REASON) => continue,
+                // The user's own decision on the error resets; a drop caused by a
+                // dropped dependency stands.
+                Some(Err(_)) if e.reason.is_none() => e.decision = None,
+                Some(Err(_)) | None => {}
             }
+            e.item = Some(r.clone());
         }
     }
 

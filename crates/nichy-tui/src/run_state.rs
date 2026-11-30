@@ -159,6 +159,7 @@ impl RunState {
         rs.flatpak = (!flatpak.is_empty()).then(|| StageProg::new(flatpak));
         if !repo {
             // No helper runs: nothing to cancel, and the repo steps count as passed.
+            // The first foreign stage is the active one from the start.
             rs.stage = Stage::Done;
             rs.foreign_stage = rs.pending_foreign();
         }
@@ -230,10 +231,15 @@ impl RunState {
                 false
             }
             StageLine::Done { ok, .. } => {
-                // A stage that printed nothing yet is still the pending one.
-                let Some(s) = self.foreign_stage.take().or_else(|| self.pending_foreign()) else {
+                // Only the active stage closes, once: a stray Done must never end the
+                // next pending stage.
+                let Some(s) = self.foreign_stage else {
                     return false;
                 };
+                if self.prog(s).is_none_or(|p| p.ok.is_some()) {
+                    return false;
+                }
+                self.foreign_stage = None;
                 if let Some(p) = self.prog_mut(s) {
                     // An AUR stage's `current` may be an install still in progress;
                     // flatpak's is the last app updated.
@@ -245,7 +251,6 @@ impl RunState {
                     }
                     p.ok = Some(ok);
                 }
-                self.foreign_stage = self.pending_foreign();
                 true
             }
         }
@@ -259,7 +264,9 @@ impl RunState {
             p.error = Some(msg.clone());
         }
         self.push_log(msg);
-        self.foreign_stage = self.pending_foreign();
+        if self.foreign_stage == Some(s) {
+            self.foreign_stage = None;
+        }
     }
 
     /// True once the repo stage (if any) and every foreign stage have ended.
@@ -381,6 +388,7 @@ pub fn finish(rs: &RunState, e: &Event, kernels: &BTreeSet<String>) -> DoneState
         aur_failed,
         aur: rs.aur.clone(),
         flatpak: rs.flatpak.clone(),
+        aur_pins: Vec::new(),
     }
 }
 
@@ -423,6 +431,9 @@ pub struct DoneState {
     /// How the AUR and flatpak stages ended, when they were part of the run.
     pub aur: Option<StageProg>,
     pub flatpak: Option<StageProg>,
+    /// `(base, reviewed commit)` of the run's approved AUR packages, for re-verifying
+    /// before the terminal hand-off.
+    pub aur_pins: Vec<(String, String)>,
 }
 
 #[cfg(test)]
