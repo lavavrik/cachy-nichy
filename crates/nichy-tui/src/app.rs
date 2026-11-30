@@ -39,8 +39,8 @@ pub enum Popup {
     CantStop,
     Fallback { reason: String },
     Help,
-    /// Post-update: choose services to restart; `checked` indexes `post.restartable()`.
-    ServicesPick { checked: Vec<bool>, sel: usize },
+    /// Post-update: choose services to restart; `units` is captured when the popup opens.
+    ServicesPick { units: Vec<String>, checked: Vec<bool>, sel: usize },
     /// Post-update: the pending `.pacnew` files, with the diff of the selected one once loaded.
     PacnewList { sel: usize, diff: Option<String> },
     /// Default Yes, or No when `sensitive`.
@@ -103,6 +103,8 @@ pub struct App {
     pub conf: ArchUpdateConf,
     /// The post-update item a helper operation is running for, until its `Finished`.
     pub post_op: Option<ItemKind>,
+    /// The Done message for the running post-update operation.
+    post_op_done: String,
 }
 
 /// How long a toast stays in the footer.
@@ -182,6 +184,7 @@ impl App {
             toast: None,
             conf: ArchUpdateConf::default(),
             post_op: None,
+            post_op_done: String::new(),
         }
     }
 
@@ -342,14 +345,18 @@ impl App {
     }
 
     fn act_on_item(&mut self) -> Effect {
+        if self.post_op.is_some() {
+            return self.busy_toast();
+        }
         let Some(p) = self.post() else { return Effect::None };
         let Some((kind, _)) = p.items.get(p.sel) else { return Effect::None };
         let facts_ok = |f: fn(&PostFacts) -> bool| p.facts.as_ref().is_some_and(f);
         self.popup = match kind {
             ItemKind::Reboot => Some(Popup::ConfirmReboot),
             ItemKind::Services => {
-                let n = p.restartable().len();
-                (n > 0).then(|| Popup::ServicesPick { checked: vec![false; n], sel: 0 })
+                let units = p.restartable();
+                (!units.is_empty())
+                    .then(|| Popup::ServicesPick { checked: vec![false; units.len()], units, sel: 0 })
             }
             ItemKind::Pacnew => facts_ok(|f| f.pacnew.as_ref().is_ok_and(|v| !v.is_empty()))
                 .then_some(Popup::PacnewList { sel: 0, diff: None }),
@@ -360,9 +367,19 @@ impl App {
         Effect::None
     }
 
+    /// One post-update operation at a time.
+    fn busy_toast(&mut self) -> Effect {
+        self.show_toast("Wait for the current action to finish.", std::time::Instant::now());
+        Effect::None
+    }
+
     /// Emits a helper operation for `kind`, marking its item Busy.
-    fn start_op(&mut self, kind: ItemKind, req: Request) -> Effect {
+    fn start_op(&mut self, kind: ItemKind, req: Request, done: String) -> Effect {
         self.popup = None;
+        if self.post_op.is_some() {
+            return self.busy_toast();
+        }
+        self.post_op_done = done;
         self.post_op = Some(kind);
         if let Some(p) = self.post_mut() {
             p.set_state(kind, ItemState::Busy);
@@ -556,32 +573,29 @@ impl App {
                 }
             }
             Popup::CantStop | Popup::Help => self.popup = None,
-            Popup::ServicesPick { mut checked, sel } => {
+            Popup::ServicesPick { units, mut checked, sel } => {
                 let last = checked.len().saturating_sub(1);
                 match k.code {
                     KeyCode::Esc | KeyCode::Char('q') => self.popup = None,
                     KeyCode::Up | KeyCode::Char('k') => {
-                        self.popup = Some(Popup::ServicesPick { checked, sel: sel.saturating_sub(1) });
+                        self.popup = Some(Popup::ServicesPick { units, checked, sel: sel.saturating_sub(1) });
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        self.popup = Some(Popup::ServicesPick { checked, sel: (sel + 1).min(last) });
+                        self.popup = Some(Popup::ServicesPick { units, checked, sel: (sel + 1).min(last) });
                     }
                     KeyCode::Char(' ') => {
                         if let Some(c) = checked.get_mut(sel) {
                             *c = !*c;
                         }
-                        self.popup = Some(Popup::ServicesPick { checked, sel });
+                        self.popup = Some(Popup::ServicesPick { units, checked, sel });
                     }
                     KeyCode::Char('a') => {
                         let all = !checked.iter().all(|c| *c);
                         checked.iter_mut().for_each(|c| *c = all);
-                        self.popup = Some(Popup::ServicesPick { checked, sel });
+                        self.popup = Some(Popup::ServicesPick { units, checked, sel });
                     }
                     KeyCode::Enter => {
-                        let units: Vec<String> = self
-                            .post()
-                            .map(|p| p.restartable())
-                            .unwrap_or_default()
+                        let units: Vec<String> = units
                             .into_iter()
                             .zip(&checked)
                             .filter(|(_, c)| **c)
@@ -591,7 +605,11 @@ impl App {
                             if let Some(p) = self.post_mut() {
                                 p.service_results.clear();
                             }
-                            return self.start_op(ItemKind::Services, Request::RestartServices { units });
+                            return self.start_op(
+                                ItemKind::Services,
+                                Request::RestartServices { units },
+                                String::new(),
+                            );
                         }
                     }
                     _ => {}
@@ -626,6 +644,10 @@ impl App {
                         }
                     }
                     KeyCode::Char('m') => {
+                        if self.post_op.is_some() {
+                            self.popup = None;
+                            return self.busy_toast();
+                        }
                         self.popup = None;
                         return Effect::MergePacnew;
                     }
@@ -639,7 +661,13 @@ impl App {
                     _ => false,
                 };
                 if go {
-                    return self.start_op(ItemKind::Pacnew, Request::Pacnew { path, action });
+                    let done = match action {
+                        PacnewAction::Replace => {
+                            format!("Replaced {}", path.strip_suffix(".pacnew").unwrap_or(&path))
+                        }
+                        PacnewAction::Remove => format!("Deleted {path}"),
+                    };
+                    return self.start_op(ItemKind::Pacnew, Request::Pacnew { path, action }, done);
                 }
                 if no || k.code == KeyCode::Enter {
                     self.popup = None;
@@ -651,7 +679,7 @@ impl App {
                         keep_old: self.conf.keep_old,
                         keep_uninstalled: self.conf.keep_uninstalled,
                     };
-                    return self.start_op(ItemKind::Cache, req);
+                    return self.start_op(ItemKind::Cache, req, "Cache cleaned".into());
                 }
                 if no {
                     self.popup = None;
@@ -660,7 +688,7 @@ impl App {
             Popup::ConfirmModulesHook => {
                 if yes {
                     let req = Request::InstallPackages { names: vec!["kernel-modules-hook".into()] };
-                    return self.start_op(ItemKind::ModulesHook, req);
+                    return self.start_op(ItemKind::ModulesHook, req, "kernel-modules-hook installed".into());
                 }
                 if no {
                     self.popup = None;
@@ -754,6 +782,7 @@ impl App {
     /// The helper finished a post-update operation: mark its item and rescan.
     fn finish_post_op(&mut self, ok: bool, error: Option<String>) -> Effect {
         let Some(kind) = self.post_op.take() else { return Effect::None };
+        let done = std::mem::take(&mut self.post_op_done);
         if let Some(p) = self.post_mut() {
             let st = if !ok {
                 ItemState::Failed(error.unwrap_or_else(|| "The operation failed".into()))
@@ -764,21 +793,15 @@ impl App {
                     .filter(|(_, active, _)| !active)
                     .map(|(u, _, _)| u.as_str())
                     .collect();
-                if bad.is_empty() {
+                if p.service_results.is_empty() {
+                    ItemState::Done("No services needed restarting".into())
+                } else if bad.is_empty() {
                     ItemState::Done(format!("Restarted {} service(s)", p.service_results.len()))
                 } else {
                     ItemState::Failed(format!("{} didn't come back: {}", bad.len(), bad.join(", ")))
                 }
             } else {
-                ItemState::Done(
-                    match kind {
-                        ItemKind::Pacnew => "Done",
-                        ItemKind::Cache => "Cache cleaned",
-                        ItemKind::ModulesHook => "kernel-modules-hook installed",
-                        _ => "Done",
-                    }
-                    .into(),
-                )
+                ItemState::Done(done)
             };
             p.set_state(kind, st);
         }
@@ -787,14 +810,22 @@ impl App {
 
     /// Stores the post-update facts and rebuilds the items; a no-op unless on the Done screen.
     pub fn set_post_facts(&mut self, f: PostFacts) {
+        let old_paths = self.pacnew_paths();
         if let Some(p) = self.post_mut() {
             p.facts = Some(f);
             p.rebuild_items();
         }
-        let n = self.pacnew_paths().len();
+        let new_paths = self.pacnew_paths();
+        let n = new_paths.len();
+        let changed = old_paths != new_paths;
         match &mut self.popup {
             Some(Popup::PacnewList { .. }) if n == 0 => self.popup = None,
-            Some(Popup::PacnewList { sel, .. }) => *sel = (*sel).min(n - 1),
+            Some(Popup::PacnewList { sel, diff }) => {
+                *sel = (*sel).min(n - 1);
+                if changed {
+                    *diff = None;
+                }
+            }
             _ => {}
         }
     }
@@ -1193,7 +1224,7 @@ mod tests {
         assert_eq!(post(&a).items[0].1, ItemState::Busy);
         // `a` toggles all.
         select(&mut a, ItemKind::Services);
-        a.popup = Some(Popup::ServicesPick { checked: vec![false, false], sel: 0 });
+        a.popup = Some(Popup::ServicesPick { units: vec!["a.service".into(), "b.service".into()], checked: vec![false, false], sel: 0 });
         a.handle_key(ch('a'));
         let Some(Popup::ServicesPick { checked, .. }) = &a.popup else { panic!() };
         assert_eq!(checked, &vec![true, true]);
@@ -1228,7 +1259,10 @@ mod tests {
             })
         );
         assert_eq!(a.post_op, Some(ItemKind::Pacnew));
-        // Merge runs pacdiff in the terminal.
+        // Merge is refused while the op runs.
+        a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
+        assert_eq!(a.handle_key(ch('m')), Effect::None);
+        a.post_op = None;
         a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
         assert_eq!(a.handle_key(ch('m')), Effect::MergePacnew);
     }
@@ -1293,7 +1327,7 @@ mod tests {
     #[test]
     fn failed_restart_keeps_item_failed() {
         let mut a = done_app(facts(), &["a.service", "b.service"]);
-        a.popup = Some(Popup::ServicesPick { checked: vec![true, true], sel: 0 });
+        a.popup = Some(Popup::ServicesPick { units: vec!["a.service".into(), "b.service".into()], checked: vec![true, true], sel: 0 });
         a.handle_key(key(KeyCode::Enter));
         a.on_event(Event::ServiceResult { unit: "a.service".into(), active: true, state: "active".into() });
         a.on_event(Event::ServiceResult { unit: "b.service".into(), active: false, state: "failed".into() });
@@ -1334,5 +1368,81 @@ mod tests {
         let mut b = running(Stage::Install);
         let e = b.on_event(Event::Finished { ok: false, error: Some("x".into()), upgraded: vec![] });
         assert_eq!(e, Effect::None);
+    }
+
+    #[test]
+    fn second_op_is_refused_while_one_runs() {
+        let mut f = facts();
+        f.cache = Ok(CacheDry { candidates: 3, bytes: 9 });
+        f.new_orphans = vec!["x".into()];
+        f.kernel_reboot = true;
+        let mut a = done_app(f, &[]);
+        select(&mut a, ItemKind::Cache);
+        a.handle_key(key(KeyCode::Enter));
+        assert!(matches!(a.handle_key(key(KeyCode::Enter)), Effect::HelperOp(_)));
+        select(&mut a, ItemKind::Reboot);
+        assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::None);
+        assert!(a.popup.is_none());
+        assert_eq!(a.post_op, Some(ItemKind::Cache));
+        let now = std::time::Instant::now();
+        assert_eq!(a.live_toast(now), Some("Wait for the current action to finish."));
+    }
+
+    #[test]
+    fn y_on_sensitive_confirm_sends_the_op() {
+        let mut a = done_app(facts(), &[]);
+        a.popup = Some(Popup::ConfirmPacnew {
+            path: "/etc/fstab.pacnew".into(),
+            action: PacnewAction::Replace,
+            sensitive: true,
+        });
+        assert_eq!(
+            a.handle_key(ch('y')),
+            Effect::HelperOp(Request::Pacnew {
+                path: "/etc/fstab.pacnew".into(),
+                action: PacnewAction::Replace
+            })
+        );
+    }
+
+    #[test]
+    fn enter_on_errored_pacnew_item_does_nothing() {
+        let mut f = facts();
+        f.pacnew = Err("pacman-contrib isn't installed".into());
+        let mut a = done_app(f, &[]);
+        assert_eq!(post(&a).items[0].0, ItemKind::Pacnew);
+        assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::None);
+        assert!(a.popup.is_none());
+    }
+
+    #[test]
+    fn done_messages_are_specific() {
+        let mut f = facts();
+        f.pacnew = Ok(vec!["/etc/foo.conf.pacnew".into()]);
+        let mut a = done_app(f, &[]);
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(ch('r'));
+        a.handle_key(key(KeyCode::Enter));
+        a.on_event(Event::Finished { ok: true, error: None, upgraded: vec![] });
+        assert_eq!(post(&a).items[0].1, ItemState::Done("Replaced /etc/foo.conf".into()));
+        // A restart with no results.
+        let mut b = done_app(facts(), &["a.service"]);
+        b.popup = Some(Popup::ServicesPick { units: vec!["a.service".into()], checked: vec![true], sel: 0 });
+        b.handle_key(key(KeyCode::Enter));
+        b.on_event(Event::Finished { ok: true, error: None, upgraded: vec![] });
+        assert_eq!(post(&b).items[0].1, ItemState::Done("No services needed restarting".into()));
+    }
+
+    #[test]
+    fn pacnew_diff_cleared_when_list_changes() {
+        let mut f = facts();
+        f.pacnew = Ok(vec!["/etc/a.pacnew".into(), "/etc/b.pacnew".into()]);
+        let mut a = done_app(f.clone(), &[]);
+        a.popup = Some(Popup::PacnewList { sel: 0, diff: Some("d".into()) });
+        a.set_post_facts(f.clone());
+        assert!(matches!(&a.popup, Some(Popup::PacnewList { diff: Some(_), .. })));
+        f.pacnew = Ok(vec!["/etc/b.pacnew".into()]);
+        a.set_post_facts(f);
+        assert!(matches!(&a.popup, Some(Popup::PacnewList { diff: None, .. })));
     }
 }

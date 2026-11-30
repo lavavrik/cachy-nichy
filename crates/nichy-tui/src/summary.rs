@@ -75,6 +75,7 @@ impl PostState {
                 kinds.push(ItemKind::ModulesHook);
             }
         }
+        let selected = self.items.get(self.sel).map(|(k, _)| *k);
         let old = std::mem::take(&mut self.items);
         self.items = kinds
             .into_iter()
@@ -86,6 +87,9 @@ impl PostState {
                 (k, st)
             })
             .collect();
+        if let Some(i) = selected.and_then(|k| self.items.iter().position(|(ik, _)| *ik == k)) {
+            self.sel = i;
+        }
         self.sel = self.sel.min(self.items.len().saturating_sub(1));
     }
 
@@ -162,6 +166,23 @@ mod tests {
         p.set_state(ItemKind::Orphans, ItemState::Done("ok".into()));
         p.rebuild_items();
         assert_eq!(p.items[0].1, ItemState::Done("ok".into()));
+    }
+
+    #[test]
+    fn selection_follows_the_item() {
+        let mut p = PostState::default();
+        let mut f = facts();
+        f.kernel_reboot = true;
+        f.new_orphans = vec!["x".into()];
+        p.facts = Some(f);
+        p.rebuild_items();
+        p.sel = 1;
+        assert_eq!(p.items[1].0, ItemKind::Orphans);
+        let mut f = facts();
+        f.new_orphans = vec!["x".into()];
+        p.facts = Some(f);
+        p.rebuild_items();
+        assert_eq!(p.items[p.sel].0, ItemKind::Orphans);
     }
 
     #[test]
