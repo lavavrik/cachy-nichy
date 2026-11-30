@@ -322,7 +322,7 @@ impl App {
         Effect::None
     }
 
-    fn post(&self) -> Option<&crate::summary::PostState> {
+    pub(crate) fn post(&self) -> Option<&crate::summary::PostState> {
         match &self.screen {
             Screen::Done(d) => Some(&d.post),
             _ => None,
@@ -337,7 +337,7 @@ impl App {
     }
 
     /// The `.pacnew` paths from the latest facts (empty on error or before the scan).
-    fn pacnew_paths(&self) -> Vec<String> {
+    pub(crate) fn pacnew_paths(&self) -> Vec<String> {
         self.post()
             .and_then(|p| p.facts.as_ref())
             .and_then(|f| f.pacnew.as_ref().ok().cloned())

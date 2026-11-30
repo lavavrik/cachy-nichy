@@ -3,7 +3,7 @@
 use crate::app::{App, CANT_STOP_MESSAGE, Popup, REMOVE_PKGS_WARNING};
 use crate::format::{self, display_safe};
 use crate::theme::Token;
-use nichy_proto::{Planned, Question};
+use nichy_proto::{PacnewAction, Planned, Question};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -62,13 +62,59 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             ],
         ),
         Popup::Help => (" Keys ".into(), help(app)),
-        // plan 2 Task 7 renders the post-update popups.
-        Popup::ServicesPick { .. }
-        | Popup::PacnewList { .. }
-        | Popup::ConfirmPacnew { .. }
-        | Popup::ConfirmCache
-        | Popup::ConfirmReboot
-        | Popup::ConfirmModulesHook => (" Post-update ".into(), vec![Line::raw("")]),
+        Popup::ServicesPick {
+            units,
+            checked,
+            sel,
+        } => {
+            let (l, fl) = services_pick(app, units, checked, *sel);
+            focus = Some(fl);
+            (" Restart services ".into(), l)
+        }
+        Popup::PacnewList { sel, diff } => {
+            let (l, fl) = pacnew_list(app, *sel, diff.as_deref());
+            focus = diff.is_none().then_some(fl);
+            (" .pacnew files ".into(), l)
+        }
+        Popup::ConfirmPacnew {
+            path,
+            action,
+            sensitive,
+        } => {
+            let shown = display_safe(path);
+            let mut l = vec![Line::from(match action {
+                PacnewAction::Replace => format!(
+                    "Replace {} with the new version?",
+                    shown.strip_suffix(".pacnew").unwrap_or(&shown)
+                ),
+                PacnewAction::Remove => format!("Delete {shown} and keep your version?"),
+            })];
+            if *sensitive {
+                l.push(Line::from(Span::styled(
+                    "This file matters for booting, logging in, networking or pacman. Check the diff first.",
+                    t.style(Token::Warn),
+                )));
+            }
+            (" .pacnew ".into(), l)
+        }
+        Popup::ConfirmCache => {
+            let l = match app.post().and_then(|p| p.facts.as_ref()).map(|f| &f.cache) {
+                Some(Ok(c)) => format!(
+                    "Remove {} old package files and free {}?",
+                    c.candidates,
+                    format::bytes(c.bytes)
+                ),
+                _ => "Remove old package files?".to_string(),
+            };
+            (" Package cache ".into(), vec![Line::from(l)])
+        }
+        Popup::ConfirmReboot => (" Reboot ".into(), vec![Line::from("Reboot now?")]),
+        Popup::ConfirmModulesHook => (
+            " kernel-modules-hook ".into(),
+            vec![Line::from(
+                "Install kernel-modules-hook? It keeps the running kernel's modules available until you reboot.",
+            )],
+        ),
     };
     let to_u16 = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
     let max_w = area.width.saturating_sub(4).max(1);
@@ -133,6 +179,94 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             y,
         );
     }
+}
+
+fn services_pick<'a>(
+    app: &App,
+    units: &[String],
+    checked: &[bool],
+    sel: usize,
+) -> (Vec<Line<'a>>, usize) {
+    let t = &app.theme;
+    let mut l: Vec<Line> = units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let mark = if checked.get(i).copied().unwrap_or(false) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let st = if i == sel {
+                t.style(Token::Selected)
+            } else {
+                t.style(Token::Text)
+            };
+            Line::from(Span::styled(format!("{mark} {}", display_safe(u)), st))
+        })
+        .collect();
+    let after = app.post().map(|p| p.after_reboot()).unwrap_or_default();
+    if !after.is_empty() {
+        l.push(Line::raw(""));
+        for u in after {
+            l.push(Line::from(Span::styled(
+                format!("(after reboot) {}", display_safe(&u)),
+                t.style(Token::Dim),
+            )));
+        }
+    }
+    (l, sel.min(units.len().saturating_sub(1)))
+}
+
+/// Diff lines shown under the list, so a huge diff can't push the list off screen.
+const DIFF_LINES: usize = 20;
+
+fn pacnew_list<'a>(app: &App, sel: usize, diff: Option<&str>) -> (Vec<Line<'a>>, usize) {
+    let t = &app.theme;
+    let paths = app.pacnew_paths();
+    let mut l: Vec<Line> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let st = if i == sel {
+                t.style(Token::Selected)
+            } else {
+                t.style(Token::Text)
+            };
+            Line::from(Span::styled(display_safe(p).into_owned(), st))
+        })
+        .collect();
+    if l.is_empty() {
+        l.push(Line::from("No .pacnew files."));
+    }
+    if let Some(d) = diff {
+        l.push(Line::raw(""));
+        let all: Vec<&str> = d.lines().collect();
+        if all.is_empty() {
+            l.push(Line::from(Span::styled(
+                "(no differences)",
+                t.style(Token::Dim),
+            )));
+        }
+        for s in all.iter().take(DIFF_LINES) {
+            let tok = match s.chars().next() {
+                Some('+') => Token::Ok,
+                Some('-') => Token::Err,
+                _ => Token::Dim,
+            };
+            l.push(Line::from(Span::styled(
+                display_safe(s).into_owned(),
+                t.style(tok),
+            )));
+        }
+        if all.len() > DIFF_LINES {
+            l.push(Line::from(Span::styled(
+                format!("… {} more lines", all.len() - DIFF_LINES),
+                t.style(Token::Dim),
+            )));
+        }
+    }
+    (l, sel.min(paths.len().saturating_sub(1)))
 }
 
 fn options<'a>(app: &App, opts: &[String], sel: usize) -> Vec<Line<'a>> {

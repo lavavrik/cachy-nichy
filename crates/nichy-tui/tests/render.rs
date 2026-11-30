@@ -375,3 +375,239 @@ fn popups_have_padding_around_text() {
     let inside: String = above.chars().skip(row[..border_col].chars().count() + 1).take(20).collect();
     assert!(inside.trim().is_empty(), "row above text is not blank: {above:?}");
 }
+
+// ---- post-update summary ----
+
+use nichy_core::post::{CacheDry, PostFacts};
+use nichy_proto::PacnewAction;
+use nichy_tui::summary::{ItemKind, ItemState, PostState};
+
+fn post_app(facts: PostFacts, services: Vec<&str>) -> App {
+    let mut a = sample();
+    let mut post = PostState {
+        facts: Some(facts),
+        services: Some(services.into_iter().map(String::from).collect()),
+        ..Default::default()
+    };
+    post.rebuild_items();
+    a.screen = Screen::Done(DoneState {
+        ok: true,
+        upgraded: vec![Planned {
+            name: "x".into(),
+            old: None,
+            new: "2".into(),
+            download_size: 1,
+        }],
+        post,
+        ..Default::default()
+    });
+    a
+}
+
+fn full_facts() -> PostFacts {
+    PostFacts {
+        kernel_reboot: true,
+        hook_installed: false,
+        pacnew: Ok(vec!["/etc/a.pacnew".into(), "/etc/b.pacnew".into()]),
+        cache: Ok(CacheDry {
+            candidates: 12,
+            bytes: 3 * 1024 * 1024,
+        }),
+        new_orphans: vec!["foo".into(), "bar".into()],
+    }
+}
+
+fn post_mut(a: &mut App) -> &mut PostState {
+    match &mut a.screen {
+        Screen::Done(d) => &mut d.post,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn summary_lists_items_with_exact_text() {
+    let a = post_app(full_facts(), vec!["sshd.service", "cups.service"]);
+    let t = text(&a, 130, 30);
+    assert!(t.contains("✓ System updated: 1 packages"), "{t}");
+    assert!(t.contains(" After the update "), "{t}");
+    assert!(t.contains("⟳ Reboot to start the new kernel"), "{t}");
+    assert!(
+        t.contains("⚙ 2 services use old files: sshd.service, cups.service"),
+        "{t}"
+    );
+    assert!(t.contains("≡ 2 .pacnew files to review"), "{t}");
+    assert!(
+        t.contains("⌫ Package cache: 3.0 MiB can be freed (12 packages)"),
+        "{t}"
+    );
+    assert!(
+        t.contains("ⓘ No longer needed by anything: foo, bar"),
+        "{t}"
+    );
+    assert!(
+        t.contains("⚑ Install kernel-modules-hook so the next kernel update doesn't break drivers until you reboot"),
+        "{t}"
+    );
+    let mut a = a;
+    post_mut(&mut a).set_state(ItemKind::Cache, ItemState::Done("done".into()));
+    post_mut(&mut a).set_state(ItemKind::Reboot, ItemState::Busy);
+    post_mut(&mut a).set_state(ItemKind::Orphans, ItemState::Failed("nope".into()));
+    let t = text(&a, 130, 30);
+    assert!(t.contains("(12 packages) · done"), "{t}");
+    assert!(t.contains("new kernel · working…"), "{t}");
+    assert!(t.contains("bar · nope"), "{t}");
+    let mut f = full_facts();
+    f.pacnew = Err("oops".into());
+    f.cache = Err("bad".into());
+    let a = post_app(f, vec![]);
+    let t = text(&a, 130, 30);
+    assert!(t.contains("≡ .pacnew check failed: oops"), "{t}");
+    assert!(t.contains("⌫ Package cache check failed: bad"), "{t}");
+}
+
+#[test]
+fn network_units_shown_as_after_reboot() {
+    let mut a = post_app(
+        full_facts(),
+        vec![
+            "sshd.service",
+            "NetworkManager.service",
+            "bluetooth.service",
+        ],
+    );
+    let t = text(&a, 150, 30);
+    assert!(
+        t.contains(
+            "⚙ 3 services use old files: sshd.service, NetworkManager.service, bluetooth.service"
+        ),
+        "{t}"
+    );
+    assert!(
+        t.contains("NetworkManager.service, bluetooth.service apply after reboot"),
+        "{t}"
+    );
+    assert!(
+        t.contains("Restarting these mid-session can leave you without wifi or Bluetooth, so they pick up the update when you reboot."),
+        "{t}"
+    );
+    a.popup = Some(Popup::ServicesPick {
+        units: vec!["sshd.service".into(), "cups.service".into()],
+        checked: vec![true, false],
+        sel: 0,
+    });
+    let t = text(&a, 120, 30);
+    assert!(t.contains("[x] sshd.service"), "{t}");
+    assert!(t.contains("[ ] cups.service"), "{t}");
+    assert!(t.contains("(after reboot) NetworkManager.service"), "{t}");
+    assert!(t.contains("(after reboot) bluetooth.service"), "{t}");
+    assert!(
+        t.contains("space toggle  a all  enter restart  esc close"),
+        "{t}"
+    );
+}
+
+#[test]
+fn sensitive_confirm_shows_warning() {
+    let mut a = post_app(full_facts(), vec![]);
+    a.popup = Some(Popup::ConfirmPacnew {
+        path: "/etc/pacman.conf.pacnew".into(),
+        action: PacnewAction::Replace,
+        sensitive: true,
+    });
+    let t = text(&a, 120, 30);
+    assert!(
+        t.contains("Replace /etc/pacman.conf with the new version?"),
+        "{t}"
+    );
+    assert!(
+        t.contains(
+            "This file matters for booting, logging in, networking or pacman. Check the diff first."
+        ),
+        "{t}"
+    );
+    a.popup = Some(Popup::ConfirmPacnew {
+        path: "/etc/x.pacnew".into(),
+        action: PacnewAction::Remove,
+        sensitive: false,
+    });
+    let t = text(&a, 120, 30);
+    assert!(
+        t.contains("Delete /etc/x.pacnew and keep your version?"),
+        "{t}"
+    );
+    assert!(!t.contains("matters for booting"), "{t}");
+    a.popup = Some(Popup::ConfirmCache);
+    assert!(text(&a, 120, 30).contains("Remove 12 old package files and free 3.0 MiB?"));
+    a.popup = Some(Popup::ConfirmReboot);
+    assert!(text(&a, 120, 30).contains("Reboot now?"));
+    a.popup = Some(Popup::ConfirmModulesHook);
+    assert!(text(&a, 140, 30).contains(
+        "Install kernel-modules-hook? It keeps the running kernel's modules available until you reboot."
+    ));
+    a.popup = Some(Popup::PacnewList {
+        sel: 1,
+        diff: Some("-old line\n+new line".into()),
+    });
+    let t = text(&a, 120, 30);
+    assert!(
+        t.contains("/etc/a.pacnew") && t.contains("/etc/b.pacnew"),
+        "{t}"
+    );
+    assert!(t.contains("+new line"), "{t}");
+}
+
+#[test]
+fn service_results_render() {
+    let mut a = post_app(full_facts(), vec!["sshd.service", "cups.service"]);
+    post_mut(&mut a).service_results = vec![
+        ("sshd.service".into(), true, "active".into()),
+        ("cups.service".into(), false, "failed".into()),
+    ];
+    let t = text(&a, 130, 30);
+    assert!(t.contains("✓ sshd.service active"), "{t}");
+    assert!(t.contains("✗ cups.service failed"), "{t}");
+}
+
+#[test]
+fn nothing_else_to_do() {
+    let a = post_app(
+        PostFacts {
+            kernel_reboot: false,
+            hook_installed: true,
+            pacnew: Ok(vec![]),
+            cache: Ok(CacheDry::default()),
+            new_orphans: vec![],
+        },
+        vec![],
+    );
+    let t = text(&a, 100, 20);
+    assert!(t.contains("Nothing else to do."), "{t}");
+}
+
+#[test]
+fn summary_renders_at_20x5() {
+    let mut a = post_app(full_facts(), vec!["sshd.service", "iwd.service"]);
+    let _ = render(&a, 20, 5);
+    for p in [
+        Popup::ServicesPick {
+            units: vec!["a".into()],
+            checked: vec![false],
+            sel: 0,
+        },
+        Popup::PacnewList {
+            sel: 0,
+            diff: Some("x".repeat(100)),
+        },
+        Popup::ConfirmPacnew {
+            path: "/etc/x.pacnew".into(),
+            action: PacnewAction::Replace,
+            sensitive: true,
+        },
+        Popup::ConfirmCache,
+        Popup::ConfirmReboot,
+        Popup::ConfirmModulesHook,
+    ] {
+        a.popup = Some(p);
+        let _ = render(&a, 20, 5);
+    }
+}

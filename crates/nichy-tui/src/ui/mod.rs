@@ -5,6 +5,7 @@ mod done;
 mod footer;
 mod popup;
 mod running;
+mod summary;
 mod updates;
 
 use crate::app::{App, Screen};

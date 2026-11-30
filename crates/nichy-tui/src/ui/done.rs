@@ -30,6 +30,15 @@ pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
             )));
         }
     }
+    let summary = d.post.facts.is_some() || !d.post.items.is_empty();
+    if summary && !app.log_expanded {
+        // The summary replaces the kernel hints and the log tail; `l` brings the log back.
+        let head_h = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(body.height);
+        f.render_widget(Paragraph::new(lines), body);
+        let rest = Rect { y: body.y + head_h, height: body.height - head_h, ..body };
+        super::summary::draw(f, app, &d.post, rest);
+        return;
+    }
     if d.kernel_updated && !app.log_expanded {
         lines.push(Line::raw(""));
         for s in [
