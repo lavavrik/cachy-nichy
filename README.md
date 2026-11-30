@@ -14,9 +14,10 @@ the red icon opens cachy-nichy instead of the chain of y/N prompts.
   popups with pacman's own defaults preselected, except installing an ignored package,
   which defaults to No here (pacman defaults to Yes). Nothing is installed or removed
   before you have seen the full list and confirmed it.
-- If the helper can't start (for example after a pacman update changed libalpm, or
-  when sudo or the helper itself is missing), cachy-nichy offers to run `sudo pacman -Syu` in the terminal instead. Holds
-  still apply there: held packages are passed to `--ignore`.
+- If the helper can't start (for example after a pacman update changed libalpm, when
+  sudo won't run it, or when it is missing), cachy-nichy offers to run
+  `sudo pacman -Syu` in the terminal instead. Holds still apply there: every held
+  package is passed to `--ignore`.
 
 ## Install
 
