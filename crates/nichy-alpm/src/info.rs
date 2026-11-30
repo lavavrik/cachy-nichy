@@ -64,7 +64,8 @@ pub fn is_installed(alpm: &Alpm, name: &str) -> bool {
 }
 
 /// True iff the local db or any sync db has a satisfier for `dep`
-/// (version constraints and provides included).
+/// (version constraints and provides included). The handle must be freshly synced:
+/// sync dbs are read as they are on disk.
 pub fn dep_satisfied(alpm: &Alpm, dep: &str) -> bool {
     alpm.localdb().pkgs().find_satisfier(dep).is_some()
         || alpm.syncdbs().find_satisfier(dep).is_some()
