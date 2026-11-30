@@ -773,7 +773,7 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         review_scratch: None,
         prebuild: None,
         stage_rx: None,
-        stage_pid: None,
+        stage_stop: None,
         stop_requested: false,
         planned_foreign: false,
         foreign_run: false,
@@ -836,9 +836,9 @@ struct Tui {
     prebuild: Option<JoinHandle<Result<Vec<String>, String>>>,
     /// Output of the running AUR or flatpak stage.
     stage_rx: Option<mpsc::Receiver<StageLine>>,
-    /// The running stage's child, from its `Started` line: what a confirmed stop
-    /// sends SIGINT to.
-    stage_pid: Option<u32>,
+    /// Stops the running stage: the runner signals its child only while it is
+    /// unreaped, so a late stop can't reach a reused pid.
+    stage_stop: Option<runner::StageStop>,
     /// A stop was confirmed while the AUR checks ran (no child yet): paru won't start.
     stop_requested: bool,
     /// The last run started had AUR or flatpak stages (the fallback then says it
@@ -986,7 +986,8 @@ impl Tui {
                         // The sudo timestamp may have run out during the checks.
                         Ok(targets) if self.sudo_session("Authenticating to build the AUR packages…").await? => {
                             let args = runner::paru_args(&targets, false);
-                            self.stage_rx = Some(runner::run_stage("paru", &args, StageKind::Aur).await);
+                            let stage = runner::run_stage("paru", &args, StageKind::Aur).await;
+                            self.set_stage(stage);
                         }
                         Ok(_) => {
                             let eff = self.app.foreign_stage_failed(ForeignStage::Aur, AUTH_FAILED.into());
@@ -1002,12 +1003,9 @@ impl Tui {
                 l = next_stage_line(&mut self.stage_rx), if self.stage_rx.is_some() => {
                     // A stage always ends with Done; a closed channel without one failed.
                     let l = l.unwrap_or(StageLine::Done { ok: false, code: None });
-                    if let StageLine::Started { pid } = l {
-                        self.stage_pid = Some(pid);
-                    }
                     if matches!(l, StageLine::Done { .. }) {
                         self.stage_rx = None;
-                        self.stage_pid = None;
+                        self.stage_stop = None;
                         if self.app.active_foreign_stage() == Some(ForeignStage::Aur) {
                             // What counts as updated comes from the local db, never
                             // from paru's output.
@@ -1221,8 +1219,14 @@ impl Tui {
             return Some(msg);
         }
         let args = runner::flatpak_args(&refs);
-        self.stage_rx = Some(runner::run_stage("flatpak", &args, StageKind::Flatpak).await);
+        let stage = runner::run_stage("flatpak", &args, StageKind::Flatpak).await;
+        self.set_stage(stage);
         None
+    }
+
+    fn set_stage(&mut self, stage: runner::Stage) {
+        self.stage_rx = Some(stage.lines);
+        self.stage_stop = Some(stage.stop);
     }
 
     /// Once a run with AUR or flatpak stages is on Done: rewrite their tray lists with
@@ -1329,16 +1333,12 @@ impl Tui {
         Ok(Effect::PostScan)
     }
 
-    /// A confirmed stop: SIGINT to the stage's child only; the stage then ends through
-    /// its usual `Done`. During the AUR checks (no child yet) paru just won't start.
+    /// A confirmed stop: the runner sends SIGINT to the stage's child only (never once
+    /// it was reaped); the stage then ends through its usual `Done`. During the AUR
+    /// checks (no child yet) paru just won't start.
     fn stop_foreign_stage(&mut self) {
-        if let Some(pid) = self.stage_pid {
-            if let Err(e) = runner::interrupt(pid) {
-                self.app.show_toast(
-                    format!("Couldn't stop the stage: {e}"),
-                    std::time::Instant::now(),
-                );
-            }
+        if let Some(stop) = &self.stage_stop {
+            stop.stop();
         } else if self.prebuild.is_some() {
             self.stop_requested = true;
         }

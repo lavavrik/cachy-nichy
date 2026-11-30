@@ -2,11 +2,13 @@
 //! into parsed stage events.
 
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use nichy_post::{AurLine, FlatpakLine, parse_flatpak_line, parse_paru_line};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
 /// Hard cap on how long output is drained after the child exits.
@@ -14,17 +16,9 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageLine {
-    /// Always the first event once the child is running: its pid, for [`interrupt`].
-    /// Not sent when the child couldn't be started (an error line and `Done` follow).
-    Started {
-        pid: u32,
-    },
     Aur(AurLine, String),
     Flatpak(FlatpakLine, String),
-    Done {
-        ok: bool,
-        code: Option<i32>,
-    },
+    Done { ok: bool, code: Option<i32> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,31 +118,71 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
     })
 }
 
-/// Sends SIGINT to the stage's child (`pid` from [`StageLine::Started`]) only, not to
-/// its process group: paru and flatpak handle it and end, and the stage ends through
-/// its usual `Done`.
-pub fn interrupt(pid: u32) -> std::io::Result<()> {
-    let pid = libc::pid_t::try_from(pid)
-        .ok()
-        .filter(|p| *p > 0)
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: kill(2) with a positive pid signals that one process; no memory involved.
-    if unsafe { libc::kill(pid, libc::SIGINT) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+/// A running stage: its parsed output, and the way to stop it.
+pub struct Stage {
+    pub lines: mpsc::Receiver<StageLine>,
+    pub stop: StageStop,
+}
+
+/// Asks the runner to stop its stage. The runner owns the child: it sends SIGINT to
+/// the child only (not its process group) and only while the child hasn't been
+/// reaped, so a stop can never reach a reused pid. A stop after the child exited is
+/// ignored; paru and flatpak handle SIGINT and the stage ends through its usual `Done`.
+#[derive(Clone)]
+pub struct StageStop {
+    tx: mpsc::UnboundedSender<()>,
+    sent: Arc<AtomicUsize>,
+}
+
+impl StageStop {
+    pub fn stop(&self) {
+        let _ = self.tx.send(());
+    }
+
+    /// How many times the runner sent SIGINT to the child (a test hook).
+    pub fn signals_sent(&self) -> usize {
+        self.sent.load(Ordering::SeqCst)
     }
 }
 
-/// Runs `program` with `args` as the user, streaming parsed lines: `Started`, the
-/// output, then `Done`. The child inherits our environment, plus `LC_ALL=C` and
+/// A stop request reached the runner: SIGINT to the child while it is still running
+/// (not yet reaped). Returns its exit status when it has already exited (reaping it).
+fn stop_child(
+    child: &mut Child,
+    sent: &AtomicUsize,
+) -> Option<std::io::Result<std::process::ExitStatus>> {
+    match child.try_wait() {
+        Ok(None) => {
+            // Not reaped: the pid is still the child's, even if it just exited.
+            if let Some(pid) = child.id().and_then(|p| libc::pid_t::try_from(p).ok())
+                && pid > 0
+            {
+                sent.fetch_add(1, Ordering::SeqCst);
+                // SAFETY: kill(2) on our own unreaped child's pid; no memory involved.
+                // Failure (the child just died) needs no handling: `Done` follows.
+                unsafe { libc::kill(pid, libc::SIGINT) };
+            }
+            None
+        }
+        Ok(Some(status)) => Some(Ok(status)),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Runs `program` with `args` as the user, streaming parsed lines: the output, then
+/// `Done`. The child inherits our environment, plus `LC_ALL=C` and
 /// settings that make git and ssh fail rather than prompt (stdin is null).
-pub async fn run_stage(
-    program: &str,
-    args: &[String],
-    kind: StageKind,
-) -> mpsc::Receiver<StageLine> {
+pub async fn run_stage(program: &str, args: &[String], kind: StageKind) -> Stage {
     let (tx, rx) = mpsc::channel(256);
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<()>();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let stage = Stage {
+        lines: rx,
+        stop: StageStop {
+            tx: stop_tx,
+            sent: sent.clone(),
+        },
+    };
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env("LC_ALL", "C")
@@ -170,12 +204,9 @@ pub async fn run_stage(
                     code: None,
                 })
                 .await;
-            return rx;
+            return stage;
         }
     };
-    if let Some(pid) = child.id() {
-        let _ = tx.send(StageLine::Started { pid }).await;
-    }
     let (ltx, mut lrx) = mpsc::unbounded_channel::<String>();
     let mut readers = Vec::new();
     if let Some(o) = child.stdout.take() {
@@ -189,8 +220,10 @@ pub async fn run_stage(
     tokio::spawn(async move {
         let mut exit: Option<std::io::Result<std::process::ExitStatus>> = None;
         let mut rx_alive = true;
+        let mut stop_open = true;
         let mut deadline: Option<tokio::time::Instant> = None;
         loop {
+            // Once the child is reaped (`deadline` set), stops are no longer read.
             let line = if let Some(dl) = deadline {
                 match tokio::time::timeout_at(dl, lrx.recv()).await {
                     Ok(l) => l,
@@ -200,6 +233,16 @@ pub async fn run_stage(
                 tokio::select! {
                     biased;
                     l = lrx.recv() => l,
+                    s = stop_rx.recv(), if stop_open => {
+                        match s {
+                            None => stop_open = false,
+                            Some(()) => if let Some(status) = stop_child(&mut child, &sent) {
+                                exit = Some(status);
+                                deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE);
+                            },
+                        }
+                        continue;
+                    }
                     status = child.wait() => {
                         exit = Some(status);
                         deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE);
@@ -215,9 +258,18 @@ pub async fn run_stage(
         for r in &readers {
             r.abort();
         }
-        let status = match exit {
-            Some(s) => s,
-            None => child.wait().await,
+        // Both pipes closed before the child exited: wait for it, still stoppable.
+        let status = loop {
+            if let Some(s) = exit.take() {
+                break s;
+            }
+            tokio::select! {
+                status = child.wait() => exit = Some(status),
+                s = stop_rx.recv(), if stop_open => match s {
+                    None => stop_open = false,
+                    Some(()) => exit = stop_child(&mut child, &sent),
+                },
+            }
         };
         let done = match status {
             Ok(s) => StageLine::Done {
@@ -231,7 +283,7 @@ pub async fn run_stage(
         };
         let _ = tx.send(done).await;
     });
-    rx
+    stage
 }
 
 fn line_for(kind: StageKind, raw: String) -> StageLine {
@@ -251,8 +303,8 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
-    /// Every line up to `Done`, `Started` included.
-    async fn collect_all(mut rx: mpsc::Receiver<StageLine>) -> Vec<StageLine> {
+    /// Every line up to `Done`.
+    async fn collect(mut rx: mpsc::Receiver<StageLine>) -> Vec<StageLine> {
         let mut v = Vec::new();
         while let Some(l) = rx.recv().await {
             let done = matches!(l, StageLine::Done { .. });
@@ -262,15 +314,6 @@ mod tests {
             }
         }
         v
-    }
-
-    /// The output lines and `Done`, without `Started`.
-    async fn collect(rx: mpsc::Receiver<StageLine>) -> Vec<StageLine> {
-        collect_all(rx)
-            .await
-            .into_iter()
-            .filter(|l| !matches!(l, StageLine::Started { .. }))
-            .collect()
     }
 
     #[test]
@@ -303,7 +346,7 @@ mod tests {
     async fn runner_streams_parsed_lines() {
         let d = tempfile::tempdir().unwrap();
         let p = sh_script(&d, "echo '==> Making package: foo 1-1 (x)'");
-        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await).await;
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await.lines).await;
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(matches!(&v[0], StageLine::Aur(AurLine::Building(n), _) if n == "foo"));
         assert_eq!(
@@ -322,7 +365,7 @@ mod tests {
             &d,
             r"printf '\033[1m\033[32m==>\033[m\033[1m Making package: foo 1-1 (x)\033[m\n'",
         );
-        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await).await;
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await.lines).await;
         match &v[0] {
             StageLine::Aur(AurLine::Building(n), raw) => {
                 assert_eq!(n, "foo");
@@ -336,7 +379,7 @@ mod tests {
     async fn runner_merges_stderr() {
         let d = tempfile::tempdir().unwrap();
         let p = sh_script(&d, "echo oops >&2");
-        let v = collect(run_stage("/bin/sh", &p, StageKind::Flatpak).await).await;
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Flatpak).await.lines).await;
         assert!(matches!(&v[0], StageLine::Flatpak(_, raw) if raw == "oops"));
     }
 
@@ -345,7 +388,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = sh_script(&d, "read x; exit 3");
         let t = Instant::now();
-        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await).await;
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await.lines).await;
         assert!(t.elapsed() < Duration::from_secs(2));
         assert_eq!(
             v.last().unwrap(),
@@ -368,7 +411,7 @@ mod tests {
             ),
         );
         let t = Instant::now();
-        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await).await;
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Aur).await.lines).await;
         assert!(t.elapsed() < Duration::from_secs(3));
         assert_eq!(
             v.last().unwrap(),
@@ -387,7 +430,7 @@ mod tests {
     async fn runner_survives_invalid_utf8_and_cr() {
         let d = tempfile::tempdir().unwrap();
         let p = sh_script(&d, r"printf 'ok\n\377\376 bad\nafter\n10%%\r20%%\n'");
-        let v = collect(run_stage("/bin/sh", &p, StageKind::Flatpak).await).await;
+        let v = collect(run_stage("/bin/sh", &p, StageKind::Flatpak).await.lines).await;
         let raws: Vec<&str> = v
             .iter()
             .filter_map(|l| match l {
@@ -407,7 +450,12 @@ mod tests {
 
     #[tokio::test]
     async fn runner_spawn_failure() {
-        let v = collect(run_stage("/nonexistent/prog", &[], StageKind::Aur).await).await;
+        let v = collect(
+            run_stage("/nonexistent/prog", &[], StageKind::Aur)
+                .await
+                .lines,
+        )
+        .await;
         assert_eq!(v.len(), 2);
         assert!(matches!(&v[0], StageLine::Aur(_, raw) if raw.contains("failed to start")));
         assert_eq!(
@@ -428,24 +476,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runner_reports_the_child_pid_first() {
-        let v = run_stage("/bin/echo", &s(&["hi"]), StageKind::Aur).await;
-        let all = collect_all(v).await;
-        match &all[0] {
-            StageLine::Started { pid } => assert!(*pid > 0),
-            o => panic!("{o:?}"),
-        }
-        assert!(matches!(&all[1], StageLine::Aur(_, raw) if raw == "hi"));
-    }
-
-    #[tokio::test]
     async fn runner_child_never_prompts() {
         let d = tempfile::tempdir().unwrap();
         let args = sh_script(
             &d,
             r#"echo "$GIT_TERMINAL_PROMPT|$GIT_SSH_COMMAND|$SSH_ASKPASS_REQUIRE|$HOME""#,
         );
-        let v = collect(run_stage("/bin/sh", &args, StageKind::Aur).await).await;
+        let v = collect(run_stage("/bin/sh", &args, StageKind::Aur).await.lines).await;
         let home = std::env::var("HOME").unwrap_or_default();
         assert!(
             matches!(&v[0], StageLine::Aur(_, raw)
@@ -455,16 +492,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupt_stops_the_child() {
+    async fn stop_interrupts_a_running_child() {
         let d = tempfile::tempdir().unwrap();
         let args = sh_script(&d, "exec sleep 30");
-        let mut rx = run_stage("/bin/sh", &args, StageKind::Aur).await;
-        let Some(StageLine::Started { pid }) = rx.recv().await else {
-            panic!("no pid")
-        };
+        let stage = run_stage("/bin/sh", &args, StageKind::Aur).await;
         let t = Instant::now();
-        interrupt(pid).unwrap();
-        let v = collect(rx).await;
+        stage.stop.stop();
+        let v = collect(stage.lines).await;
         assert!(t.elapsed() < Duration::from_secs(5));
         assert_eq!(
             v.last().unwrap(),
@@ -473,11 +507,60 @@ mod tests {
                 code: None
             }
         );
+        assert_eq!(stage.stop.signals_sent(), 1);
     }
 
-    #[test]
-    fn interrupt_refuses_pid_zero() {
-        assert!(interrupt(0).is_err());
+    #[tokio::test]
+    async fn stop_after_done_sends_nothing() {
+        let stage = run_stage("/bin/true", &[], StageKind::Aur).await;
+        let stop = stage.stop.clone();
+        let v = collect(stage.lines).await;
+        assert_eq!(
+            v.last().unwrap(),
+            &StageLine::Done {
+                ok: true,
+                code: Some(0)
+            }
+        );
+        stop.stop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stop.signals_sent(), 0);
+    }
+
+    #[tokio::test]
+    async fn stop_while_draining_after_exit_sends_nothing() {
+        // The child exits at once, but a grandchild holds stdout: the runner drains
+        // for DRAIN_GRACE. The reaped pid may be reused, so a stop then is ignored.
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("pid");
+        let p = sh_script(
+            &d,
+            &format!("sleep 30 &\necho $! > {}\nexit 0", pidfile.display()),
+        );
+        let stage = run_stage("/bin/sh", &p, StageKind::Aur).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stage.stop.stop();
+        let v = collect(stage.lines).await;
+        assert_eq!(
+            v.last().unwrap(),
+            &StageLine::Done {
+                ok: true,
+                code: Some(0)
+            }
+        );
+        assert_eq!(stage.stop.signals_sent(), 0);
+        if let Ok(pid) = std::fs::read_to_string(&pidfile) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_after_a_spawn_failure_is_harmless() {
+        let stage = run_stage("/nonexistent/prog", &[], StageKind::Aur).await;
+        stage.stop.stop();
+        let v = collect(stage.lines).await;
+        assert!(matches!(v.last(), Some(StageLine::Done { ok: false, .. })));
+        assert_eq!(stage.stop.signals_sent(), 0);
     }
 
     #[test]

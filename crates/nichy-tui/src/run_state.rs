@@ -237,8 +237,6 @@ impl RunState {
     /// Applies one line of the AUR or flatpak stage. Returns true when it ended the stage.
     pub fn apply_stage_line(&mut self, l: StageLine) -> bool {
         match l {
-            // The pid is the caller's (for stopping the stage); nothing to show.
-            StageLine::Started { .. } => false,
             StageLine::Aur(line, text) => {
                 self.foreign_stage = Some(ForeignStage::Aur);
                 self.push_log(text.clone());
