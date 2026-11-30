@@ -1,4 +1,5 @@
-//! The sysupgrade transaction: libalpm callbacks -> Events, errors -> user-facing text.
+//! The libalpm transactions (sysupgrade, install): libalpm callbacks -> Events, errors ->
+//! user-facing text.
 
 use std::cell::Cell;
 use std::ffi::CStr;
@@ -134,7 +135,11 @@ fn find_providers(alpm: &Alpm, f: &mut Failure) {
             m.providers = alpm
                 .syncdbs()
                 .iter()
-                .filter_map(|db| db.pkgs().find_satisfier(m.dep.as_str()).map(|p| p.name().to_string()))
+                .filter_map(|db| {
+                    db.pkgs()
+                        .find_satisfier(m.dep.as_str())
+                        .map(|p| p.name().to_string())
+                })
                 .collect();
         }
     }
@@ -505,15 +510,41 @@ impl Drop for Registered<'_> {
     }
 }
 
-/// Runs the whole upgrade. Returns the upgraded packages, or the user-facing error.
-/// The caller sends `Finished`.
-pub fn sysupgrade(
+/// The only packages `Kind::Install` will install.
+pub const INSTALLABLE: &[&str] = &["kernel-modules-hook"];
+
+/// What a transaction does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kind {
+    /// Full system upgrade, holding back `ignore`.
+    SysUpgrade { ignore: Vec<String> },
+    /// Install these packages from the sync dbs (each must be in `INSTALLABLE`);
+    /// already up-to-date ones are skipped.
+    Install { names: Vec<String> },
+}
+
+/// Runs the whole transaction: sync, prepare, Plan, wait for Proceed, commit. Returns
+/// the installed/upgraded packages, or the user-facing error. The caller sends `Finished`.
+pub fn run_transaction(
     conf: &Path,
-    ignore: &[String],
+    kind: Kind,
     out: &Arc<Out>,
     shared: &Arc<Shared>,
     rx: &Rc<Receiver<Msg>>,
 ) -> Result<Vec<Planned>, String> {
+    // Checked before anything is opened, synced or locked.
+    if let Kind::Install { names } = &kind
+        && let Some(bad) = names.iter().find(|n| !INSTALLABLE.contains(&n.as_str()))
+    {
+        return Err(format!(
+            "Refusing to install {bad}: only kernel-modules-hook can be installed from here"
+        ));
+    }
+    let empty = Vec::new();
+    let ignore: &[String] = match &kind {
+        Kind::SysUpgrade { ignore } => ignore,
+        Kind::Install { .. } => &empty,
+    };
     let (mut alpm, _) = open(&ConfPaths {
         conf: conf.to_path_buf(),
         dbpath_override: None,
@@ -555,7 +586,11 @@ pub fn sysupgrade(
         cb.on_download(file, ev)
     });
     alpm.set_question_cb(cb.clone(), |q, cb: &mut Rc<Cb>| cb.on_question(q));
-    if let Err(e) = alpm.log_action("cachy-nichy", "starting full system upgrade\n") {
+    let action = match &kind {
+        Kind::SysUpgrade { .. } => "starting full system upgrade\n".to_string(),
+        Kind::Install { names } => format!("installing {}\n", names.join(" ")),
+    };
+    if let Err(e) = alpm.log_action("cachy-nichy", action) {
         out.log(
             LogLevel::Warning,
             format!("Could not write to the pacman log: {e}"),
@@ -573,9 +608,14 @@ pub fn sysupgrade(
 
     // Prepare.
     cb.stage(Stage::Prepare);
-    alpm.trans_init(TransFlag::NONE)
+    let flags = match &kind {
+        Kind::SysUpgrade { .. } => TransFlag::NONE,
+        // An installed, up-to-date package is skipped, not reinstalled.
+        Kind::Install { .. } => TransFlag::NEEDED,
+    };
+    alpm.trans_init(flags)
         .map_err(|e| describe(&alpm_failure(e, &lockfile), ignore))?;
-    let res = prepare_and_commit(&mut alpm, &cb, rx, ignore, &lockfile);
+    let res = prepare_and_commit(&mut alpm, &kind, &cb, rx, ignore, &lockfile);
     shared.set_phase(Phase::Done);
     if let Err(e) = alpm.trans_release() {
         out.log(
@@ -588,14 +628,33 @@ pub fn sysupgrade(
 
 fn prepare_and_commit(
     alpm: &mut Alpm,
+    kind: &Kind,
     cb: &Cb,
     rx: &Receiver<Msg>,
     ignore: &[String],
     lockfile: &str,
 ) -> Result<Vec<Planned>, String> {
-    alpm.sync_sysupgrade(false)
-        .map_err(|e| describe(&alpm_failure(e, lockfile), ignore))?;
-    let failed = alpm.trans_prepare().err().map(|e| prepare_failure(&e, lockfile));
+    match kind {
+        Kind::SysUpgrade { .. } => alpm
+            .sync_sysupgrade(false)
+            .map_err(|e| describe(&alpm_failure(e, lockfile), ignore))?,
+        Kind::Install { names } => {
+            for name in names {
+                // Exact name, first sync db that has it (like `pacman -S name`).
+                let pkg = alpm
+                    .syncdbs()
+                    .iter()
+                    .find_map(|db| db.pkg(name.as_str()).ok())
+                    .ok_or_else(|| format!("{name} wasn't found in the repositories"))?;
+                alpm.trans_add_pkg(pkg)
+                    .map_err(|e| describe(&alpm_failure(e.error, lockfile), ignore))?;
+            }
+        }
+    }
+    let failed = alpm
+        .trans_prepare()
+        .err()
+        .map(|e| prepare_failure(&e, lockfile));
     if let Some(mut f) = failed {
         find_providers(alpm, &mut f);
         return Err(describe(&f, ignore));

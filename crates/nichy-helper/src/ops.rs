@@ -192,6 +192,26 @@ pub fn pacnew(sys: &dyn Sys, path: &str, action: PacnewAction) -> Result<(), Str
     }
 }
 
+/// After installing kernel-modules-hook: enable the unit that removes the old kernel's
+/// modules after a reboot. A failure is logged as a warning; it never fails the install.
+pub fn enable_modules_cleanup(sys: &dyn Sys, out: &dyn Fn(Event)) {
+    match run_ok(
+        sys,
+        &[
+            "/usr/bin/systemctl",
+            "enable",
+            "linux-modules-cleanup.service",
+        ],
+    ) {
+        Ok(_) => log(out, LogLevel::Info, "Enabled linux-modules-cleanup.service"),
+        Err(e) => log(
+            out,
+            LogLevel::Warning,
+            format!("Couldn't enable linux-modules-cleanup.service: {e}"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,5 +492,39 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "new");
         assert!(!new.exists());
         assert_eq!(sys.calls(), vec!["pacdiff -o", "pacdiff -o"]);
+    }
+
+    #[test]
+    fn enable_modules_cleanup_logs_success() {
+        let evs = RefCell::new(Vec::new());
+        let out = |e| evs.borrow_mut().push(e);
+        let sys = FakeSys::default();
+        enable_modules_cleanup(&sys, &out);
+        assert_eq!(
+            sys.calls(),
+            vec!["/usr/bin/systemctl enable linux-modules-cleanup.service"]
+        );
+        assert_eq!(
+            *evs.borrow(),
+            vec![Event::Log {
+                level: LogLevel::Info,
+                line: "Enabled linux-modules-cleanup.service".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn enable_modules_cleanup_failure_is_a_warning() {
+        let evs = RefCell::new(Vec::new());
+        let out = |e| evs.borrow_mut().push(e);
+        let sys = FakeSys::default().reply("/usr/bin/systemctl enable", 1, "");
+        enable_modules_cleanup(&sys, &out);
+        let evs = evs.borrow();
+        assert_eq!(evs.len(), 1);
+        assert!(
+            matches!(&evs[0], Event::Log { level: LogLevel::Warning, line }
+                if line.starts_with("Couldn't enable linux-modules-cleanup.service: ")),
+            "{evs:?}"
+        );
     }
 }

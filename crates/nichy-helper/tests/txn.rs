@@ -313,7 +313,9 @@ fn held_upgrade_error(s: &FakeSystem, held: &str) -> Option<String> {
     let (ok, error, _) = finished(&evs);
     assert!(!ok);
     assert!(
-        !questions.iter().any(|q| matches!(q, Question::InstallIgnorepkg { .. })),
+        !questions
+            .iter()
+            .any(|q| matches!(q, Question::InstallIgnorepkg { .. })),
         "{questions:?}"
     );
     assert!(plan(&evs).is_none());
@@ -786,7 +788,11 @@ fn question_round_trip_applies_matching_answer_only() {
 
 #[test]
 fn upgrade_skips_service_scan_when_not_root() {
-    assert_ne!(unsafe { libc::geteuid() }, 0, "run the tests as a normal user");
+    assert_ne!(
+        unsafe { libc::geteuid() },
+        0,
+        "run the tests as a normal user"
+    );
     let s = FakeSystem::new();
     s.install_local(&FakePkg::new("foo", "1.0-1"));
     s.publish("core", &[FakePkg::new("foo", "2.0-1")]);
@@ -836,13 +842,137 @@ fn pacnew_refuses_a_path_that_is_not_a_pacnew() {
     );
 }
 
+const KMH: &str = "kernel-modules-hook";
+const ENABLE_SKIPPED: &str = "enabling linux-modules-cleanup.service skipped (not root)";
+
+/// Asks for `names`, accepts the plan.
+fn install(names: &[&str]) -> impl FnMut(&Event) -> Option<Request> {
+    let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+    move |e| match e {
+        Event::Hello { .. } => Some(Request::InstallPackages {
+            names: names.clone(),
+        }),
+        Event::Plan { .. } => Some(Request::Proceed),
+        _ => None,
+    }
+}
+
+fn logged(evs: &[Event], level: LogLevel, text: &str) -> bool {
+    evs.iter()
+        .any(|e| matches!(e, Event::Log { level: l, line } if *l == level && line == text))
+}
+
 #[test]
-fn install_packages_is_not_implemented_yet() {
-    let evs = post_op(Request::InstallPackages {
-        names: vec!["kernel-modules-hook".into()],
+fn installs_allowed_package_after_plan() {
+    assert_ne!(
+        unsafe { libc::geteuid() },
+        0,
+        "run the tests as a normal user"
+    );
+    let s = FakeSystem::new();
+    s.publish("core", &[FakePkg::new(KMH, "1-1")]);
+    let evs = drive(&s.conf, install(&[KMH]));
+    let plan = plan(&evs).expect("a Plan before installing");
+    assert_eq!(
+        plan,
+        vec![Planned {
+            name: KMH.into(),
+            old: None,
+            new: "1-1".into(),
+            download_size: plan[0].download_size
+        }]
+    );
+    let (ok, error, installed) = finished(&evs);
+    assert!(ok, "{error:?} {evs:#?}");
+    assert_eq!(installed, plan);
+    assert!(s.dbpath.join("local/kernel-modules-hook-1-1").exists());
+    assert!(!s.dbpath.join("db.lck").exists());
+    assert!(logged(&evs, LogLevel::Info, ENABLE_SKIPPED), "{evs:#?}");
+    // Not an upgrade: no post-upgrade service scan.
+    assert!(!logged(
+        &evs,
+        LogLevel::Info,
+        "service scan skipped (not root)"
+    ));
+    assert!(!evs.iter().any(|e| matches!(e, Event::Services { .. })));
+}
+
+#[test]
+fn abort_at_install_plan_changes_nothing() {
+    let s = FakeSystem::new();
+    s.publish("core", &[FakePkg::new(KMH, "1-1")]);
+    let evs = drive(&s.conf, |e| match e {
+        Event::Hello { .. } => Some(Request::InstallPackages {
+            names: vec![KMH.into()],
+        }),
+        Event::Plan { .. } => Some(Request::Abort),
+        _ => None,
     });
+    assert_eq!(finished(&evs), (false, Some("Cancelled".into()), vec![]));
+    assert!(!s.dbpath.join("local/kernel-modules-hook-1-1").exists());
+    assert!(!s.dbpath.join("db.lck").exists());
+    assert!(!logged(&evs, LogLevel::Info, ENABLE_SKIPPED));
+}
+
+#[test]
+fn installing_an_installed_package_is_a_no_op() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new(KMH, "1-1"));
+    s.publish("core", &[FakePkg::new(KMH, "1-1")]);
+    let evs = drive(&s.conf, install(&[KMH]));
+    assert_eq!(finished(&evs), (true, None, vec![]), "{evs:#?}");
+    assert!(plan(&evs).is_none());
+    assert!(s.dbpath.join("local/kernel-modules-hook-1-1").exists());
+    assert!(!s.dbpath.join("db.lck").exists());
+}
+
+#[test]
+fn refuses_other_packages() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("foo", "1.0-1"));
+    s.publish(
+        "core",
+        &[FakePkg::new("foo", "2.0-1"), FakePkg::new(KMH, "1-1")],
+    );
+    for names in [vec!["foo"], vec![KMH, "foo"]] {
+        let evs = drive(&s.conf, install(&names));
+        assert_eq!(
+            finished(&evs),
+            (
+                false,
+                Some(
+                    "Refusing to install foo: only kernel-modules-hook can be installed from here"
+                        .into()
+                ),
+                vec![]
+            )
+        );
+        // Refused before touching anything: no sync, no plan.
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, Event::Stage { .. } | Event::Plan { .. }))
+        );
+    }
+    assert!(s.dbpath.join("local/foo-1.0-1").exists());
+    assert!(!s.dbpath.join("local/foo-2.0-1").exists());
+    assert!(!s.dbpath.join("local/kernel-modules-hook-1-1").exists());
+    assert!(!s.dbpath.join("db.lck").exists());
+}
+
+#[test]
+fn missing_from_repos_reports() {
+    let s = FakeSystem::new();
+    s.publish("core", &[FakePkg::new("foo", "2.0-1")]);
+    let evs = drive(&s.conf, install(&[KMH]));
     assert_eq!(
         finished(&evs),
-        (false, Some("not implemented yet".into()), vec![])
+        (
+            false,
+            Some("kernel-modules-hook wasn't found in the repositories".into()),
+            vec![]
+        )
     );
+    assert!(plan(&evs).is_none());
+    assert!(!s.dbpath.join("local/kernel-modules-hook-1-1").exists());
+    assert!(!s.dbpath.join("db.lck").exists());
 }

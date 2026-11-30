@@ -1,5 +1,6 @@
-//! cachy-nichy-helper: runs the full system upgrade through libalpm as root, and the
-//! post-update operations (service restarts, cache cleanup, .pacnew files).
+//! cachy-nichy-helper: runs the full system upgrade (or installs kernel-modules-hook)
+//! through libalpm as root, and the post-update operations (service restarts, cache
+//! cleanup, .pacnew files).
 //!
 //! Protocol: JSON lines (nichy-proto). Events go to stdout, requests come from stdin.
 //! The alpm handle lives on the main thread; a reader thread forwards requests over a
@@ -16,7 +17,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use nichy_proto::{CANT_STOP, Event, LogLevel, PROTO_VERSION, Planned, Request, read_line, write_line};
+use nichy_proto::{
+    CANT_STOP, Event, LogLevel, PROTO_VERSION, Planned, Request, read_line, write_line,
+};
 
 pub(crate) const CANCELLED: &str = "Cancelled";
 
@@ -335,13 +338,20 @@ fn run(conf: &std::path::Path, out: &Arc<Out>, shared: &Arc<Shared>, rx: Receive
     let rx = Rc::new(rx);
     let res = std::panic::catch_unwind(AssertUnwindSafe(|| match req {
         Request::SysUpgrade { ignore } => {
-            let up = txn::sysupgrade(conf, &ignore, out, shared, &rx)?;
+            let up =
+                txn::run_transaction(conf, txn::Kind::SysUpgrade { ignore }, out, shared, &rx)?;
             shared.set_phase(Phase::Done);
             post_upgrade_scan(out);
             Ok(up)
         }
-        // Task 5.
-        Request::InstallPackages { .. } => Err("not implemented yet".to_string()),
+        Request::InstallPackages { names } => {
+            let done = txn::run_transaction(conf, txn::Kind::Install { names }, out, shared, &rx)?;
+            shared.set_phase(Phase::Done);
+            if done.iter().any(|p| p.name == "kernel-modules-hook") {
+                post_install_enable(out);
+            }
+            Ok(done)
+        }
         other => post_op(other, out, shared, &rx).map(|()| vec![]),
     }));
     shared.set_phase(Phase::Done);
@@ -370,6 +380,19 @@ fn post_upgrade_scan(out: &Out) {
         Ok(units) => out.send(&Event::Services { units }),
         Err(e) => out.log(LogLevel::Warning, format!("Service scan failed: {e}")),
     }
+}
+
+/// After kernel-modules-hook was installed: enable its cleanup unit. Changes the real
+/// system, so only as root; a failure doesn't fail the install. Runs in phase Done.
+fn post_install_enable(out: &Out) {
+    if unsafe { libc::geteuid() } != 0 {
+        out.log(
+            LogLevel::Info,
+            "enabling linux-modules-cleanup.service skipped (not root)",
+        );
+        return;
+    }
+    ops::enable_modules_cleanup(&ops::RealSys, &|e: Event| out.send(&e));
 }
 
 /// Runs a post-update operation. ScanServices only reads, so Cancel and signals stop it
