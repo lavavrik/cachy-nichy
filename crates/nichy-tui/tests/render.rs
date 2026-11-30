@@ -1503,3 +1503,29 @@ fn skipped_aur_stage_is_info_not_failure() {
         a.theme.style(nichy_tui::theme::Token::Info).fg.unwrap()
     );
 }
+
+#[test]
+fn confirm_stop_popup_texts() {
+    use nichy_tui::run_state::ForeignStage;
+    let mut a = foreign_app();
+    a.screen = Screen::Running(RunState::for_run(
+        false,
+        &["a".to_string()],
+        &["x//y".to_string()],
+    ));
+    a.popup = Some(Popup::ConfirmStop {
+        stage: ForeignStage::Aur,
+    });
+    let t = text(&a, 100, 24);
+    assert!(
+        t.contains("Stop the AUR build? Packages already installed stay installed."),
+        "{t}"
+    );
+    assert!(t.contains("y yes") && t.contains("esc no"), "{t}");
+    a.popup = Some(Popup::ConfirmStop {
+        stage: ForeignStage::Flatpak,
+    });
+    let t = text(&a, 100, 24);
+    assert!(t.contains("Stop the flatpak update?"), "{t}");
+    let _ = render(&a, 20, 5);
+}

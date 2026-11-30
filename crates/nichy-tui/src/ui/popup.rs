@@ -2,6 +2,7 @@
 
 use crate::app::{App, CANT_STOP_MESSAGE, Popup, REMOVE_PKGS_WARNING, Screen};
 use crate::format::{self, display_safe};
+use crate::run_state::ForeignStage;
 use crate::theme::Token;
 use nichy_proto::{PacnewAction, Planned, Question};
 use ratatui::Frame;
@@ -137,6 +138,18 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             (" Package cache ".into(), vec![Line::from(l)])
         }
         Popup::ConfirmReboot => (" Reboot ".into(), vec![Line::from("Reboot now?")]),
+        Popup::ConfirmStop { stage } => match stage {
+            ForeignStage::Aur => (
+                " Stop ".into(),
+                vec![Line::from(
+                    "Stop the AUR build? Packages already installed stay installed.",
+                )],
+            ),
+            ForeignStage::Flatpak => (
+                " Stop ".into(),
+                vec![Line::from("Stop the flatpak update?")],
+            ),
+        },
         Popup::ConfirmModulesHook => (
             " kernel-modules-hook ".into(),
             vec![Line::from(

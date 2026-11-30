@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 const LOG_CAP: usize = 2000;
 const TAIL_LEN: usize = 20;
 const METER_WINDOW: Duration = Duration::from_secs(3);
+/// After an AUR install line, pacman may be mid-transaction for this long: the AUR
+/// stage can't be stopped then.
+pub const INSTALL_GRACE: Duration = Duration::from_secs(30);
 
 /// Moving average of download bytes over the last 3 seconds.
 #[derive(Debug, Clone, Default)]
@@ -67,6 +70,8 @@ pub struct RunState {
     pub foreign_stage: Option<ForeignStage>,
     /// The repo stage's `Finished`, held while foreign stages still run.
     pub repo_finished: Option<Event>,
+    /// When the AUR stage last printed an install line (pacman may be mid-transaction).
+    pub last_install: Option<Instant>,
 }
 
 /// The stages that run after the repo upgrade, outside the helper.
@@ -159,6 +164,7 @@ impl RunState {
             flatpak: None,
             foreign_stage: None,
             repo_finished: None,
+            last_install: None,
         }
     }
 
@@ -189,6 +195,15 @@ impl RunState {
             }
             None => crate::app::CANT_STOP_MESSAGE.into(),
         }
+    }
+
+    /// True while the AUR stage may be inside a pacman transaction: an install line
+    /// came less than [`INSTALL_GRACE`] before `now`.
+    pub fn installing_recently(&self, now: Instant) -> bool {
+        self.foreign_stage == Some(ForeignStage::Aur)
+            && self
+                .last_install
+                .is_some_and(|t| now.saturating_duration_since(t) < INSTALL_GRACE)
     }
 
     pub fn prog(&self, s: ForeignStage) -> Option<&StageProg> {
@@ -222,6 +237,8 @@ impl RunState {
     /// Applies one line of the AUR or flatpak stage. Returns true when it ended the stage.
     pub fn apply_stage_line(&mut self, l: StageLine) -> bool {
         match l {
+            // The pid is the caller's (for stopping the stage); nothing to show.
+            StageLine::Started { .. } => false,
             StageLine::Aur(line, text) => {
                 self.foreign_stage = Some(ForeignStage::Aur);
                 self.push_log(text.clone());
@@ -230,6 +247,7 @@ impl RunState {
                     match line {
                         AurLine::Building(n) => p.current = Some(n),
                         AurLine::Installing(n) => {
+                            self.last_install = Some(Instant::now());
                             if !p.installed.contains(&n) {
                                 p.installed.push(n.clone());
                             }

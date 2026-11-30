@@ -83,6 +83,28 @@ pub trait Git {
 /// The system `git`, with system config and pagers disabled and no prompts.
 pub struct SystemGit;
 
+impl SystemGit {
+    /// `git -C <dir> <args>` with our settings. A transfer slower than 1000 B/s for
+    /// 30 s is aborted (it matters for fetch and clone; harmless elsewhere).
+    fn command(dir: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.args(["--no-pager", "-c", "core.pager=cat"])
+            .args([
+                "-c",
+                "http.lowSpeedLimit=1000",
+                "-c",
+                "http.lowSpeedTime=30",
+            ])
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd
+    }
+}
+
 impl Git for SystemGit {
     fn run(&self, dir: &Path, args: &[&str]) -> Result<String> {
         self.run_bytes(dir, args)
@@ -90,13 +112,7 @@ impl Git for SystemGit {
     }
 
     fn run_bytes(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-        let out = Command::new("git")
-            .args(["--no-pager", "-c", "core.pager=cat", "-C"])
-            .arg(dir)
-            .args(args)
-            .env("LC_ALL", "C")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        let out = Self::command(dir, args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -893,6 +909,29 @@ mod tests {
         assert!(pos("core.attributesFile=/dev/null") < pos("diff"));
         for flag in ["--text", "--no-ext-diff", "--no-textconv"] {
             assert!(pos(flag) > pos("diff"), "{flag}");
+        }
+    }
+
+    #[test]
+    fn system_git_gives_up_on_a_stalled_transfer() {
+        for sub in ["fetch", "clone"] {
+            let cmd = SystemGit::command(Path::new("/x"), &[sub, "--quiet", "origin"]);
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let pos = |a: &str| args.iter().position(|x| x == a).unwrap();
+            for opt in ["http.lowSpeedLimit=1000", "http.lowSpeedTime=30"] {
+                assert_eq!(args[pos(opt) - 1], "-c", "{args:?}");
+                assert!(pos(opt) < pos(sub), "{args:?}");
+            }
+            let env: Vec<(String, String)> = cmd
+                .get_envs()
+                .filter_map(|(k, v)| {
+                    Some((k.to_string_lossy().into(), v?.to_string_lossy().into()))
+                })
+                .collect();
+            assert!(env.contains(&("GIT_TERMINAL_PROMPT".into(), "0".into())));
         }
     }
 

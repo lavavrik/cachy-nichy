@@ -55,7 +55,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Popup::ConfirmPacnew { .. } | Popup::ConfirmCache | Popup::ConfirmModulesHook => {
                 vec![("enter", "yes"), ("esc", "no")]
             }
-            Popup::ConfirmReboot => vec![("y", "yes"), ("esc", "no")],
+            Popup::ConfirmReboot | Popup::ConfirmStop { .. } => vec![("y", "yes"), ("esc", "no")],
         };
     }
     match &app.screen {

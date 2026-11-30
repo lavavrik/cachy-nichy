@@ -75,6 +75,8 @@ const NOT_REVIEWED: &str =
     "These AUR packages weren't reviewed in this session. Review them before building.";
 /// Why an AUR build didn't start: sudo authentication was refused.
 const AUTH_FAILED: &str = "Authentication failed.";
+/// The AUR stage was stopped during its checks, before paru started.
+const STOPPED_BEFORE_BUILD: &str = "Stopped before the build started.";
 /// Timeout for `diff -u` on a `.pacnew` file.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
 /// Where kernel modules live; a missing dir for the running kernel means reboot.
@@ -729,6 +731,8 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         review_scratch: None,
         prebuild: None,
         stage_rx: None,
+        stage_pid: None,
+        stop_requested: false,
         foreign_run: false,
         aur_targets: Vec::new(),
         ignored: Vec::new(),
@@ -789,6 +793,11 @@ struct Tui {
     prebuild: Option<JoinHandle<Result<Vec<String>, String>>>,
     /// Output of the running AUR or flatpak stage.
     stage_rx: Option<mpsc::Receiver<StageLine>>,
+    /// The running stage's child, from its `Started` line: what a confirmed stop
+    /// sends SIGINT to.
+    stage_pid: Option<u32>,
+    /// A stop was confirmed while the AUR checks ran (no child yet): paru won't start.
+    stop_requested: bool,
     /// The current run has AUR or flatpak stages whose tray lists are still to be written.
     foreign_run: bool,
     /// The approved AUR packages the user picked (not dependencies): paru's targets.
@@ -922,6 +931,11 @@ impl Tui {
                 r = join(&mut self.prebuild), if self.prebuild.is_some() => {
                     self.prebuild = None;
                     let r = r.unwrap_or_else(|e| Err(format!("The check before building failed: {e}")));
+                    let r = if std::mem::take(&mut self.stop_requested) {
+                        Err(STOPPED_BEFORE_BUILD.to_string())
+                    } else {
+                        r
+                    };
                     match r {
                         // The sudo timestamp may have run out during the checks.
                         Ok(targets) if self.sudo_session("Authenticating to build the AUR packages…").await? => {
@@ -942,8 +956,12 @@ impl Tui {
                 l = next_stage_line(&mut self.stage_rx), if self.stage_rx.is_some() => {
                     // A stage always ends with Done; a closed channel without one failed.
                     let l = l.unwrap_or(StageLine::Done { ok: false, code: None });
+                    if let StageLine::Started { pid } = l {
+                        self.stage_pid = Some(pid);
+                    }
                     if matches!(l, StageLine::Done { .. }) {
                         self.stage_rx = None;
+                        self.stage_pid = None;
                         if self.app.active_foreign_stage() == Some(ForeignStage::Aur) {
                             // What counts as updated comes from the local db, never
                             // from paru's output.
@@ -1103,6 +1121,7 @@ impl Tui {
             let names = rs.prog(stage).map(|p| p.names.clone()).unwrap_or_default();
             // Before anything else: a stray Done is ignored unless its stage is active.
             self.app.begin_foreign_stage(stage);
+            self.stop_requested = false;
             self.dirty = true;
             if stage == ForeignStage::Aur
                 && let Some(why) = stages::aur_skip_reason(&self.aur_targets)
@@ -1264,6 +1283,21 @@ impl Tui {
         Ok(Effect::PostScan)
     }
 
+    /// A confirmed stop: SIGINT to the stage's child only; the stage then ends through
+    /// its usual `Done`. During the AUR checks (no child yet) paru just won't start.
+    fn stop_foreign_stage(&mut self) {
+        if let Some(pid) = self.stage_pid {
+            if let Err(e) = runner::interrupt(pid) {
+                self.app.show_toast(
+                    format!("Couldn't stop the stage: {e}"),
+                    std::time::Instant::now(),
+                );
+            }
+        } else if self.prebuild.is_some() {
+            self.stop_requested = true;
+        }
+    }
+
     /// Leaves the current check's temp dir on disk (a sync thread may still use it).
     fn keep_check_dir(&mut self) {
         if let Some((dir, _)) = self.check_dir.take() {
@@ -1332,6 +1366,10 @@ impl Tui {
                     flatpak,
                 } => self.start_upgrade(ignore, &aur, &flatpak).await?,
                 Effect::RunFallback => self.run_fallback().await?,
+                Effect::StopForeignStage(_) => {
+                    self.stop_foreign_stage();
+                    Effect::None
+                }
                 Effect::PrepareReview { generation, names } => {
                     self.prepare_review(generation, names);
                     Effect::None

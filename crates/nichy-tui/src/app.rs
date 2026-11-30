@@ -103,6 +103,10 @@ pub enum Popup {
     /// Default No.
     ConfirmReboot,
     ConfirmModulesHook,
+    /// Stop the running AUR or flatpak stage? Default No.
+    ConfirmStop {
+        stage: ForeignStage,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +148,9 @@ pub enum Effect {
     MergePacnew,
     /// Read the diff between a `.pacnew` and its original.
     LoadDiff(String),
+    /// Send SIGINT to the running AUR or flatpak stage's child; it then ends through
+    /// its usual `Done`.
+    StopForeignStage(ForeignStage),
     Many(Vec<Effect>),
 }
 
@@ -235,6 +242,7 @@ fn popup_id(p: &Option<Popup>) -> (u8, usize) {
         Some(Popup::ConfirmCache) => (12, 0),
         Some(Popup::ConfirmReboot) => (13, 0),
         Some(Popup::ConfirmModulesHook) => (14, 0),
+        Some(Popup::ConfirmStop { .. }) => (15, 0),
     }
 }
 
@@ -546,7 +554,16 @@ impl App {
                 if self.popup.is_some() && !matches!(self.popup, Some(Popup::CantStop)) {
                     return Effect::None;
                 }
-                return if stage >= Stage::Install || rs.foreign_stage.is_some() {
+                if let Some(fs) = rs.foreign_stage {
+                    // pacman may be mid-transaction right after an AUR install line.
+                    self.popup = Some(if rs.installing_recently(std::time::Instant::now()) {
+                        Popup::CantStop
+                    } else {
+                        Popup::ConfirmStop { stage: fs }
+                    });
+                    return Effect::None;
+                }
+                return if stage >= Stage::Install {
                     self.popup = Some(Popup::CantStop);
                     Effect::None
                 } else {
@@ -1166,6 +1183,15 @@ impl App {
                     self.popup = None;
                 }
             }
+            Popup::ConfirmStop { stage } => {
+                if k.code == KeyCode::Char('y') {
+                    self.popup = None;
+                    return Effect::StopForeignStage(stage);
+                }
+                if no || k.code == KeyCode::Enter {
+                    self.popup = None;
+                }
+            }
             Popup::ConfirmReboot => {
                 if k.code == KeyCode::Char('y') {
                     self.popup = None;
@@ -1488,6 +1514,7 @@ mod tests {
     use crate::theme::{Theme, ThemeChoice};
     use nichy_alpm::PkgInfo;
     use nichy_proto::LogLevel;
+    use std::time::Duration;
 
     fn key(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
@@ -1696,11 +1723,64 @@ mod tests {
     }
 
     #[test]
-    fn quit_during_a_foreign_stage_cannot_stop() {
+    fn quit_during_a_foreign_stage_asks_to_stop_it() {
+        for (stage, rs) in [
+            (
+                ForeignStage::Aur,
+                RunState::for_run(false, &["a".to_string()], &[]),
+            ),
+            (
+                ForeignStage::Flatpak,
+                RunState::for_run(false, &[], &["org.x//stable".to_string()]),
+            ),
+        ] {
+            for k in [ch('q'), ctrl_c()] {
+                let mut a = running(Stage::Sync);
+                a.screen = Screen::Running(rs.clone());
+                assert_eq!(a.handle_key(k), Effect::None);
+                assert!(
+                    matches!(a.popup, Some(Popup::ConfirmStop { stage: s }) if s == stage),
+                    "{:?}",
+                    a.popup
+                );
+                // Default No: Enter, Esc and n leave it running.
+                for no in [key(KeyCode::Enter), key(KeyCode::Esc), ch('n')] {
+                    a.popup = Some(Popup::ConfirmStop { stage });
+                    assert_eq!(a.handle_key(no), Effect::None);
+                    assert!(a.popup.is_none());
+                }
+                // Ctrl-C again while asking doesn't stop anything.
+                a.popup = Some(Popup::ConfirmStop { stage });
+                assert_eq!(a.handle_key(ctrl_c()), Effect::None);
+                assert!(matches!(a.popup, Some(Popup::ConfirmStop { .. })));
+                assert_eq!(a.handle_key(ch('y')), Effect::StopForeignStage(stage));
+                assert!(a.popup.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn aur_install_within_30s_cannot_be_stopped() {
         let mut a = running(Stage::Sync);
         a.screen = Screen::Running(RunState::for_run(false, &["a".to_string()], &[]));
-        assert_eq!(a.handle_key(ch('q')), Effect::None);
+        a.on_stage_line(StageLine::Aur(
+            nichy_core::post::AurLine::Installing("a".into()),
+            "upgrading a...".into(),
+        ));
+        assert_eq!(a.handle_key(ctrl_c()), Effect::None);
         assert!(matches!(a.popup, Some(Popup::CantStop)));
+        a.popup = None;
+        // Over 30 s since the last install line: stopping may be asked for again.
+        if let Screen::Running(rs) = &mut a.screen {
+            rs.last_install = std::time::Instant::now().checked_sub(Duration::from_secs(31));
+        }
+        a.handle_key(ch('q'));
+        assert!(matches!(
+            a.popup,
+            Some(Popup::ConfirmStop {
+                stage: ForeignStage::Aur
+            })
+        ));
     }
 
     #[test]
@@ -3015,9 +3095,9 @@ mod foreign_tests {
         let mut b = plain(&[], &[], &["org.x.App"]);
         b.screen = Screen::Running(RunState::for_run(false, &[], &s(&["org.x.App//stable"])));
         assert_eq!(run(&b).foreign_stage, Some(ForeignStage::Flatpak));
-        // A stop request can't cancel a helper that isn't running.
-        b.handle_key(ch('q'));
-        assert!(matches!(b.popup, Some(Popup::CantStop)));
+        // A stop request asks to stop the flatpak stage, never a helper Cancel.
+        assert_eq!(b.handle_key(ch('q')), Effect::None);
+        assert!(matches!(b.popup, Some(Popup::ConfirmStop { .. })));
         b.popup = None;
         assert_eq!(
             b.on_stage_line(StageLine::Done {

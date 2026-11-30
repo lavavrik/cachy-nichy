@@ -167,6 +167,7 @@ dependencies = [
  "futures-util",
  "nichy-alpm",
  "nichy-core",
+ "nichy-fixtures",
  "nichy-proto",
  "nichy-tui",
  "ratatui",
@@ -903,6 +904,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "libc",
  "nichy-alpm",
  "nichy-fixtures",
  "nichy-post",

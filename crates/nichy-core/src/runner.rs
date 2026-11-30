@@ -14,9 +14,17 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageLine {
+    /// Always the first event once the child is running: its pid, for [`interrupt`].
+    /// Not sent when the child couldn't be started (an error line and `Done` follow).
+    Started {
+        pid: u32,
+    },
     Aur(AurLine, String),
     Flatpak(FlatpakLine, String),
-    Done { ok: bool, code: Option<i32> },
+    Done {
+        ok: bool,
+        code: Option<i32>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +124,25 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
     })
 }
 
+/// Sends SIGINT to the stage's child (`pid` from [`StageLine::Started`]) only, not to
+/// its process group: paru and flatpak handle it and end, and the stage ends through
+/// its usual `Done`.
+pub fn interrupt(pid: u32) -> std::io::Result<()> {
+    let pid = libc::pid_t::try_from(pid)
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: kill(2) with a positive pid signals that one process; no memory involved.
+    if unsafe { libc::kill(pid, libc::SIGINT) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Runs `program` with `args` as the user, streaming parsed lines: `Started`, the
+/// output, then `Done`. The child inherits our environment, plus `LC_ALL=C` and
+/// settings that make git and ssh fail rather than prompt (stdin is null).
 pub async fn run_stage(
     program: &str,
     args: &[String],
@@ -125,6 +152,9 @@ pub async fn run_stage(
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .env("SSH_ASKPASS_REQUIRE", "never")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -143,6 +173,9 @@ pub async fn run_stage(
             return rx;
         }
     };
+    if let Some(pid) = child.id() {
+        let _ = tx.send(StageLine::Started { pid }).await;
+    }
     let (ltx, mut lrx) = mpsc::unbounded_channel::<String>();
     let mut readers = Vec::new();
     if let Some(o) = child.stdout.take() {
@@ -226,7 +259,8 @@ mod tests {
         p.to_str().unwrap().to_string()
     }
 
-    async fn collect(mut rx: mpsc::Receiver<StageLine>) -> Vec<StageLine> {
+    /// Every line up to `Done`, `Started` included.
+    async fn collect_all(mut rx: mpsc::Receiver<StageLine>) -> Vec<StageLine> {
         let mut v = Vec::new();
         while let Some(l) = rx.recv().await {
             let done = matches!(l, StageLine::Done { .. });
@@ -236,6 +270,15 @@ mod tests {
             }
         }
         v
+    }
+
+    /// The output lines and `Done`, without `Started`.
+    async fn collect(rx: mpsc::Receiver<StageLine>) -> Vec<StageLine> {
+        collect_all(rx)
+            .await
+            .into_iter()
+            .filter(|l| !matches!(l, StageLine::Started { .. }))
+            .collect()
     }
 
     #[test]
@@ -382,6 +425,67 @@ mod tests {
                 code: None
             }
         );
+    }
+
+    /// Writes `body` to a script run as `/bin/sh <script>`: the script itself is never
+    /// exec'd, so a concurrent fork can't hold it open for writing (ETXTBSY).
+    fn sh_script(dir: &tempfile::TempDir, body: &str) -> Vec<String> {
+        let p = dir.path().join("fake.sh");
+        std::fs::write(&p, format!("{body}\n")).unwrap();
+        vec![p.to_str().unwrap().to_string()]
+    }
+
+    #[tokio::test]
+    async fn runner_reports_the_child_pid_first() {
+        let v = run_stage("/bin/echo", &s(&["hi"]), StageKind::Aur).await;
+        let all = collect_all(v).await;
+        match &all[0] {
+            StageLine::Started { pid } => assert!(*pid > 0),
+            o => panic!("{o:?}"),
+        }
+        assert!(matches!(&all[1], StageLine::Aur(_, raw) if raw == "hi"));
+    }
+
+    #[tokio::test]
+    async fn runner_child_never_prompts() {
+        let d = tempfile::tempdir().unwrap();
+        let args = sh_script(
+            &d,
+            r#"echo "$GIT_TERMINAL_PROMPT|$GIT_SSH_COMMAND|$SSH_ASKPASS_REQUIRE|$HOME""#,
+        );
+        let v = collect(run_stage("/bin/sh", &args, StageKind::Aur).await).await;
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(
+            matches!(&v[0], StageLine::Aur(_, raw)
+                if *raw == format!("0|ssh -o BatchMode=yes|never|{home}")),
+            "{v:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupt_stops_the_child() {
+        let d = tempfile::tempdir().unwrap();
+        let args = sh_script(&d, "exec sleep 30");
+        let mut rx = run_stage("/bin/sh", &args, StageKind::Aur).await;
+        let Some(StageLine::Started { pid }) = rx.recv().await else {
+            panic!("no pid")
+        };
+        let t = Instant::now();
+        interrupt(pid).unwrap();
+        let v = collect(rx).await;
+        assert!(t.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            v.last().unwrap(),
+            &StageLine::Done {
+                ok: false,
+                code: None
+            }
+        );
+    }
+
+    #[test]
+    fn interrupt_refuses_pid_zero() {
+        assert!(interrupt(0).is_err());
     }
 
     #[test]
