@@ -25,6 +25,13 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             },
             Popup::News { .. } => vec![("←→", "prev/next"), ("j/k", "scroll"), ("o", "open"), ("esc", "close")],
             Popup::CantStop | Popup::Help => vec![("any key", "close")],
+            // plan 2 Task 7 renders the post-update popups with their own hints.
+            Popup::ServicesPick { .. }
+            | Popup::PacnewList { .. }
+            | Popup::ConfirmPacnew { .. }
+            | Popup::ConfirmCache
+            | Popup::ConfirmReboot
+            | Popup::ConfirmModulesHook => vec![("esc", "close")],
         };
     }
     match &app.screen {

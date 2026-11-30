@@ -613,6 +613,18 @@ impl Tui {
                     }
                     Effect::None
                 }
+                Effect::Many(effs) => {
+                    for e in effs {
+                        Box::pin(self.apply(e)).await?;
+                    }
+                    Effect::None
+                }
+                // plan 2 Task 8 wires the post-update effects.
+                Effect::PostScan
+                | Effect::HelperOp(_)
+                | Effect::Reboot
+                | Effect::MergePacnew
+                | Effect::LoadDiff(_) => Effect::None,
             };
         }
     }

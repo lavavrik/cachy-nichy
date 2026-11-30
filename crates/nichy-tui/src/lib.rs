@@ -5,6 +5,7 @@ pub mod format;
 pub mod progress;
 pub mod run_state;
 pub mod split;
+pub mod summary;
 pub mod theme;
 pub mod ui;
 pub mod widgets;

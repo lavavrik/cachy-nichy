@@ -1,5 +1,6 @@
 //! Data and reducer for the Running and Done screens.
 
+use crate::summary::PostState;
 use nichy_proto::{Event, Op, Planned, Stage};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -129,7 +130,7 @@ impl RunState {
                 self.log.push_back(line.clone());
             }
             Event::Hello { .. } | Event::Question { .. } | Event::Finished { .. } => {}
-            // plan 2 Task 8+: post-update events are handled by the post-update screens
+            // Post-update events are routed by `App::on_event` into `PostState`.
             Event::Services { .. } | Event::ServiceResult { .. } => {}
         }
     }
@@ -149,6 +150,7 @@ pub fn finish(rs: &RunState, e: &Event, kernels: &BTreeSet<String>) -> DoneState
         upgraded,
         kernel_updated,
         log_tail: rs.log.iter().skip(skip).cloned().collect(),
+        post: PostState::default(),
     }
 }
 
@@ -165,6 +167,7 @@ pub struct DoneState {
     pub upgraded: Vec<Planned>,
     pub kernel_updated: bool,
     pub log_tail: Vec<String>,
+    pub post: PostState,
 }
 
 #[cfg(test)]

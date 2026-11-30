@@ -142,6 +142,7 @@ fn done_screen_kernel_message() {
         upgraded: vec![Planned { name: "linux-cachyos".into(), old: None, new: "2".into(), download_size: 1 }],
         kernel_updated: true,
         log_tail: vec!["all good".into()],
+        post: Default::default(),
     });
     let t = text(&a, 100, 24);
     assert!(t.contains("✓ System updated: 1 packages"), "{t}");

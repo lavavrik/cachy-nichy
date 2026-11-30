@@ -62,6 +62,13 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             ],
         ),
         Popup::Help => (" Keys ".into(), help(app)),
+        // plan 2 Task 7 renders the post-update popups.
+        Popup::ServicesPick { .. }
+        | Popup::PacnewList { .. }
+        | Popup::ConfirmPacnew { .. }
+        | Popup::ConfirmCache
+        | Popup::ConfirmReboot
+        | Popup::ConfirmModulesHook => (" Post-update ".into(), vec![Line::raw("")]),
     };
     let to_u16 = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
     let max_w = area.width.saturating_sub(4).max(1);
