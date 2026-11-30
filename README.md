@@ -14,7 +14,8 @@ the red icon opens cachy-nichy instead of the chain of y/N prompts.
   popups with pacman's own defaults. Nothing is installed or removed before you have
   seen the full list and confirmed it.
 - If the helper doesn't match the system (for example after a pacman update changed
-  libalpm), cachy-nichy offers to run a plain `sudo pacman -Syu` in the terminal instead.
+  libalpm), cachy-nichy offers to run `sudo pacman -Syu` in the terminal instead. Holds
+  still apply there: held packages are passed to `--ignore`.
 
 ## Install
 
@@ -30,13 +31,15 @@ helper only through `sudo`, from that fixed path.
 
 `cachy-nichy --setup` writes two files in your home and reloads the user systemd manager:
 
-- `~/.local/share/applications/arch-update.desktop`: cachy-update's launcher with
-  `Exec=cachy-nichy`, so the tray opens cachy-nichy.
-- `~/.config/systemd/user/arch-update.service.d/cachy-nichy.conf`: makes the daily check
-  run `cachy-nichy --check`.
+- `$XDG_DATA_HOME/applications/arch-update.desktop` (default `~/.local/share/…`):
+  cachy-update's launcher with `Exec=cachy-nichy`, so the tray opens cachy-nichy. If you
+  already had your own override there, it is kept as
+  `arch-update.desktop.cachy-nichy-backup`.
+- `$XDG_CONFIG_HOME/systemd/user/arch-update.service.d/cachy-nichy.conf` (default
+  `~/.config/…`): makes the daily check run `cachy-nichy --check`.
 
-`cachy-nichy --unsetup` removes exactly those two files and gives cachy-update its own
-behaviour back.
+`cachy-nichy --unsetup` removes those two files (only if they are still unchanged from
+`--setup`), puts a backed-up override back, and gives cachy-update its own behaviour back.
 
 ## Usage
 

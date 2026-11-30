@@ -11,14 +11,53 @@ pub const SYSTEM_DESKTOP: &str = "/usr/share/applications/arch-update.desktop";
 /// Contents of the systemd drop-in for `arch-update.service`.
 pub const DROPIN: &str = "[Service]\nExecStart=\nExecStart=/usr/bin/cachy-nichy --check\n";
 
-/// `~/.local/share/applications/arch-update.desktop`
-pub fn desktop_path(home: &Path) -> PathBuf {
-    home.join(".local/share/applications/arch-update.desktop")
+/// Suffix of the backup of a user's own desktop override.
+pub const BACKUP_SUFFIX: &str = ".cachy-nichy-backup";
+
+/// The XDG base directories the two files go under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dirs {
+    /// `$XDG_DATA_HOME` (default `~/.local/share`).
+    pub data_home: PathBuf,
+    /// `$XDG_CONFIG_HOME` (default `~/.config`).
+    pub config_home: PathBuf,
 }
 
-/// `~/.config/systemd/user/arch-update.service.d/cachy-nichy.conf`
-pub fn dropin_path(home: &Path) -> PathBuf {
-    home.join(".config/systemd/user/arch-update.service.d/cachy-nichy.conf")
+impl Dirs {
+    /// The defaults under `home`.
+    pub fn from_home(home: &Path) -> Self {
+        Self { data_home: home.join(".local/share"), config_home: home.join(".config") }
+    }
+
+    /// From the XDG variables (absolute values only, as `Paths` does), else the defaults.
+    pub fn from_env(home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Self {
+        let pick = |var: &str, default: PathBuf| match env(var).map(PathBuf::from) {
+            Some(p) if p.is_absolute() => p,
+            _ => default,
+        };
+        let d = Self::from_home(home);
+        Self {
+            data_home: pick("XDG_DATA_HOME", d.data_home),
+            config_home: pick("XDG_CONFIG_HOME", d.config_home),
+        }
+    }
+}
+
+/// `$XDG_DATA_HOME/applications/arch-update.desktop`
+pub fn desktop_path(d: &Dirs) -> PathBuf {
+    d.data_home.join("applications/arch-update.desktop")
+}
+
+/// Where a user's own desktop override is kept while ours is installed.
+pub fn backup_path(d: &Dirs) -> PathBuf {
+    let mut p = desktop_path(d).into_os_string();
+    p.push(BACKUP_SUFFIX);
+    p.into()
+}
+
+/// `$XDG_CONFIG_HOME/systemd/user/arch-update.service.d/cachy-nichy.conf`
+pub fn dropin_path(d: &Dirs) -> PathBuf {
+    d.config_home.join("systemd/user/arch-update.service.d/cachy-nichy.conf")
 }
 
 /// `shipped` with the `Exec=` line of the `[Desktop Entry]` section replaced by
@@ -41,6 +80,28 @@ pub fn rewrite_desktop(shipped: &str) -> String {
     out
 }
 
+/// Whether a desktop file is our override: its `[Desktop Entry]` runs `cachy-nichy`.
+pub fn is_our_desktop(content: &str) -> bool {
+    let mut in_entry = false;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_entry = t == "[Desktop Entry]";
+        } else if in_entry && let Some(exec) = t.strip_prefix("Exec=") {
+            return exec.trim() == "cachy-nichy";
+        }
+    }
+    false
+}
+
+fn read_opt(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn write_file(path: &Path, content: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -48,41 +109,58 @@ fn write_file(path: &Path, content: &str) -> io::Result<()> {
     fs::write(path, content)
 }
 
-fn remove_file(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        r => r,
-    }
-}
-
 fn daemon_reload(systemctl: &dyn Fn(&[&str]) -> io::Result<()>) -> io::Result<()> {
     systemctl(&["--user", "daemon-reload"])
 }
 
 /// Writes the desktop override (a copy of `system_desktop` with `Exec=cachy-nichy`)
-/// and the drop-in, then runs `systemctl --user daemon-reload`.
+/// and the drop-in, then runs `systemctl --user daemon-reload`. A desktop override of
+/// the user's own is moved to [`backup_path`] first.
 pub fn setup_from(
-    home: &Path,
+    dirs: &Dirs,
     system_desktop: &Path,
     systemctl: &dyn Fn(&[&str]) -> io::Result<()>,
 ) -> io::Result<()> {
     let shipped = fs::read_to_string(system_desktop).map_err(|e| {
         io::Error::new(e.kind(), format!("reading {}: {e}", system_desktop.display()))
     })?;
-    write_file(&desktop_path(home), &rewrite_desktop(&shipped))?;
-    write_file(&dropin_path(home), DROPIN)?;
+    let desktop = desktop_path(dirs);
+    if let Some(existing) = read_opt(&desktop)?
+        && !is_our_desktop(&existing)
+    {
+        fs::rename(&desktop, backup_path(dirs))?;
+    }
+    write_file(&desktop, &rewrite_desktop(&shipped))?;
+    write_file(&dropin_path(dirs), DROPIN)?;
     daemon_reload(systemctl)
 }
 
 /// [`setup_from`] with cachy-update's shipped desktop file.
-pub fn setup(home: &Path, systemctl: &dyn Fn(&[&str]) -> io::Result<()>) -> io::Result<()> {
-    setup_from(home, Path::new(SYSTEM_DESKTOP), systemctl)
+pub fn setup(dirs: &Dirs, systemctl: &dyn Fn(&[&str]) -> io::Result<()>) -> io::Result<()> {
+    setup_from(dirs, Path::new(SYSTEM_DESKTOP), systemctl)
 }
 
-/// Removes exactly the two files [`setup_from`] writes, then runs `daemon-reload`.
-pub fn unsetup(home: &Path, systemctl: &dyn Fn(&[&str]) -> io::Result<()>) -> io::Result<()> {
-    remove_file(&desktop_path(home))?;
-    remove_file(&dropin_path(home))?;
+/// Undoes [`setup_from`]: removes the desktop override and the drop-in only if they are
+/// ours (unchanged), puts a backed-up user override back, then runs `daemon-reload`.
+pub fn unsetup(dirs: &Dirs, systemctl: &dyn Fn(&[&str]) -> io::Result<()>) -> io::Result<()> {
+    let desktop = desktop_path(dirs);
+    // The desktop path is free for the backup unless the user's own file is there.
+    let free = match read_opt(&desktop)? {
+        Some(c) if is_our_desktop(&c) => {
+            fs::remove_file(&desktop)?;
+            true
+        }
+        Some(_) => false,
+        None => true,
+    };
+    let backup = backup_path(dirs);
+    if free && backup.exists() {
+        fs::rename(&backup, &desktop)?;
+    }
+    let dropin = dropin_path(dirs);
+    if read_opt(&dropin)?.as_deref() == Some(DROPIN) {
+        fs::remove_file(&dropin)?;
+    }
     daemon_reload(systemctl)
 }
 
@@ -115,7 +193,7 @@ mod tests {
     #[test]
     fn setup_writes_desktop_and_dropin() {
         let d = tempfile::tempdir().unwrap();
-        let home = d.path().join("home");
+        let home = Dirs::from_home(&d.path().join("home"));
         let shipped = d.path().join("arch-update.desktop");
         fs::write(&shipped, SHIPPED).unwrap();
         let calls = Calls::default();
@@ -138,7 +216,7 @@ mod tests {
     #[test]
     fn setup_is_idempotent() {
         let d = tempfile::tempdir().unwrap();
-        let home = d.path().join("home");
+        let home = Dirs::from_home(&d.path().join("home"));
         let shipped = d.path().join("arch-update.desktop");
         fs::write(&shipped, SHIPPED).unwrap();
         let calls = Calls::default();
@@ -146,12 +224,14 @@ mod tests {
         setup_from(&home, &shipped, &|a| record(&calls, a)).unwrap();
         let desktop = fs::read_to_string(desktop_path(&home)).unwrap();
         assert_eq!(desktop.matches("Exec=").count(), 1);
+        // Our own override is not mistaken for the user's.
+        assert!(!backup_path(&home).exists());
     }
 
     #[test]
     fn setup_without_shipped_desktop_fails_before_writing() {
         let d = tempfile::tempdir().unwrap();
-        let home = d.path().join("home");
+        let home = Dirs::from_home(&d.path().join("home"));
         let calls = Calls::default();
         let r = setup_from(&home, &d.path().join("missing.desktop"), &|a| record(&calls, a));
         assert!(r.is_err());
@@ -163,7 +243,7 @@ mod tests {
     #[test]
     fn unsetup_removes_only_ours() {
         let d = tempfile::tempdir().unwrap();
-        let home = d.path().join("home");
+        let home = Dirs::from_home(&d.path().join("home"));
         let shipped = d.path().join("arch-update.desktop");
         fs::write(&shipped, SHIPPED).unwrap();
         let calls = Calls::default();
@@ -195,7 +275,97 @@ mod tests {
     fn unsetup_when_not_set_up_is_fine() {
         let d = tempfile::tempdir().unwrap();
         let calls = Calls::default();
-        unsetup(d.path(), &|a| record(&calls, a)).unwrap();
+        unsetup(&Dirs::from_home(d.path()), &|a| record(&calls, a)).unwrap();
         assert_eq!(calls.borrow().len(), 1);
+    }
+
+    fn set_up(d: &tempfile::TempDir) -> (Dirs, std::path::PathBuf) {
+        let home = Dirs::from_home(&d.path().join("home"));
+        let shipped = d.path().join("arch-update.desktop");
+        fs::write(&shipped, SHIPPED).unwrap();
+        (home, shipped)
+    }
+
+    const USERS_OWN: &str = "[Desktop Entry]\nName=Mine\nExec=my-updater\n";
+
+    #[test]
+    fn xdg_dirs_are_used_when_absolute() {
+        let env = |k: &str| match k {
+            "XDG_DATA_HOME" => Some("/x/data".to_string()),
+            "XDG_CONFIG_HOME" => Some("relative/conf".to_string()),
+            _ => None,
+        };
+        let d = Dirs::from_env(Path::new("/h"), &env);
+        assert_eq!(desktop_path(&d), Path::new("/x/data/applications/arch-update.desktop"));
+        assert_eq!(
+            dropin_path(&d),
+            Path::new("/h/.config/systemd/user/arch-update.service.d/cachy-nichy.conf")
+        );
+        let d = Dirs::from_env(Path::new("/h"), &|_| None);
+        assert_eq!(desktop_path(&d), Path::new("/h/.local/share/applications/arch-update.desktop"));
+        assert_eq!(
+            backup_path(&d),
+            Path::new("/h/.local/share/applications/arch-update.desktop.cachy-nichy-backup")
+        );
+    }
+
+    #[test]
+    fn ours_is_recognised_by_the_main_exec() {
+        assert!(is_our_desktop(&rewrite_desktop(SHIPPED)));
+        assert!(!is_our_desktop(SHIPPED));
+        assert!(!is_our_desktop("[Desktop Action a]\nExec=cachy-nichy\n[Desktop Entry]\nExec=x\n"));
+    }
+
+    #[test]
+    fn setup_backs_up_a_users_own_override() {
+        let d = tempfile::tempdir().unwrap();
+        let (home, shipped) = set_up(&d);
+        fs::create_dir_all(desktop_path(&home).parent().unwrap()).unwrap();
+        fs::write(desktop_path(&home), USERS_OWN).unwrap();
+        let calls = Calls::default();
+        setup_from(&home, &shipped, &|a| record(&calls, a)).unwrap();
+        assert_eq!(fs::read_to_string(backup_path(&home)).unwrap(), USERS_OWN);
+        assert!(is_our_desktop(&fs::read_to_string(desktop_path(&home)).unwrap()));
+    }
+
+    #[test]
+    fn unsetup_restores_the_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let (home, shipped) = set_up(&d);
+        fs::create_dir_all(desktop_path(&home).parent().unwrap()).unwrap();
+        fs::write(desktop_path(&home), USERS_OWN).unwrap();
+        let calls = Calls::default();
+        setup_from(&home, &shipped, &|a| record(&calls, a)).unwrap();
+        unsetup(&home, &|a| record(&calls, a)).unwrap();
+        assert_eq!(fs::read_to_string(desktop_path(&home)).unwrap(), USERS_OWN);
+        assert!(!backup_path(&home).exists());
+        assert!(!dropin_path(&home).exists());
+    }
+
+    #[test]
+    fn unsetup_keeps_a_desktop_file_that_is_not_ours() {
+        let d = tempfile::tempdir().unwrap();
+        let (home, shipped) = set_up(&d);
+        let calls = Calls::default();
+        setup_from(&home, &shipped, &|a| record(&calls, a)).unwrap();
+        // The user replaced our override afterwards, and an old backup exists too.
+        fs::write(desktop_path(&home), USERS_OWN).unwrap();
+        fs::write(backup_path(&home), "old").unwrap();
+        unsetup(&home, &|a| record(&calls, a)).unwrap();
+        assert_eq!(fs::read_to_string(desktop_path(&home)).unwrap(), USERS_OWN);
+        assert_eq!(fs::read_to_string(backup_path(&home)).unwrap(), "old");
+    }
+
+    #[test]
+    fn unsetup_keeps_an_edited_dropin() {
+        let d = tempfile::tempdir().unwrap();
+        let (home, shipped) = set_up(&d);
+        let calls = Calls::default();
+        setup_from(&home, &shipped, &|a| record(&calls, a)).unwrap();
+        let edited = format!("{DROPIN}Environment=X=1\n");
+        fs::write(dropin_path(&home), &edited).unwrap();
+        unsetup(&home, &|a| record(&calls, a)).unwrap();
+        assert_eq!(fs::read_to_string(dropin_path(&home)).unwrap(), edited);
+        assert!(!desktop_path(&home).exists());
     }
 }

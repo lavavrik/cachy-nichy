@@ -114,14 +114,14 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Mode::Check => return run_check(),
-        Mode::Setup => home().and_then(|h| {
-            setup::setup(&h, &setup::systemctl)?;
+        Mode::Setup => setup_dirs().and_then(|d| {
+            setup::setup(&d, &setup::systemctl)?;
             println!("cachy-update's tray now opens cachy-nichy, and its timer runs \"cachy-nichy --check\".");
             println!("Undo with: cachy-nichy --unsetup");
             Ok(())
         }),
-        Mode::Unsetup => home().and_then(|h| {
-            setup::unsetup(&h, &setup::systemctl)?;
+        Mode::Unsetup => setup_dirs().and_then(|d| {
+            setup::unsetup(&d, &setup::systemctl)?;
             println!("cachy-update is back to its own updater and check.");
             Ok(())
         }),
@@ -136,9 +136,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn home() -> Result<PathBuf> {
+fn setup_dirs() -> Result<setup::Dirs> {
     match std::env::var_os("HOME").map(PathBuf::from) {
-        Some(h) if h.is_absolute() => Ok(h),
+        Some(h) if h.is_absolute() => Ok(setup::Dirs::from_env(&h, &|k| std::env::var(k).ok())),
         _ => bail!("HOME is not set"),
     }
 }
@@ -196,6 +196,22 @@ fn save_holds(paths: &Paths, holds: &Holds) -> Option<String> {
         .map(|e| format!("Couldn't update the tray state: {e:#}"))
 }
 
+/// Arguments to `sudo` for the fallback: `pacman -Syu`, plus `--ignore a,b` for holds.
+fn fallback_args(held: &[String]) -> Vec<String> {
+    let mut v = vec!["pacman".to_string(), "-Syu".to_string()];
+    if !held.is_empty() {
+        v.push("--ignore".into());
+        v.push(held.join(","));
+    }
+    v
+}
+
+/// Whether a finished check's temp dir must be kept: the sync may have timed out, and
+/// its thread may then still be writing there.
+fn must_keep_check_dir(failed: bool, elapsed: Duration) -> bool {
+    failed && elapsed >= CHECK_TIMEOUT
+}
+
 /// The Done screen after the fallback `sudo pacman -Syu`.
 fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneState {
     match status {
@@ -244,8 +260,13 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         let previous: Arc<PanicHook> = Arc::new(panic::take_hook());
         let chained = previous.clone();
+        // Only a panic on this (the UI) thread ends the app; a panicking background
+        // task surfaces as a JoinError or a closed channel and the UI carries on.
+        let ui_thread = std::thread::current().id();
         panic::set_hook(Box::new(move |info| {
-            leave_tui();
+            if std::thread::current().id() == ui_thread {
+                leave_tui();
+            }
             chained(info);
         }));
         let guard = TerminalGuard { previous_hook: Some(previous) };
@@ -324,15 +345,20 @@ fn run_tui_blocking() -> Result<()> {
         bail!("cachy-nichy needs an interactive terminal");
     }
     let paths = Paths::from_env();
-    let holds = Holds::load(&paths)?;
+    // A broken holds.toml must not block updating: start without holds and say so. It
+    // is only overwritten if the user changes a hold.
+    let (holds, holds_error) = match Holds::load(&paths) {
+        Ok(h) => (h, None),
+        Err(e) => (Holds::default(), Some(format!("Couldn't read holds.toml: {e:#}"))),
+    };
     let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
-    let result = rt.block_on(run_tui(paths, holds));
+    let result = rt.block_on(run_tui(paths, holds, holds_error));
     // A check still syncing (spawn_blocking) must not keep the process alive.
     rt.shutdown_background();
     result
 }
 
-async fn run_tui(paths: Paths, holds: Holds) -> Result<()> {
+async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Result<()> {
     let theme = Theme::detect(ThemeChoice::Auto, &|k| std::env::var(k).ok());
     let guard = TerminalGuard::enter().context("cannot set up the terminal")?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
@@ -345,18 +371,23 @@ async fn run_tui(paths: Paths, holds: Holds) -> Result<()> {
         client: None,
         check: None,
         news: None,
-        check_dirs: Vec::new(),
+        check_dir: None,
         ignored: Vec::new(),
         dirty: true,
         quit: false,
     };
+    if let Some(msg) = holds_error {
+        tui.app.show_toast(msg, std::time::Instant::now());
+    }
     tui.start_check();
     tui.news = Some(tokio::spawn(news::fetch()));
     let result = tui.run().await;
+    if tui.check.is_some() {
+        // Quitting mid-check: the sync thread may still be writing there.
+        tui.keep_check_dir();
+    }
     drop(tui.terminal);
     drop(guard);
-    // Kept until here: a timed-out sync thread may still be writing to them.
-    drop(tui.check_dirs);
     result
 }
 
@@ -368,8 +399,9 @@ struct Tui {
     client: Option<HelperClient>,
     check: Option<JoinHandle<Result<Vec<Update>>>>,
     news: Option<JoinHandle<Result<Vec<NewsItem>>>>,
-    /// One per check; kept for the app's lifetime (see `nichy_alpm::sync_temp`).
-    check_dirs: Vec<tempfile::TempDir>,
+    /// The running check's temp dir and start time. Removed when the check ends, unless
+    /// the sync may have timed out (see `nichy_alpm::sync_temp`): then it is left behind.
+    check_dir: Option<(tempfile::TempDir, Instant)>,
     /// Held packages passed as `ignore` to the running upgrade.
     ignored: Vec<String>,
     dirty: bool,
@@ -425,6 +457,13 @@ impl Tui {
                 },
                 r = join(&mut self.check), if self.check.is_some() => {
                     self.check = None;
+                    let failed = !matches!(r, Ok(Ok(_)));
+                    match self.check_dir.as_ref() {
+                        Some((_, started)) if must_keep_check_dir(failed, started.elapsed()) => {
+                            self.keep_check_dir()
+                        }
+                        _ => self.check_dir = None,
+                    }
                     match r {
                         Ok(Ok(ups)) => self.app.set_updates(ups),
                         Ok(Err(e)) => self.app.screen = Screen::CheckFailed(format!("{e:#}")),
@@ -475,16 +514,26 @@ impl Tui {
         self.app.screen = Screen::Checking;
         self.app.popup = None;
         let held = self.app.holds.held.clone();
+        if self.check.take().is_some() {
+            self.keep_check_dir();
+        }
         self.check = Some(match tempfile::Builder::new().prefix("cachy-nichy-").tempdir() {
             Ok(dir) => {
                 let path = dir.path().to_path_buf();
-                self.check_dirs.push(dir);
+                self.check_dir = Some((dir, Instant::now()));
                 tokio::task::spawn_blocking(move || check_updates(&path, &held))
             }
             Err(e) => tokio::spawn(async move {
                 Err(anyhow::Error::new(e).context("creating a temporary directory"))
             }),
         });
+    }
+
+    /// Leaves the current check's temp dir on disk (a sync thread may still use it).
+    fn keep_check_dir(&mut self) {
+        if let Some((dir, _)) = self.check_dir.take() {
+            let _ = dir.keep();
+        }
     }
 
     /// Hands the terminal to a child process: input paused, TUI mode left.
@@ -592,10 +641,13 @@ impl Tui {
     }
 
     async fn run_fallback(&mut self) -> Result<Effect> {
+        let held: Vec<String> =
+            self.app.updates.iter().filter(|u| u.held).map(|u| u.name.clone()).collect();
+        let args = fallback_args(&held);
         self.suspend();
-        println!("Running \"sudo pacman -Syu\"…\n");
+        println!("Running \"sudo {}\"…\n", args.join(" "));
         let status = tokio::process::Command::new("sudo")
-            .args(["pacman", "-Syu"])
+            .args(&args)
             .kill_on_drop(false)
             .status()
             .await;
@@ -611,8 +663,8 @@ impl Tui {
         let ok = done.ok;
         self.app.screen = Screen::Done(done);
         self.app.popup = None;
-        // Plain pacman ignores holds: nothing held is left pending.
-        self.ignored.clear();
+        // Held packages were passed to --ignore: they stay pending.
+        self.ignored = held;
         Ok(if ok { Effect::RecordSuccess } else { Effect::None })
     }
 }
@@ -726,6 +778,22 @@ mod tests {
         assert!(failed.error.unwrap().contains("exit status: 1"));
         let missing = fallback_done(&Err(io::Error::from(io::ErrorKind::NotFound)), false);
         assert!(!missing.ok && missing.error.unwrap().starts_with("Couldn't run"));
+    }
+
+    #[test]
+    fn fallback_args_pass_holds_to_ignore() {
+        assert_eq!(fallback_args(&[]), s(&["pacman", "-Syu"]));
+        assert_eq!(
+            fallback_args(&s(&["mesa", "linux"])),
+            s(&["pacman", "-Syu", "--ignore", "mesa,linux"])
+        );
+    }
+
+    #[test]
+    fn only_a_possibly_timed_out_check_keeps_its_dir() {
+        assert!(!must_keep_check_dir(false, CHECK_TIMEOUT * 2));
+        assert!(!must_keep_check_dir(true, Duration::from_secs(1)));
+        assert!(must_keep_check_dir(true, CHECK_TIMEOUT));
     }
 
     #[test]
