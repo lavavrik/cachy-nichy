@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use nichy_post::{
     DM_UNITS, account_db_refusal, is_account_db, is_network_unit, parse_checkservices,
-    replace_risk, symlink_refusal,
+    placed_without_backup, replace_risk, symlink_refusal,
 };
 use nichy_proto::{Event, LogLevel, PacnewAction};
 
@@ -421,12 +421,15 @@ fn move_into_place(path: &str, original: &str) -> Result<(), String> {
 /// or only backs up the original (before a merge). `path` must be a `.pacnew` file that
 /// `pacdiff -o` lists right now. Replace backs the original up first and is refused for
 /// account databases, symlinks and replacements that would break the system.
+///
+/// `Ok(Some(line))` is a note for the log (Info): Replace found no original, so the
+/// `.pacnew` was moved into place without a backup (see [`placed_without_backup`]).
 pub fn pacnew(
     sys: &dyn Sys,
     backups: &Backups,
     path: &str,
     action: PacnewAction,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     pacnew_in(sys, backups, "/etc/", path, action)
 }
 
@@ -439,7 +442,7 @@ fn pacnew_in(
     prefix: &str,
     path: &str,
     action: PacnewAction,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let refuse = || format!("Refusing: {path} isn't a pending .pacnew file");
     let Some(original) = path.strip_suffix(".pacnew") else {
         return Err(refuse());
@@ -495,7 +498,8 @@ fn pacnew_in(
                 Ok(_) => {}
                 // No original: nothing to lose, so no risk check and no backup.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return move_into_place(path, original);
+                    move_into_place(path, original)?;
+                    return Ok(Some(placed_without_backup(path, original)));
                 }
                 Err(e) => return Err(format!("Couldn't read {original}: {e}")),
             }
@@ -519,11 +523,11 @@ fn pacnew_in(
             // 6. Rename.
             std::fs::rename(path, original)
                 .map_err(|e| format!("Couldn't replace {original} with {path}: {e}"))?;
-            sync_parent(original)
+            sync_parent(original).map(|()| None)
         }
-        PacnewAction::Remove => {
-            std::fs::remove_file(path).map_err(|e| format!("Couldn't remove {path}: {e}"))
-        }
+        PacnewAction::Remove => std::fs::remove_file(path)
+            .map(|()| None)
+            .map_err(|e| format!("Couldn't remove {path}: {e}")),
         PacnewAction::Backup => {
             // The first step of a merge: merging through a symlink would edit whatever
             // it points to, so it is refused like Replace.
@@ -532,7 +536,7 @@ fn pacnew_in(
             }
             backups
                 .save(Path::new(original))
-                .map(|_| ())
+                .map(|_| None)
                 .map_err(|e| format!("Couldn't back up {original}: {e}"))
         }
     }
@@ -957,12 +961,12 @@ mod tests {
         let p = new.to_str().unwrap();
         let sys = FakeSys::default().reply("pacdiff -o", 0, &format!("/etc/other.pacnew\n{p}\n"));
 
-        assert_eq!(pacnew(&sys, &bk, p, PacnewAction::Replace), Ok(()));
+        assert_eq!(pacnew(&sys, &bk, p, PacnewAction::Replace), Ok(None));
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "new");
         assert!(!new.exists());
 
         std::fs::write(&new, "newer").unwrap();
-        assert_eq!(pacnew(&sys, &bk, p, PacnewAction::Remove), Ok(()));
+        assert_eq!(pacnew(&sys, &bk, p, PacnewAction::Remove), Ok(None));
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "new");
         assert!(!new.exists());
         assert_eq!(sys.calls(), vec!["pacdiff -o", "pacdiff -o"]);
@@ -1086,7 +1090,7 @@ mod tests {
         let sys = listing(&new);
         assert_eq!(
             pacnew(&sys, &bk, new.to_str().unwrap(), PacnewAction::Replace),
-            Ok(())
+            Ok(None)
         );
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "new");
         assert!(!new.exists());
@@ -1169,7 +1173,7 @@ mod tests {
                 new.to_str().unwrap(),
                 PacnewAction::Remove
             ),
-            Ok(())
+            Ok(None)
         );
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), cur);
     }
@@ -1217,7 +1221,7 @@ mod tests {
                 new.to_str().unwrap(),
                 PacnewAction::Backup
             ),
-            Ok(())
+            Ok(None)
         );
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "new");
@@ -1475,7 +1479,11 @@ mod tests {
                 new.to_str().unwrap(),
                 PacnewAction::Replace
             ),
-            Ok(())
+            Ok(Some(format!(
+                "Put {} in place as {} (there was no file to back up).",
+                new.display(),
+                orig.display()
+            )))
         );
         assert_eq!(std::fs::read_to_string(&orig).unwrap(), "[options]\n");
         assert!(!new.exists());

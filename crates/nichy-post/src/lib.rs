@@ -55,6 +55,13 @@ pub fn symlink_refusal(original: &str) -> String {
     )
 }
 
+/// The helper's Info log line when Replace found no original: the `.pacnew` was moved
+/// into place and nothing was backed up, so there is nothing to undo. The TUI matches it
+/// exactly to leave the file unmarked.
+pub fn placed_without_backup(pacnew: &str, original: &str) -> String {
+    format!("Put {pacnew} in place as {original} (there was no file to back up).")
+}
+
 pub fn is_sensitive_config(original: &str) -> bool {
     const SENSITIVE: &[&str] = &[
         "/etc/resolv.conf",

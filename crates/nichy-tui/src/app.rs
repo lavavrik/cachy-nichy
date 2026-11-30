@@ -14,7 +14,7 @@ use nichy_core::holds::Holds;
 use nichy_core::news::{self, NewsItem};
 use nichy_core::post::{
     ArchUpdateConf, FlatpakUpdate, ForeignUpdate, PostFacts, account_db_refusal, is_account_db,
-    is_sensitive_config, symlink_refusal,
+    is_sensitive_config, placed_without_backup, symlink_refusal,
 };
 use nichy_core::runner::StageLine;
 use nichy_proto::{Answer, Event, PacnewAction, Planned, Question, Request, Stage};
@@ -202,6 +202,9 @@ pub struct App {
     post_op_target: Option<PostTarget>,
     /// The `.pacnew` to merge once the running backup op finishes ok.
     merge_after_backup: Option<String>,
+    /// The running Replace found no original: the helper said so with its
+    /// [`placed_without_backup`] Info line. Nothing was backed up, so nothing is undoable.
+    post_op_placed: bool,
     /// What is at a `.pacnew`'s original path, checked before `m` and `r` send anything
     /// (tests swap it out). The helper checks again; this only explains a refusal early.
     pub original_probe: fn(&str) -> OriginalKind,
@@ -319,6 +322,7 @@ impl App {
             post_op_done: String::new(),
             post_op_target: None,
             merge_after_backup: None,
+            post_op_placed: false,
             original_probe: probe_original,
         }
     }
@@ -776,6 +780,7 @@ impl App {
             return self.busy_toast();
         }
         self.post_op_done = done;
+        self.post_op_placed = false;
         self.post_op_target = match &req {
             Request::Pacnew { path, action } => Some(PostTarget::Pacnew(
                 path.strip_suffix(".pacnew").unwrap_or(path).to_string(),
@@ -1468,7 +1473,15 @@ impl App {
                     Effect::None
                 };
             }
-            Event::Log { line, .. } => {
+            Event::Log { level, line } => {
+                if level == nichy_proto::LogLevel::Info
+                    && self.post_op.is_some()
+                    && let Some(PostTarget::Pacnew(orig, PacnewAction::Replace)) =
+                        &self.post_op_target
+                    && line == placed_without_backup(&format!("{orig}.pacnew"), orig)
+                {
+                    self.post_op_placed = true;
+                }
                 if let Screen::Running(rs) = &mut self.screen {
                     rs.apply(&e);
                     // The helper refused a Cancel sent before its Install stage reached us.
@@ -1625,8 +1638,17 @@ impl App {
         let done = std::mem::take(&mut self.post_op_done);
         let target = self.post_op_target.take();
         let merge = self.merge_after_backup.take();
+        let placed = std::mem::take(&mut self.post_op_placed);
         let mut toast = None;
         match &target {
+            // No original: the .pacnew was moved into place without a backup, so the
+            // file isn't marked changed and no undo is offered.
+            Some(PostTarget::Pacnew(orig, PacnewAction::Replace)) if ok && placed => {
+                toast = Some(format!(
+                    "Put {} in place.",
+                    crate::format::display_safe(orig)
+                ));
+            }
             Some(PostTarget::Pacnew(orig, action)) => {
                 // Replace swapped the file even when a later step failed ("Replaced ...").
                 let changed = match action {
@@ -2758,6 +2780,32 @@ mod tests {
             error: None,
             upgraded: vec![],
         });
+    }
+
+    #[test]
+    fn replace_without_an_original_offers_no_undo() {
+        let mut a = pacnew_app(&["/etc/a.pacnew"]);
+        a.handle_key(ch('r'));
+        a.handle_key(key(KeyCode::Enter));
+        a.on_event(Event::Log {
+            level: nichy_proto::LogLevel::Info,
+            line: "Put /etc/a.pacnew in place as /etc/a (there was no file to back up).".into(),
+        });
+        finish_ok(&mut a);
+        assert!(!post(&a).changed_this_session.contains("/etc/a"));
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("Put /etc/a in place.")
+        );
+        // The note is spent: the next Replace is marked as usual.
+        let mut f = facts();
+        f.pacnew = Ok(vec!["/etc/b.pacnew".into()]);
+        a.set_post_facts(f);
+        a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
+        a.handle_key(ch('r'));
+        a.handle_key(key(KeyCode::Enter));
+        finish_ok(&mut a);
+        assert!(post(&a).changed_this_session.contains("/etc/b"));
     }
 
     #[test]

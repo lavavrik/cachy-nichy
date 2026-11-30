@@ -451,7 +451,12 @@ fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Resu
             for w in backups.take_warnings() {
                 out.log(LogLevel::Warning, w);
             }
-            res
+            // A note (no original, so no backup) goes out as Info before Finished ok.
+            res.map(|note| {
+                if let Some(line) = note {
+                    out.log(LogLevel::Info, line);
+                }
+            })
         }
         Request::RestoreConfig { original } => {
             ops::restore(std::path::Path::new(ops::BACKUP_ROOT), &original)
