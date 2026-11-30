@@ -85,12 +85,11 @@ fn entry_line(r: &ReviewState, e: &ReviewEntry) -> (Vec<String>, Token) {
                 .iter()
                 .any(|d| d.info.name == *n && d.decision == Some(false))
         });
-    let mut note = None;
     if unneeded {
-        note = Some("  (approved, but nothing that needs it is being built)".to_string());
+        s.push_str(" (approved, but nothing that needs it is being built)");
         tok = Token::Dim;
     }
-    (std::iter::once(s).chain(note).collect(), tok)
+    (vec![s], tok)
 }
 
 fn draw_list(f: &mut Frame, app: &App, r: &ReviewState, area: Rect) {
@@ -201,7 +200,9 @@ fn draw_file(f: &mut Frame, app: &App, r: &ReviewState, area: Rect) {
             .into_iter()
             .map(|l| Line::from(Span::styled(l, t.style(Token::Warn))))
             .collect();
-        let h = (rows.len() as u16).min(left.saturating_sub(2));
+        let h = u16::try_from(rows.len())
+            .unwrap_or(u16::MAX)
+            .min(left.saturating_sub(2));
         f.render_widget(Paragraph::new(rows), Rect::new(area.x, y, area.width, h));
         y += h;
         left -= h;

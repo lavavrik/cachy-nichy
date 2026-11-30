@@ -138,46 +138,42 @@ fn foreign_pane(
 ) {
     let t = &app.theme;
     let (done, total) = (p.done.len(), p.total);
-    let status = match (p.ok, &p.current) {
-        (Some(true), _) => "✓".to_string(),
-        (Some(false), _) => format!(
-            "✗ {}",
-            if name == "AUR" {
-                "AUR build failed"
-            } else {
-                "flatpak update failed"
-            }
-        ),
-        (None, Some(c)) => {
-            let verb = if name == "AUR" {
-                "building"
-            } else {
-                "updating"
-            };
-            format!("{verb} {}", display_safe(c))
-        }
-        (None, None) if active => "starting".to_string(),
-        (None, None) => "waiting".to_string(),
-    };
     let tok = match p.ok {
         Some(true) => Token::Ok,
         Some(false) => Token::Err,
         None if active => Token::Accent,
         None => Token::Dim,
     };
-    let title = format!(" {name} ─ {done}/{total} ─ {status} ");
+    let title = if name == "AUR" {
+        let status = match (p.ok, &p.current) {
+            (Some(true), _) => "✓".to_string(),
+            (Some(false), _) => "✗ AUR build failed".to_string(),
+            (None, Some(c)) => format!("building {}", display_safe(c)),
+            (None, None) if active => "starting".to_string(),
+            (None, None) => "waiting".to_string(),
+        };
+        format!(" {name} ─ {done}/{total} ─ {status} ")
+    } else {
+        let mark = match p.ok {
+            Some(true) => " ✓",
+            Some(false) => " ✗",
+            None => "",
+        };
+        format!(" {name} ─ {done}/{total}{mark} ")
+    };
     let block = super::pane(t, &title, active).border_style(t.style(tok));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let text = match (&p.error, p.ok) {
         (Some(e), _) => display_safe(e).into_owned(),
         (None, Some(true)) => "done".to_string(),
-        (None, Some(false)) => "see the log below".to_string(),
-        (None, None) if active => p
-            .current
-            .as_deref()
-            .map_or("starting", |_| "working")
-            .to_string(),
+        (None, Some(false)) if name == "AUR" => "see the log below".to_string(),
+        (None, Some(false)) => "flatpak update failed".to_string(),
+        (None, None) if active => match &p.current {
+            Some(c) if name == "AUR" => format!("building {}", display_safe(c)),
+            Some(c) => format!("updating {}", display_safe(c)),
+            None => "starting".to_string(),
+        },
         (None, None) => "waiting".to_string(),
     };
     f.render_widget(

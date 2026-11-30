@@ -1084,10 +1084,12 @@ fn review_fetch_error_and_unneeded_approved_dep() {
         // drop_pkg(0) cascades only to dependents; libdep stays approved.
     }
     let t = text(&a, 120, 24);
+    // A dim suffix on the same line; it may wrap at the line end.
     assert!(
-        t.contains("(approved, but nothing that needs it is being built)"),
+        t.contains("libdep (new dependency of yay-thing) (approved,"),
         "{t}"
     );
+    assert!(t.contains("needs it is being built)"), "{t}");
     review_mut(&mut a).sel = 0;
     let t = text(&a, 120, 24);
     assert!(
@@ -1199,8 +1201,8 @@ fn running_shows_aur_and_flatpak_rows() {
         rs.flatpak.as_mut().unwrap().done.push("x".into());
     }
     let t = text(&a, 100, 30);
-    assert!(t.contains("✗"), "{t}");
-    assert!(t.contains("✓"), "{t}");
+    assert!(t.contains("✗ AUR build failed"), "{t}");
+    assert!(t.contains("Flatpak ─ 1/1 ✓"), "{t}");
 }
 
 #[test]
@@ -1295,4 +1297,57 @@ fn renders_small() {
     for (w, h) in [(20, 5), (1, 1), (60, 12), (100, 40)] {
         let _ = render(&a, w, h);
     }
+}
+
+#[test]
+fn done_screen_shows_aur_and_flatpak_failures() {
+    use nichy_tui::run_state::StageProg;
+    let mut a = post_app(full_facts(), vec![]);
+    let failed = |lines: &[&str]| StageProg {
+        total: 1,
+        ok: Some(false),
+        tail: lines.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    if let Screen::Done(d) = &mut a.screen {
+        d.aur = Some(failed(&["error: build\x1b[2J broke"]));
+        d.flatpak = Some(failed(&["error: no space left"]));
+    }
+    let t = text(&a, 100, 30);
+    assert!(t.contains("✗ AUR build failed"), "{t}");
+    assert!(t.contains("error: build [2J broke"), "{t}");
+    assert!(!t.contains('\x1b'), "{t:?}");
+    assert!(t.contains("✗ Flatpak update failed"), "{t}");
+    assert!(t.contains("error: no space left"), "{t}");
+    // The summary still shows.
+    assert!(t.contains(".pacnew"), "{t}");
+}
+
+#[test]
+fn review_keys_switch_files_and_scroll_clamps() {
+    use crossterm::event::KeyCode;
+    let mut a = review_app();
+    let body: String = (0..60).map(|i| format!("line{i}\n")).collect();
+    review_mut(&mut a).set_item(
+        "yay-thing",
+        Ok(review_item(
+            "yay-thing",
+            ReviewKind::Full,
+            &[("PKGBUILD", &body), ("second.install", "second file text")],
+        )),
+    );
+    let _ = text(&a, 100, 20);
+    for _ in 0..10 {
+        a.handle_key(key(KeyCode::PageDown));
+        let _ = text(&a, 100, 20);
+    }
+    let t = text(&a, 100, 20);
+    assert!(t.contains("line59"), "{t}");
+    assert!(!t.contains("line0\n") && !t.contains("line1 "), "{t}");
+    assert!(review_mut(&mut a).scroll <= review_mut(&mut a).max_scroll.get());
+    a.handle_key(key(KeyCode::Tab));
+    let t = text(&a, 100, 20);
+    assert!(t.contains("second file text"), "{t}");
+    assert!(!t.contains("line59"), "{t}");
+    assert_eq!(review_mut(&mut a).scroll, 0);
 }

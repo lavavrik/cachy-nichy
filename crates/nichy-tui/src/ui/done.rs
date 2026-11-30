@@ -33,6 +33,30 @@ pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
             )));
         }
     }
+    for (p, head) in [
+        (&d.aur, "✗ AUR build failed"),
+        (&d.flatpak, "✗ Flatpak update failed"),
+    ] {
+        let Some(p) = p.as_ref().filter(|p| p.ok == Some(false)) else {
+            continue;
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {head}"),
+            t.style(Token::Err),
+        )));
+        if let Some(e) = &p.error {
+            lines.push(Line::from(Span::styled(
+                format!(" {}", display_safe(e)),
+                t.style(Token::Err),
+            )));
+        }
+        let skip = p.tail.len().saturating_sub(20);
+        for l in p.tail.iter().skip(skip) {
+            for row in super::summary::wrap(&format!(" {}", display_safe(l)), w) {
+                lines.push(Line::from(Span::styled(row, t.style(Token::Dim))));
+            }
+        }
+    }
     let summary = d.post.facts.is_some() || !d.post.items.is_empty();
     if summary && !app.log_expanded {
         // The summary replaces the kernel hints and the log tail; `l` brings the log back.
