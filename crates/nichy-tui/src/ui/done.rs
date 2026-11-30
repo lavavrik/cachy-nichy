@@ -1,0 +1,52 @@
+//! The done screen: result, reboot hints and the log tail.
+
+use crate::app::App;
+use crate::format::{self, display_safe};
+use crate::run_state::DoneState;
+use crate::theme::Token;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+pub(super) fn draw(f: &mut Frame, app: &App, d: &DoneState, body: Rect) {
+    let t = &app.theme;
+    let w = body.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    let head = if d.ok {
+        Span::styled(format!(" ✓ System updated: {} packages", d.upgraded.len()), t.style(Token::Ok))
+    } else {
+        Span::styled(" ✗ Update failed", t.style(Token::Err))
+    };
+    lines.push(Line::from(head));
+    if let Some(e) = &d.error {
+        for l in e.lines() {
+            lines.push(Line::from(Span::styled(
+                format!(" {}", format::truncate(&display_safe(l), w)),
+                t.style(Token::Err),
+            )));
+        }
+    }
+    if d.kernel_updated {
+        lines.push(Line::raw(""));
+        for s in [
+            "A new kernel was installed. Reboot when convenient to start using it.",
+            "Network and Bluetooth will pick up their updates after the reboot.",
+        ] {
+            lines.push(Line::from(Span::styled(
+                format!(" {}", format::truncate(s, w)),
+                t.style(Token::Warn),
+            )));
+        }
+    }
+    lines.push(Line::raw(""));
+    let room = (body.height as usize).saturating_sub(lines.len());
+    let skip = d.log_tail.len().saturating_sub(room);
+    for l in d.log_tail.iter().skip(skip) {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", format::truncate(&display_safe(l), w)),
+            t.style(Token::Dim),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines), body);
+}

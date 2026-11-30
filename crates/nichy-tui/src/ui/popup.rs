@@ -1,0 +1,174 @@
+//! Centered popups.
+
+use crate::app::{App, CANT_STOP_MESSAGE, Popup, REMOVE_PKGS_WARNING};
+use crate::format::{self, display_safe};
+use crate::theme::Token;
+use nichy_proto::{Planned, Question};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
+
+pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
+    let t = &app.theme;
+    let dim = |s: String| Line::from(Span::styled(s, t.style(Token::Dim)));
+    let (title, lines): (String, Vec<Line>) = match p {
+        Popup::ConfirmUpdate => {
+            let held: Vec<&str> =
+                app.updates.iter().filter(|u| u.held).map(|u| u.name.as_str()).collect();
+            let mut l = vec![Line::from(format!("Update {} packages?", app.updates.len().saturating_sub(held.len())))];
+            if !held.is_empty() {
+                l.push(dim(format!("(held: {})", display_safe(&held.join(", ")))));
+            }
+            (" Update ".into(), l)
+        }
+        Popup::News { idx } => match app.news.get(*idx) {
+            Some(n) => {
+                let mut l = vec![dim(n.date.format("%Y-%m-%d").to_string()), Line::raw("")];
+                l.extend(n.body_text.lines().map(|s| Line::from(display_safe(s).into_owned())));
+                (format!(" {} ", display_safe(&n.title)), l)
+            }
+            None => (" News ".into(), vec![Line::raw("No news.")]),
+        },
+        Popup::HoldWarning { pkg, required_by } => (
+            " Hold ".into(),
+            vec![
+                Line::from(format!("{} is needed by: {}", display_safe(pkg), display_safe(&required_by.join(", ")))),
+                Line::from("Holding it back may break those packages. Hold anyway?"),
+            ],
+        ),
+        Popup::Question { q, sel, .. } => question(app, q, *sel),
+        Popup::Plan { install, remove, download_total } => plan(app, install, remove, *download_total),
+        Popup::CantStop => (" Can't stop ".into(), vec![Line::from(CANT_STOP_MESSAGE)]),
+        Popup::Fallback { reason } => (
+            " Fallback ".into(),
+            vec![
+                Line::from(display_safe(reason).into_owned()),
+                Line::from("Run cachy-update instead?"),
+            ],
+        ),
+        Popup::Help => (" Keys ".into(), help(app)),
+    };
+    let max_w = area.width.saturating_sub(4).max(1);
+    let want = lines.iter().map(|l| l.width()).max().unwrap_or(0).max(title.width()) as u16 + 4;
+    let w = want.max(30).min(max_w).min(area.width);
+    let inner_w = w.saturating_sub(2).max(1) as usize;
+    let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(inner_w)).sum();
+    let h = ((rows as u16).saturating_add(2)).min(area.height).max(3.min(area.height));
+    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    f.render_widget(Clear, r);
+    let block = super::pane(t, &title, true);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn options<'a>(app: &App, opts: &[String], sel: usize) -> Vec<Line<'a>> {
+    opts.iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let mark = if i == sel { "(•)" } else { "( )" };
+            let st = if i == sel { app.theme.style(Token::Selected) } else { app.theme.style(Token::Text) };
+            Line::from(Span::styled(format!(" {mark} {}", display_safe(o)), st))
+        })
+        .collect()
+}
+
+fn question<'a>(app: &App, q: &Question, sel: usize) -> (String, Vec<Line<'a>>) {
+    let yn = || vec!["Yes".to_string(), "No".to_string()];
+    let (title, mut head, opts): (&str, Vec<String>, Vec<String>) = match q {
+        Question::InstallIgnorepkg { pkg } => (
+            " Ignored package ",
+            vec![format!("{pkg} is on pacman's IgnorePkg list. Install it anyway?")],
+            yn(),
+        ),
+        Question::Replace { old, new, repo } => (
+            " Replace package ",
+            vec![format!("Replace {old} with {repo}/{new}?")],
+            yn(),
+        ),
+        Question::Conflict { pkg1, pkg2, reason } => (
+            " Conflict ",
+            vec![format!("{pkg1} and {pkg2} are in conflict ({reason}). Remove {pkg2}?")],
+            yn(),
+        ),
+        Question::Corrupted { file, reason } => (
+            " Corrupted file ",
+            vec![format!("{file} is corrupted ({reason}). Delete it and retry?")],
+            yn(),
+        ),
+        Question::ImportKey { fingerprint, uid } => (
+            " Import key ",
+            vec![format!("Import PGP key {fingerprint}, \"{uid}\"?")],
+            yn(),
+        ),
+        Question::SelectProvider { dep, providers } => (
+            " Choose provider ",
+            vec![format!("Several packages provide {dep}. Choose one:")],
+            providers.iter().enumerate().map(|(i, p)| format!("{}. {p}", i + 1)).collect(),
+        ),
+        Question::RemovePkgs { pkgs } => (
+            " Skip packages ",
+            vec![
+                format!("These packages can't be updated: {}", pkgs.join(", ")),
+                REMOVE_PKGS_WARNING.to_string(),
+                "Skip them anyway?".to_string(),
+            ],
+            yn(),
+        ),
+    };
+    let mut lines: Vec<Line> = head
+        .drain(..)
+        .map(|s| Line::from(display_safe(&s).into_owned()))
+        .collect();
+    lines.push(Line::raw(""));
+    lines.extend(options(app, &opts, sel));
+    (title.to_string(), lines)
+}
+
+fn plan<'a>(app: &App, install: &[Planned], remove: &[String], total: u64) -> (String, Vec<Line<'a>>) {
+    let t = &app.theme;
+    let mut l = vec![
+        Line::from(format!(
+            "Install/upgrade {} · remove {} · download {}",
+            install.len(),
+            remove.len(),
+            format::bytes(total)
+        )),
+        Line::raw(""),
+    ];
+    for p in install {
+        let s = match &p.old {
+            Some(o) => format!("{} {} → {}", p.name, o, p.new),
+            None => format!("{} {}", p.name, p.new),
+        };
+        l.push(Line::from(display_safe(&s).into_owned()));
+    }
+    if !remove.is_empty() {
+        l.push(Line::raw(""));
+        l.push(Line::from(Span::styled("Remove:", t.style(Token::Warn))));
+        for r in remove {
+            l.push(Line::from(display_safe(r).into_owned()));
+        }
+    }
+    (" Transaction ".into(), l)
+}
+
+fn help<'a>(app: &App) -> Vec<Line<'a>> {
+    let t = &app.theme;
+    [
+        ("↑↓ j k", "move"),
+        ("PgUp PgDn g G", "jump"),
+        ("u", "update the system"),
+        ("h", "hold or release the selected package"),
+        ("/", "filter by name"),
+        ("n", "read Arch news"),
+        ("o", "open upstream page"),
+        ("r", "check again"),
+        ("q", "quit"),
+    ]
+    .into_iter()
+    .map(|(k, d)| Line::from(vec![Span::styled(format!("{k:<14}"), t.style(Token::Key)), Span::raw(d)]))
+    .collect()
+}

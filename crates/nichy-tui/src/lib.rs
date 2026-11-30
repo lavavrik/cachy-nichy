@@ -6,4 +6,5 @@ pub mod progress;
 pub mod run_state;
 pub mod split;
 pub mod theme;
+pub mod ui;
 pub mod widgets;

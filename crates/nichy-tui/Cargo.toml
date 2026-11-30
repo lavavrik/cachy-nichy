@@ -12,6 +12,7 @@ serde.workspace = true
 chrono.workspace = true
 unicode-width.workspace = true
 unicode-segmentation.workspace = true
+humantime.workspace = true
 nichy-proto = { path = "../nichy-proto" }
 nichy-alpm = { path = "../nichy-alpm" }
 nichy-core = { path = "../nichy-core" }
