@@ -10,6 +10,7 @@ mod txn;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -137,7 +138,8 @@ fn reader(out: Arc<Out>, shared: Arc<Shared>, tx: Sender<Msg>) {
                 LogLevel::Warning,
                 format!("Ignoring malformed request: {e}"),
             ),
-            Ok(r @ (Request::Cancel | Request::Abort)) => cancel(&out, &shared, &tx, r),
+            Ok(Request::Cancel) => stop(&out, &shared, &tx, Stop::Request(StopRequest::Cancel)),
+            Ok(Request::Abort) => stop(&out, &shared, &tx, Stop::Request(StopRequest::Abort)),
             Ok(r) => {
                 if tx.send(Msg::Req(r)).is_err() {
                     return;
@@ -148,27 +150,118 @@ fn reader(out: Arc<Out>, shared: Arc<Shared>, tx: Sender<Msg>) {
     let _ = tx.send(Msg::Closed);
 }
 
-/// Cancel/Abort. Where the main thread is blocked inside libalpm (sync db or package
-/// downloads) it cannot be told to stop: libalpm's alpm_trans_interrupt only works once
-/// packages are being installed (STATE_COMMITTING), which is exactly when stopping is unsafe.
-/// So, like pacman's Ctrl-C handler, we drop the db lock and exit. Nothing has been
+/// What asked us to stop.
+#[derive(Clone, Copy)]
+enum Stop {
+    /// Cancel or Abort from the TUI.
+    Request(StopRequest),
+    /// SIGHUP/SIGINT/SIGTERM/SIGQUIT (sudo forwards these to us).
+    Signal(i32),
+}
+
+/// `Request` is not `Copy`; the two variants that can stop us.
+#[derive(Clone, Copy)]
+enum StopRequest {
+    Cancel,
+    Abort,
+}
+
+/// Cancel/Abort/stop signal. Where the main thread is blocked inside libalpm (sync db or
+/// package downloads) it cannot be told to stop: libalpm's alpm_trans_interrupt only works
+/// once packages are being installed (STATE_COMMITTING), which is exactly when stopping is
+/// unsafe. So, like pacman's Ctrl-C handler, we drop the db lock and exit. Nothing has been
 /// installed at that point; partial downloads stay in the cache as `.part` files.
-fn cancel(out: &Out, shared: &Shared, tx: &Sender<Msg>, r: Request) {
+fn stop(out: &Out, shared: &Shared, tx: &Sender<Msg>, why: Stop) {
     let g = lock(&shared.gate);
     match g.phase {
         Phase::Syncing | Phase::Downloading => {
             out.finish(false, Some(CANCELLED.into()), vec![]);
             if !g.handle.is_null() {
                 // Only removes the lock file if this handle holds it (lockfd >= 0).
+                //
+                // Race (Syncing only): alpm_db_update takes the lock on the main thread
+                // while we read lockfd here without synchronisation. If we land between
+                // libalpm creating db.lck (open O_CREAT|O_EXCL) and storing the fd, we see
+                // -1 and leave a stale db.lck behind; the next run then reports "Another
+                // package manager is running" and the user removes it, exactly as after a
+                // pacman crash. The window is a few instructions wide, nothing is
+                // installed, and libalpm offers no way to ask whether the lock is held
+                // other than lockfd, so we accept it. In Downloading the lock was taken by
+                // trans_init long before, so there is no race.
                 unsafe { alpm_sys::alpm_unlock(g.handle) };
             }
             // Keep holding the gate: the main thread must not reach the install phase.
             unsafe { libc::_exit(1) }
         }
-        Phase::Committing => out.log(LogLevel::Warning, CANT_STOP),
+        Phase::Committing => match why {
+            Stop::Request(_) => out.log(LogLevel::Warning, CANT_STOP),
+            Stop::Signal(sig) => out.log(
+                LogLevel::Warning,
+                format!("Ignoring signal {sig}: packages are being installed."),
+            ),
+        },
         Phase::Done => {}
         Phase::Idle | Phase::Preparing => {
+            let r = match why {
+                Stop::Request(StopRequest::Abort) => Request::Abort,
+                _ => Request::Cancel,
+            };
             let _ = tx.send(Msg::Req(r));
+        }
+    }
+}
+
+/// Write end of the self-pipe the signal handler writes to (-1 until set up).
+static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+/// Async-signal-safe: one write(2) of the signal number, errno preserved.
+extern "C" fn on_signal(sig: libc::c_int) {
+    let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        unsafe {
+            let saved = *libc::__errno_location();
+            let b = sig as u8;
+            let _ = libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+            *libc::__errno_location() = saved;
+        }
+    }
+}
+
+/// sudo forwards SIGHUP/SIGINT/SIGTERM/SIGQUIT; the default action would kill us in the
+/// middle of trans_commit (half-upgraded system, stale db.lck). Catch them with a handler
+/// (not SIG_IGN: ignored signals survive exec into hooks and scriptlets, handlers are reset)
+/// and let a thread treat them like Cancel: stop during sync/downloads, ignore while
+/// installing.
+fn install_signal_handlers(out: Arc<Out>, shared: Arc<Shared>, tx: Sender<Msg>) {
+    let mut fds = [0 as libc::c_int; 2];
+    // Without the pipe the handler does nothing, but we still never die from these.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+        unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK) };
+        SIGNAL_PIPE.store(fds[1], Ordering::Relaxed);
+        let rd = fds[0];
+        std::thread::spawn(move || {
+            loop {
+                let mut b = 0u8;
+                let n = unsafe { libc::read(rd, &mut b as *mut u8 as *mut libc::c_void, 1) };
+                if n == 1 {
+                    stop(&out, &shared, &tx, Stop::Signal(b as i32));
+                } else if n < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                } else {
+                    return;
+                }
+            }
+        });
+    }
+    for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGQUIT] {
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
         }
     }
 }
@@ -254,12 +347,13 @@ fn main() {
             handle: std::ptr::null_mut(),
         }),
     });
+    let (tx, rx) = mpsc::channel();
+    install_signal_handlers(out.clone(), shared.clone(), tx.clone());
     out.send(&Event::Hello {
         proto: PROTO_VERSION,
         helper_version: env!("CARGO_PKG_VERSION").into(),
         libalpm: alpm::version().to_string(),
     });
-    let (tx, rx) = mpsc::channel();
     {
         let (out, shared) = (out.clone(), shared.clone());
         std::thread::spawn(move || reader(out, shared, tx));

@@ -13,7 +13,10 @@ use nichy_proto::{Answer, Event, Op, Planned, Question, Request, Stage, read_lin
 enum Act {
     Nothing,
     Send(Request),
+    SendAll(Vec<Request>),
     CloseStdin,
+    /// Sends these signals to the helper process, in order.
+    Signal(Vec<i32>),
 }
 
 /// Runs the helper, feeding it the script's replies, and returns every event it wrote.
@@ -55,7 +58,19 @@ fn drive_with(
                             write_line(w, &r).unwrap();
                         }
                     }
+                    Act::SendAll(rs) => {
+                        if let Some(w) = stdin.as_mut() {
+                            for r in rs {
+                                write_line(w, &r).unwrap();
+                            }
+                        }
+                    }
                     Act::CloseStdin => stdin = None,
+                    Act::Signal(sigs) => {
+                        for sig in sigs {
+                            unsafe { libc::kill(child.id() as i32, sig) };
+                        }
+                    }
                 }
                 evs.push(e);
             }
@@ -537,4 +552,166 @@ fn file_conflicts_are_explained() {
         "x"
     );
     assert!(!s.dbpath.join("db.lck").exists());
+}
+
+/// A package whose extraction takes long enough that events sent while it is being
+/// installed still find the helper inside trans_commit.
+fn slow_foo() -> FakePkg {
+    // Not all one byte, so zstd cannot shrink it to nothing and extraction does real work.
+    let big: Vec<u8> = (0..48u32 * 1024 * 1024)
+        .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+        .collect();
+    let big: &'static [u8] = Box::leak(big.into_boxed_slice());
+    FakePkg::new("foo", "2.0-1").file("usr/share/foo/big", big)
+}
+
+fn first_upgrade_progress(e: &Event) -> bool {
+    matches!(e, Event::Progress { op: Op::Upgrade, percent, .. } if *percent < 100)
+}
+
+#[test]
+fn signals_during_install_are_ignored() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("foo", "1.0-1"));
+    s.publish("core", &[slow_foo()]);
+    let mut sent = false;
+    let (evs, status) = drive_with(&s.conf, |e| match e {
+        Event::Hello { .. } => Act::Send(Request::SysUpgrade { ignore: vec![] }),
+        Event::Plan { .. } => Act::Send(Request::Proceed),
+        e if first_upgrade_progress(e) && !sent => {
+            sent = true;
+            Act::Signal(vec![
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+            ])
+        }
+        _ => Act::Nothing,
+    });
+    assert!(sent, "{evs:#?}");
+    let (ok, error, _) = finished(&evs);
+    assert!(ok, "{error:?}");
+    assert!(status.success());
+    // All four arrived while installing (not after the run) and were each refused.
+    let refused = evs
+        .iter()
+        .filter(|e| matches!(e, Event::Log { line, .. } if line.starts_with("Ignoring signal")))
+        .count();
+    assert_eq!(refused, 4, "{evs:#?}");
+    assert!(s.dbpath.join("local/foo-2.0-1").exists());
+    assert!(s.root.join("usr/share/foo/big").exists());
+    assert!(!s.dbpath.join("db.lck").exists());
+}
+
+#[test]
+fn cancel_during_install_is_refused() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("foo", "1.0-1"));
+    s.publish("core", &[slow_foo()]);
+    let mut sent = false;
+    let evs = drive(&s.conf, |e| match e {
+        Event::Hello { .. } => Some(Request::SysUpgrade { ignore: vec![] }),
+        Event::Plan { .. } => Some(Request::Proceed),
+        Event::Stage {
+            stage: Stage::Install,
+        } => {
+            sent = true;
+            Some(Request::Cancel)
+        }
+        _ => None,
+    });
+    assert!(sent);
+    let (ok, error, _) = finished(&evs);
+    assert!(ok, "{error:?}");
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::Log { line, .. } if line.starts_with("Can't stop now"))),
+        "{evs:#?}"
+    );
+    assert!(s.dbpath.join("local/foo-2.0-1").exists());
+    assert!(!s.dbpath.join("db.lck").exists());
+}
+
+#[test]
+fn sigterm_during_download_cancels() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("foo", "1.0-1"));
+    let big: &'static [u8] = Box::leak(vec![7u8; 256 * 1024].into_boxed_slice());
+    s.add_server("core", &stalling_server(s.repo_dir.clone()));
+    s.publish(
+        "core",
+        &[FakePkg::new("foo", "2.0-1").file("usr/share/foo/big", big)],
+    );
+    let mut sent = false;
+    let (evs, status) = drive_with(&s.conf, |e| match e {
+        Event::Hello { .. } => Act::Send(Request::SysUpgrade { ignore: vec![] }),
+        Event::Plan { .. } => Act::Send(Request::Proceed),
+        Event::Download { done, .. } if *done > 0 && !sent => {
+            sent = true;
+            Act::Signal(vec![libc::SIGTERM])
+        }
+        _ => Act::Nothing,
+    });
+    assert!(sent, "{evs:#?}");
+    assert_eq!(finished(&evs), (false, Some("Cancelled".into()), vec![]));
+    assert!(!status.success());
+    assert!(s.dbpath.join("local/foo-1.0-1").exists());
+    assert!(!s.dbpath.join("local/foo-2.0-1").exists());
+    assert!(!s.dbpath.join("db.lck").exists(), "lock left behind");
+}
+
+#[test]
+fn question_round_trip_applies_matching_answer_only() {
+    // During a sysupgrade libalpm resolves deps without prompting for IgnorePkg, so the
+    // question the fixtures can trigger is RemovePkgs ("skip app, its deps can't be
+    // resolved?"). A wrong-id No must be ignored; the matching Yes (skip) applied, which
+    // turns the failure into an empty, successful run.
+    let s = FakeSystem::new();
+    let text = std::fs::read_to_string(&s.conf).unwrap();
+    std::fs::write(
+        &s.conf,
+        text.replacen("[options]\n", "[options]\nIgnorePkg = libbar\n", 1),
+    )
+    .unwrap();
+    s.install_local(&FakePkg::new("libbar", "1.0-1").as_dep());
+    s.install_local(&FakePkg::new("app", "1.0-1").dep("libbar"));
+    s.publish(
+        "core",
+        &[
+            FakePkg::new("libbar", "2.0-1"),
+            FakePkg::new("app", "2.0-1").dep("libbar>=2.0"),
+        ],
+    );
+    let mut asked = Vec::new();
+    let (evs, _) = drive_with(&s.conf, |e| match e {
+        Event::Hello { .. } => Act::Send(Request::SysUpgrade { ignore: vec![] }),
+        Event::Plan { .. } => Act::Send(Request::Proceed),
+        Event::Question { id, q } => {
+            asked.push(q.clone());
+            Act::SendAll(vec![
+                Request::Answer {
+                    id: id + 100,
+                    answer: Answer::No,
+                },
+                Request::Answer {
+                    id: *id,
+                    answer: Answer::Yes,
+                },
+            ])
+        }
+        _ => Act::Nothing,
+    });
+    assert_eq!(
+        asked,
+        vec![Question::RemovePkgs {
+            pkgs: vec!["app".into()]
+        }]
+    );
+    assert_eq!(finished(&evs), (true, None, vec![]), "{evs:#?}");
+    assert!(evs.iter().any(
+        |e| matches!(e, Event::Log { line, .. } if line.starts_with("Ignoring unexpected request"))
+    ));
+    assert!(s.dbpath.join("local/app-1.0-1").exists());
+    assert!(s.dbpath.join("local/libbar-1.0-1").exists());
 }
