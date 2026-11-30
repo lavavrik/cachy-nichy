@@ -802,6 +802,7 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         prebuild: None,
         stage_rx: None,
         stage_stop: None,
+        flatpak_recheck: None,
         stop_requested: false,
         planned_foreign: false,
         foreign_run: false,
@@ -867,6 +868,9 @@ struct Tui {
     /// Stops the running stage: the runner signals its child only while it is
     /// unreaped, so a late stop can't reach a reused pid.
     stage_stop: Option<runner::StageStop>,
+    /// The flatpak check after the flatpak stage, and the stage's `Done`, passed on
+    /// once the check tells which refs were updated.
+    flatpak_recheck: Option<(JoinHandle<FlatpakCheck>, StageLine)>,
     /// A stop was confirmed while the AUR checks ran (no child yet): paru won't start.
     stop_requested: bool,
     /// The last run started had AUR or flatpak stages (the fallback then says it
@@ -880,6 +884,8 @@ struct Tui {
     quit: bool,
 }
 
+type FlatpakCheck = Option<Result<Vec<post::FlatpakUpdate>, String>>;
+
 async fn next_helper_event(c: &mut Option<HelperClient>) -> Option<Event> {
     match c {
         Some(c) => c.events.recv().await,
@@ -890,6 +896,15 @@ async fn next_helper_event(c: &mut Option<HelperClient>) -> Option<Event> {
 async fn next_stage_line(rx: &mut Option<mpsc::Receiver<StageLine>>) -> Option<StageLine> {
     match rx {
         Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn join_recheck(
+    h: &mut Option<(JoinHandle<FlatpakCheck>, StageLine)>,
+) -> Result<FlatpakCheck, tokio::task::JoinError> {
+    match h {
+        Some((h, _)) => h.await,
         None => std::future::pending().await,
     }
 }
@@ -1034,6 +1049,19 @@ impl Tui {
                     if matches!(l, StageLine::Done { .. }) {
                         self.stage_rx = None;
                         self.stage_stop = None;
+                        if self.app.active_foreign_stage() == Some(ForeignStage::Flatpak) {
+                            // What counts as updated comes from a fresh check, never
+                            // from flatpak's output. Done waits for it.
+                            let check = tokio::task::spawn_blocking(|| {
+                                foreign::check_flatpak_updates(
+                                    Arc::new(post::SystemRunner),
+                                    FOREIGN_TIMEOUT,
+                                )
+                            });
+                            self.flatpak_recheck = Some((check, l));
+                            self.dirty = true;
+                            continue;
+                        }
                         if self.app.active_foreign_stage() == Some(ForeignStage::Aur) {
                             // What counts as updated comes from the local db, never
                             // from paru's output.
@@ -1047,6 +1075,19 @@ impl Tui {
                         }
                     }
                     let eff = self.app.on_stage_line(l);
+                    self.apply(eff).await?;
+                    self.dirty = true;
+                }
+                r = join_recheck(&mut self.flatpak_recheck), if self.flatpak_recheck.is_some() => {
+                    let Some((_, done)) = self.flatpak_recheck.take() else { continue };
+                    let picked = match &self.app.screen {
+                        Screen::Running(rs) => rs.flatpak.as_ref().map(|p| p.names.clone()).unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    // A crashed check counts as a failed one.
+                    let updated = stages::flatpak_updated(&picked, r.ok().flatten());
+                    self.app.set_flatpak_updated(updated);
+                    let eff = self.app.on_stage_line(done);
                     self.apply(eff).await?;
                     self.dirty = true;
                 }
@@ -1178,7 +1219,8 @@ impl Tui {
     /// refused before it starts is marked failed and the run goes on.
     async fn advance(&mut self) -> Result<()> {
         loop {
-            if self.prebuild.is_some() || self.stage_rx.is_some() {
+            if self.prebuild.is_some() || self.stage_rx.is_some() || self.flatpak_recheck.is_some()
+            {
                 return Ok(());
             }
             let Screen::Running(rs) = &self.app.screen else {

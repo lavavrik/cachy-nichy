@@ -1348,6 +1348,15 @@ impl App {
         }
     }
 
+    /// Records which flatpak refs a fresh check after the flatpak stage shows updated
+    /// (`None`: that check failed, so nothing counts and the log says so). The caller
+    /// runs the check right before passing the stage's `Done`.
+    pub fn set_flatpak_updated(&mut self, updated: Option<Vec<String>>) {
+        if let Screen::Running(rs) = &mut self.screen {
+            rs.set_flatpak_updated(updated);
+        }
+    }
+
     /// Marks a foreign stage as the one running now (for the step line).
     pub fn begin_foreign_stage(&mut self, s: ForeignStage) {
         if let Screen::Running(rs) = &mut self.screen {
@@ -3193,6 +3202,8 @@ mod foreign_tests {
         assert_eq!(run(&a).foreign_stage, Some(ForeignStage::Flatpak));
         assert_eq!(ForeignStage::Aur.step(), (5, "building AUR packages"));
         assert_eq!(ForeignStage::Flatpak.step(), (6, "updating flatpaks"));
+        // What counts as updated comes from a fresh flatpak check, not the output.
+        a.set_flatpak_updated(Some(s(&["org.x.App//stable"])));
         let e = a.on_stage_line(StageLine::Done {
             ok: true,
             code: Some(0),
@@ -3202,7 +3213,7 @@ mod foreign_tests {
         let Screen::Done(d) = &a.screen else { panic!() };
         assert!(d.ok);
         assert_eq!(d.aur_failed, None);
-        assert_eq!(d.flatpak.as_ref().unwrap().done, s(&["org.x.App"]));
+        assert_eq!(d.flatpak.as_ref().unwrap().done, s(&["org.x.App//stable"]));
         assert!(!d.post.items.iter().any(|(k, _)| *k == ItemKind::RunParu));
 
         // No repo stage: the run starts at the foreign stage, and a repo outcome
@@ -3235,6 +3246,53 @@ mod foreign_tests {
         let Screen::Done(d) = &c.screen else { panic!() };
         assert!(!d.ok);
         assert_eq!(d.aur_failed, None);
+    }
+
+    #[test]
+    fn flatpak_output_never_counts_as_updated() {
+        let refs = s(&["org.a//stable", "org.b//stable", "org.c//stable"]);
+        let fresh = || {
+            let mut a = plain(&[], &[], &[]);
+            a.screen = Screen::Running(RunState::for_run(false, &[], &refs));
+            for app in ["org.a", "org.b", "org.c"] {
+                a.on_stage_line(StageLine::Flatpak(
+                    FlatpakLine::Updating(format!("{app}//stable")),
+                    format!(" 1. {app} stable u flathub 1 MB"),
+                ));
+            }
+            // Table rows are display only.
+            let p = run(&a).flatpak.clone().unwrap();
+            assert!(p.done.is_empty(), "{:?}", p.done);
+            assert_eq!(p.installed.len(), 3);
+            a
+        };
+        // The fresh check still lists two: only one counts.
+        let mut a = fresh();
+        a.set_flatpak_updated(Some(s(&["org.a//stable"])));
+        a.on_stage_line(StageLine::Done {
+            ok: false,
+            code: Some(1),
+        });
+        let Screen::Done(d) = &a.screen else { panic!() };
+        let p = d.flatpak.as_ref().unwrap();
+        assert_eq!(p.updated, s(&["org.a//stable"]));
+        assert_eq!(p.done, s(&["org.a//stable"]));
+        // The re-check failed: nothing counts, and the log says so.
+        let mut a = fresh();
+        a.set_flatpak_updated(None);
+        a.on_stage_line(StageLine::Done {
+            ok: true,
+            code: Some(0),
+        });
+        let Screen::Done(d) = &a.screen else { panic!() };
+        let p = d.flatpak.as_ref().unwrap();
+        assert!(p.updated.is_empty() && p.done.is_empty());
+        assert!(
+            d.log_tail.iter().any(|l| l
+                == "Couldn't confirm which flatpaks were updated; they stay listed until the next check."),
+            "{:?}",
+            d.log_tail
+        );
     }
 
     #[test]

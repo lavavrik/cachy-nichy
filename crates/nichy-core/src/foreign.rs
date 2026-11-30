@@ -29,6 +29,15 @@ pub fn check(r: Shared, timeout: Duration) -> ForeignLists {
     }
 }
 
+/// The flatpak half of [`check`] alone, with its timeout: re-run after the flatpak
+/// stage to see which refs still have an update.
+pub fn check_flatpak_updates(
+    r: Shared,
+    timeout: Duration,
+) -> Option<Result<Vec<FlatpakUpdate>, String>> {
+    with_timeout(timeout, move || check_flatpak(&*r)).wait()
+}
+
 struct Pending<T> {
     rx: mpsc::Receiver<Option<Result<T, String>>>,
     deadline: std::time::Instant,
@@ -287,5 +296,34 @@ mod tests {
         );
         assert_eq!(l.aur, Some(Err("error: boom".into())));
         assert_eq!(l.flatpak, Some(Err("bad".into())));
+    }
+
+    #[test]
+    fn flatpak_recheck_runs_only_the_flatpak_half() {
+        let mut m = full();
+        // paru would fail; the flatpak re-check never runs it.
+        m.insert(PARU, (2, "", "error: boom"));
+        let l = check_flatpak_updates(
+            arc(Fake {
+                map: m.clone(),
+                sleep_on: None,
+            }),
+            Duration::from_secs(5),
+        );
+        let fp = l.unwrap().unwrap();
+        assert_eq!(fp.len(), 1);
+        assert_eq!(
+            (fp[0].app.as_str(), fp[0].branch.as_str()),
+            ("org.x.App", "stable")
+        );
+        m.insert(RLS, (1, "", "network down"));
+        let l = check_flatpak_updates(
+            arc(Fake {
+                map: m,
+                sleep_on: None,
+            }),
+            Duration::from_secs(5),
+        );
+        assert_eq!(l, Some(Err("network down".into())));
     }
 }

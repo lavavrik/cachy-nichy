@@ -13,6 +13,9 @@ const METER_WINDOW: Duration = Duration::from_secs(3);
 /// After an AUR install line, pacman may be mid-transaction for this long: the AUR
 /// stage can't be stopped then.
 pub const INSTALL_GRACE: Duration = Duration::from_secs(30);
+/// Logged when the check after the flatpak stage failed.
+pub const FLATPAK_UNCONFIRMED: &str =
+    "Couldn't confirm which flatpaks were updated; they stay listed until the next check.";
 
 /// Moving average of download bytes over the last 3 seconds.
 #[derive(Debug, Clone, Default)]
@@ -95,21 +98,23 @@ impl ForeignStage {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StageProg {
     pub total: usize,
-    /// Built AUR packages, or updated flatpak apps.
+    /// Built AUR packages, or the flatpak refs a fresh check showed updated after the
+    /// stage (empty until then).
     pub done: Vec<String>,
     pub current: Option<String>,
     /// `None` until the stage ends.
     pub ok: Option<bool>,
     /// What the stage was asked for: AUR names or flatpak refs.
     pub names: Vec<String>,
-    /// AUR packages seen installing, for progress display only: what counts as
-    /// updated comes from the local db (`updated`). Always empty for flatpak.
+    /// AUR packages seen installing, or flatpak refs seen queued or updating in
+    /// flatpak's output: progress display only. What counts as updated is `updated`.
     pub installed: Vec<String>,
     /// AUR: paru's targets, the approved packages the user picked. Approved
     /// dependencies are built only because a target needs them.
     pub targets: Vec<String>,
     /// AUR: the packages the local db shows at (or above) their new version once the
-    /// stage ended. Empty until then, and when the db couldn't be read.
+    /// stage ended. Flatpak: the picked refs a fresh update check no longer lists.
+    /// Empty until then, and when that check failed.
     pub updated: Vec<String>,
     /// Why the stage was refused before it started.
     pub error: Option<String>,
@@ -265,14 +270,12 @@ impl RunState {
                 self.push_log(text.clone());
                 if let Some(p) = &mut self.flatpak {
                     p.push_tail(text);
-                    if let FlatpakLine::Updating(app) = line {
-                        // flatpak names each app as it starts; the previous one is done.
-                        if let Some(prev) = p.current.take()
-                            && prev != app
-                        {
-                            p.push_done(prev);
+                    // Display only: a ref named in the output may still fail.
+                    if let FlatpakLine::Updating(r) = line {
+                        if !p.installed.contains(&r) {
+                            p.installed.push(r.clone());
                         }
-                        p.current = Some(app);
+                        p.current = Some(r);
                     }
                 }
                 false
@@ -288,18 +291,24 @@ impl RunState {
                 }
                 self.foreign_stage = None;
                 if let Some(p) = self.prog_mut(s) {
-                    // An AUR stage's `current` may be an install still in progress;
-                    // flatpak's is the last app updated.
-                    if let Some(c) = p.current.take()
-                        && ok
-                        && s == ForeignStage::Flatpak
-                    {
-                        p.push_done(c);
-                    }
+                    p.current = None;
                     p.ok = Some(ok);
                 }
                 true
             }
+        }
+    }
+
+    /// See [`crate::app::App::set_flatpak_updated`].
+    pub fn set_flatpak_updated(&mut self, updated: Option<Vec<String>>) {
+        match updated {
+            Some(v) => {
+                if let Some(p) = &mut self.flatpak {
+                    p.done = v.clone();
+                    p.updated = v;
+                }
+            }
+            None => self.push_log(FLATPAK_UNCONFIRMED.into()),
         }
     }
 

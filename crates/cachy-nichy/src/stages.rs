@@ -195,22 +195,36 @@ pub fn aur_remaining(rows: &[(ForeignUpdate, bool)], prog: &StageProg) -> Vec<Fo
         .collect()
 }
 
-/// Flatpak entries still pending after the flatpak stage, tracked per ref
-/// (`app//branch`). A ref is updated when the stage succeeded and asked for it, or when
-/// flatpak's output named it. A line without a branch (bare app id) counts only when
-/// exactly one requested ref has that app; otherwise it is ambiguous and nothing is
-/// counted (the entry stays pending, the safe side).
-pub fn flatpak_remaining(rows: &[(FlatpakUpdate, bool)], prog: &StageProg) -> Vec<FlatpakUpdate> {
-    let updated = |u: &FlatpakUpdate| {
-        let r = format!("{}//{}", u.app, u.branch);
-        let prefix = format!("{}//", u.app);
-        let one_ref_for_app = prog.names.iter().filter(|n| n.starts_with(&prefix)).count() == 1;
-        prog.done.contains(&r)
-            || (prog.ok == Some(true) && prog.names.contains(&r))
-            || (prog.done.contains(&u.app) && one_ref_for_app && prog.names.contains(&r))
+/// The picked flatpak refs (`app//branch`) a fresh update check no longer lists: the
+/// ones the flatpak stage updated, whatever flatpak printed. `None` when the check
+/// failed (or flatpak is gone): then nothing is known to be updated.
+pub fn flatpak_updated(
+    picked: &[String],
+    fresh: Option<Result<Vec<FlatpakUpdate>, String>>,
+) -> Option<Vec<String>> {
+    let Some(Ok(still)) = fresh else {
+        return None;
     };
+    let still: BTreeSet<String> = still.iter().map(flatpak_ref).collect();
+    Some(
+        picked
+            .iter()
+            .filter(|r| !still.contains(*r))
+            .cloned()
+            .collect(),
+    )
+}
+
+fn flatpak_ref(u: &FlatpakUpdate) -> String {
+    format!("{}//{}", u.app, u.branch)
+}
+
+/// Flatpak entries still pending after the flatpak stage: all but the refs the fresh
+/// check after the stage showed updated (see [`flatpak_updated`]). flatpak's output
+/// never counts.
+pub fn flatpak_remaining(rows: &[(FlatpakUpdate, bool)], prog: &StageProg) -> Vec<FlatpakUpdate> {
     rows.iter()
-        .filter(|(u, _)| !updated(u))
+        .filter(|(u, _)| !prog.updated.contains(&flatpak_ref(u)))
         .map(|(u, _)| u.clone())
         .collect()
 }
@@ -627,40 +641,55 @@ mod tests {
         assert!(aur_updated(&bad, &rows).is_empty());
     }
 
-    #[test]
-    fn flatpak_remaining_after_success_and_failure() {
-        let rows = vec![
-            (fp("org.a"), true),
-            (fp("org.b"), true),
-            (fp("org.c"), false),
-        ];
-        let names = ["org.a//stable", "org.b//stable"];
-        let left = flatpak_remaining(&rows, &prog(&names, &[], Some(true)));
-        assert_eq!(left, vec![fp("org.c")]);
-        // flatpak failed after updating org.a.
-        let left = flatpak_remaining(&rows, &prog(&names, &["org.a//stable"], Some(false)));
-        assert_eq!(left, vec![fp("org.b"), fp("org.c")]);
-        let left = flatpak_remaining(&rows, &prog(&names, &[], Some(false)));
-        assert_eq!(left.len(), 3);
+    fn fpb(app: &str, branch: &str) -> FlatpakUpdate {
+        FlatpakUpdate {
+            branch: branch.into(),
+            ..fp(app)
+        }
     }
 
     #[test]
-    fn flatpak_remaining_is_per_ref() {
-        let fpb = |app: &str, branch: &str| FlatpakUpdate {
-            branch: branch.into(),
-            ..fp(app)
-        };
+    fn flatpaks_updated_are_the_picked_refs_gone_from_a_fresh_check() {
+        let picked = s(&["org.a//stable", "org.b//stable", "org.c//stable"]);
+        // A failed stage: flatpak's table listed all 3, the fresh check still lists 2.
+        let fresh = Some(Ok(vec![fp("org.b"), fp("org.c"), fp("org.unpicked")]));
+        assert_eq!(flatpak_updated(&picked, fresh), Some(s(&["org.a//stable"])));
+        // Per ref: another branch of the same app still listed doesn't count.
+        let fresh = Some(Ok(vec![fpb("org.a", "beta")]));
+        assert_eq!(
+            flatpak_updated(&picked, fresh),
+            Some(s(&["org.a//stable", "org.b//stable", "org.c//stable"]))
+        );
+        // The re-check failed, or flatpak is gone: nothing is known to be updated.
+        assert_eq!(flatpak_updated(&picked, Some(Err("down".into()))), None);
+        assert_eq!(flatpak_updated(&picked, None), None);
+    }
+
+    #[test]
+    fn flatpak_remaining_comes_from_the_fresh_check() {
         let rows = vec![
-            (fpb("org.a", "stable"), true),
-            (fpb("org.a", "beta"), true),
-            (fpb("org.b", "stable"), true),
+            (fp("org.a"), true),
+            (fp("org.b"), true),
+            (fp("org.c"), true),
+            (fp("org.d"), false),
         ];
-        let names = ["org.a//stable", "org.a//beta", "org.b//stable"];
-        // One branch of org.a updated: the other stays.
-        let left = flatpak_remaining(&rows, &prog(&names, &["org.a//stable"], Some(false)));
-        assert_eq!(left, vec![fpb("org.a", "beta"), fpb("org.b", "stable")]);
-        // A line without a branch: counts only when one requested ref has that app.
-        let left = flatpak_remaining(&rows, &prog(&names, &["org.a", "org.b"], Some(false)));
-        assert_eq!(left, vec![fpb("org.a", "stable"), fpb("org.a", "beta")]);
+        let names = ["org.a//stable", "org.b//stable", "org.c//stable"];
+        // flatpak's table named all three, but only org.a is gone from the fresh check.
+        let mut p = prog(&names, &[], Some(false));
+        p.installed = s(&names);
+        p.updated = s(&["org.a//stable"]);
+        assert_eq!(
+            flatpak_remaining(&rows, &p),
+            vec![fp("org.b"), fp("org.c"), fp("org.d")]
+        );
+        // A successful stage whose re-check failed counts nothing.
+        let mut p = prog(&names, &[], Some(true));
+        p.installed = s(&names);
+        assert_eq!(flatpak_remaining(&rows, &p).len(), 4);
+        // Per ref: one branch of org.a updated, the other stays.
+        let rows = vec![(fpb("org.a", "stable"), true), (fpb("org.a", "beta"), true)];
+        let mut p = prog(&["org.a//stable", "org.a//beta"], &[], Some(false));
+        p.updated = s(&["org.a//stable"]);
+        assert_eq!(flatpak_remaining(&rows, &p), vec![fpb("org.a", "beta")]);
     }
 }
