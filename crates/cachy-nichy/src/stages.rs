@@ -87,7 +87,9 @@ pub fn unreviewed(bs: &BuildSet, approved: &[String]) -> Result<(), String> {
 
 /// The checks right before paru runs, in order: the reviewed commits are still the
 /// AUR's (`verify`), then the build set re-resolved against the real system db
-/// (`resolve`) holds nothing unreviewed. `resolve` runs only after `verify` passed.
+/// (`resolve`) still has every target, holds nothing unreviewed, and builds from the
+/// reviewed bases. `resolve` runs only after `verify` passed. An empty target list
+/// is refused too.
 pub fn prebuild_check(
     verify: impl FnOnce() -> Result<(), String>,
     resolve: impl FnOnce() -> anyhow::Result<BuildSet>,
@@ -96,6 +98,11 @@ pub fn prebuild_check(
 ) -> Result<Vec<String>, String> {
     verify()?;
     let bs = resolve().map_err(|e| format!("Couldn't check the AUR dependencies again: {e:#}"))?;
+    if let Some(gone) = bs.missing.first() {
+        return Err(format!(
+            "{gone} is no longer on the AUR. It was left out; review the rest again or skip it."
+        ));
+    }
     unreviewed(&bs, approved)?;
     let moved = bs
         .targets
@@ -108,6 +115,9 @@ pub fn prebuild_check(
              Review it again before building.",
             p.name, p.base
         ));
+    }
+    if bs.targets.is_empty() {
+        return Err("Nothing left to build.".into());
     }
     Ok(bs.targets.iter().map(|t| t.name.clone()).collect())
 }
@@ -420,6 +430,27 @@ mod tests {
         assert!(
             r.unwrap_err()
                 .starts_with("d is now built from d2 on the AUR")
+        );
+    }
+
+    #[test]
+    fn a_target_gone_from_the_aur_refuses_the_build() {
+        let mut gone = bs(&["aa"], &[]);
+        gone.missing = s(&["bb"]);
+        assert_eq!(
+            prebuild_check(|| Ok(()), || Ok(gone), &s(&["aa", "bb"]), &s(&["aa", "bb"])),
+            Err(
+                "bb is no longer on the AUR. It was left out; review the rest again or skip it."
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn an_empty_target_list_refuses_the_build() {
+        assert_eq!(
+            prebuild_check(|| Ok(()), || Ok(bs(&[], &[])), &s(&["aa"]), &s(&["aa"])),
+            Err("Nothing left to build.".into())
         );
     }
 
