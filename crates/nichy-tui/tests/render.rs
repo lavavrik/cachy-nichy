@@ -1585,6 +1585,8 @@ fn suggestions_render_in_list() {
         "{t}"
     );
     assert!(t.contains("/etc/b.pacnew  — review the diff"), "{t}");
+    // /etc/a is changed but its .pacnew is still pending: listed once, undo on that row.
+    assert!(!t.contains("Changed this session"), "{t}");
     assert!(t.contains("u undo"), "{t}");
     a.popup = Some(Popup::PacnewList { sel: 1, diff: None });
     assert!(!text(&a, 120, 30).contains("u undo"));

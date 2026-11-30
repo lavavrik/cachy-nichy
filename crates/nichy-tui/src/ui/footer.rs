@@ -52,10 +52,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
                 let paths = app.pacnew_paths();
                 let changed = app.changed_originals();
                 let can_undo = match paths.get(*sel) {
-                    Some(p) => {
-                        let orig = p.strip_suffix(".pacnew").unwrap_or(p);
-                        changed.iter().any(|c| c == orig)
-                    }
+                    Some(p) => app.changed_this_session(p.strip_suffix(".pacnew").unwrap_or(p)),
                     None => sel
                         .checked_sub(paths.len())
                         .is_some_and(|i| i < changed.len()),

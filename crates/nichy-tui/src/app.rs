@@ -698,11 +698,25 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The originals changed in this session, in list order.
+    /// The originals changed in this session, in list order, without those whose `.pacnew`
+    /// is still pending: that row already stands for the file (and `u` works on it).
     pub(crate) fn changed_originals(&self) -> Vec<String> {
+        let pending = self.pacnew_paths();
         self.post()
-            .map(|p| p.changed_this_session.iter().cloned().collect())
+            .map(|p| {
+                p.changed_this_session
+                    .iter()
+                    .filter(|o| !pending.contains(&format!("{o}.pacnew")))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    /// Whether `original` was changed (replaced or backed up for a merge) this session.
+    pub(crate) fn changed_this_session(&self, original: &str) -> bool {
+        self.post()
+            .is_some_and(|p| p.changed_this_session.contains(original))
     }
 
     /// The identity of list row `sel`: a pending `.pacnew` path or a changed original.
@@ -2780,6 +2794,28 @@ mod tests {
             error: None,
             upgraded: vec![],
         });
+    }
+
+    #[test]
+    fn changed_file_still_pending_is_listed_once() {
+        // Merged (so backed up and marked), but the .pacnew is still there.
+        let mut a = pacnew_app(&["/etc/a.pacnew", "/etc/b.pacnew"]);
+        post_mut_changed(&mut a, "/etc/a");
+        post_mut_changed(&mut a, "/etc/c");
+        assert_eq!(a.changed_originals(), vec!["/etc/c".to_string()]);
+        // Rows: a.pacnew, b.pacnew, then /etc/c only.
+        a.handle_key(ch('j'));
+        a.handle_key(ch('j'));
+        a.handle_key(ch('j'));
+        assert!(matches!(a.popup, Some(Popup::PacnewList { sel: 2, .. })));
+        // u still works on the pending row of a changed file.
+        a.popup = Some(Popup::PacnewList { sel: 0, diff: None });
+        assert_eq!(
+            a.handle_key(ch('u')),
+            Effect::HelperOp(Request::RestoreConfig {
+                original: "/etc/a".into()
+            })
+        );
     }
 
     #[test]
