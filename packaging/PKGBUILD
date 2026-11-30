@@ -3,12 +3,12 @@
 
 pkgname=cachy-nichy
 pkgver=0.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc="A terminal updater for CachyOS that replaces cachy-update's update step"
 arch=('x86_64')
 url='https://github.com/lavavrik/cachy-nichy'
 license=('GPL-3.0-or-later')
-depends=('pacman' 'cachy-update' 'sudo' 'glibc' 'gcc-libs')
+depends=('pacman' 'pacman-contrib' 'cachy-update' 'sudo' 'glibc' 'gcc-libs')
 makedepends=('cargo')
 optdepends=('xdg-utils: open package and news links in the browser')
 source=()

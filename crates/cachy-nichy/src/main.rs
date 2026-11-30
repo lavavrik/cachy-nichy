@@ -42,6 +42,7 @@ use nichy_core::client::{self, HelperClient};
 use nichy_core::holds::Holds;
 use nichy_core::news::{self, NewsItem};
 use nichy_core::paths::Paths;
+use nichy_core::post::{self, ArchUpdateConf, PostFacts, parse_arch_update_conf};
 use nichy_core::tray;
 use nichy_proto::{Event, LogLevel, Planned, Request};
 use nichy_tui::app::{App, Effect, Popup, Screen};
@@ -60,6 +61,10 @@ const FRAME: Duration = Duration::from_millis(50);
 const TICK: Duration = Duration::from_millis(100);
 /// Timeout for syncing the temporary databases at startup.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout for `diff -u` on a `.pacnew` file.
+const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
+/// Where kernel modules live; a missing dir for the running kernel means reboot.
+const MODULES_ROOT: &str = "/usr/lib/modules";
 
 const USAGE: &str = "\
 Usage: cachy-nichy [--check | --setup | --unsetup]
@@ -250,6 +255,127 @@ fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneS
     }
 }
 
+/// `arch-update.conf`'s cache keep counts and diff program. A missing or unreadable file
+/// gives upstream's defaults.
+fn load_conf(path: &Path) -> ArchUpdateConf {
+    std::fs::read_to_string(path).map(|t| parse_arch_update_conf(&t)).unwrap_or_default()
+}
+
+/// Starts the helper; if sudo wanted a password (its timestamp expired, so `sudo -n`
+/// failed before the Hello), runs `reauth` once and tries again. The outer error is
+/// `reauth`'s own (the terminal couldn't be taken back); the inner one is the reason the
+/// helper didn't start.
+async fn launch_with_reauth<C, E: std::fmt::Display, X>(
+    mut launch: impl AsyncFnMut() -> Result<C, E>,
+    mut reauth: impl AsyncFnMut() -> Result<bool, X>,
+) -> Result<Result<C, String>, X> {
+    let reason = match launch().await {
+        Ok(c) => return Ok(Ok(c)),
+        Err(e) => e.to_string(),
+    };
+    if !reason.contains("password") {
+        return Ok(Err(reason));
+    }
+    if !reauth().await? {
+        return Ok(Err("authentication failed".into()));
+    }
+    Ok(launch().await.map_err(|e| e.to_string()))
+}
+
+/// Arguments to `sudo` for merging `.pacnew` files: `pacdiff`, with arch-update's
+/// `DiffProg` passed through `env` (sudo resets the environment).
+fn merge_args(diff_prog: Option<&str>) -> Vec<String> {
+    match diff_prog {
+        Some(p) => vec!["env".into(), format!("DIFFPROG={p}"), "pacdiff".into()],
+        None => vec!["pacdiff".into()],
+    }
+}
+
+const DIFF_NEEDS_ROOT: &str = "Can't read this file without root. Use m to review it with pacdiff.";
+
+/// The text to show for `diff -u`'s result (exit status 0 same, 1 different, 2 trouble).
+fn diff_text(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
+    match code {
+        Some(0) => "The files are identical.".into(),
+        Some(1) => String::from_utf8_lossy(stdout).into_owned(),
+        Some(_) => {
+            let err = String::from_utf8_lossy(stderr);
+            if err.contains("Permission denied") {
+                DIFF_NEEDS_ROOT.into()
+            } else {
+                let line = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("diff failed");
+                format!("Couldn't show the diff: {line}")
+            }
+        }
+        None => "Couldn't show the diff: diff was killed".into(),
+    }
+}
+
+/// The orphans from before the update; without a baseline (the local db couldn't be
+/// read at startup) none count as new.
+fn orphan_baseline_or(before: Option<BTreeSet<String>>, after: &BTreeSet<String>) -> BTreeSet<String> {
+    before.unwrap_or_else(|| after.clone())
+}
+
+/// Orphaned packages in the real local db; None if it can't be opened.
+fn local_orphans() -> Option<BTreeSet<String>> {
+    nichy_alpm::open(&ConfPaths::default()).ok().map(|(alpm, _)| nichy_alpm::orphans(&alpm))
+}
+
+/// The unprivileged post-update scan (blocking: runs pacdiff and paccache dry runs).
+fn post_scan(conf: &ArchUpdateConf, kernel_updated: bool, before: Option<BTreeSet<String>>) -> PostFacts {
+    let (after, hook_installed) = match nichy_alpm::open(&ConfPaths::default()) {
+        Ok((alpm, _)) => {
+            (nichy_alpm::orphans(&alpm), nichy_alpm::is_installed(&alpm, "kernel-modules-hook"))
+        }
+        // Unknown: don't offer installing the hook.
+        Err(_) => (BTreeSet::new(), true),
+    };
+    let before = orphan_baseline_or(before, &after);
+    post::scan(
+        &post::SystemRunner,
+        conf,
+        kernel_updated,
+        Path::new(MODULES_ROOT),
+        &post::running_release(),
+        hook_installed,
+        &before,
+        &after,
+    )
+}
+
+/// `diff -u <original> <path.pacnew>` as the user, for the pacnew list's diff view.
+async fn load_diff(pacnew: &str) -> String {
+    let orig = pacnew.strip_suffix(".pacnew").unwrap_or(pacnew);
+    let out = tokio::process::Command::new("diff")
+        .args(["-u", "--", orig, pacnew])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(DIFF_TIMEOUT, out).await {
+        Ok(Ok(o)) => diff_text(o.status.code(), &o.stdout, &o.stderr),
+        Ok(Err(e)) => format!("Couldn't run diff: {e}"),
+        Err(_) => "Couldn't show the diff: diff took longer than 2 seconds".into(),
+    }
+}
+
+/// `systemctl reboot` (logind lets the active session reboot without sudo).
+async fn reboot() -> Result<(), String> {
+    let o = tokio::process::Command::new("systemctl")
+        .arg("reboot")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if o.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&o.stderr);
+    let line = err.lines().map(str::trim).find(|l| !l.is_empty());
+    Err(line.map_or_else(|| o.status.to_string(), String::from))
+}
+
 /// The unprivileged update check: sync a private copy of the sync dbs, then compare.
 fn check_updates(tmp: &Path, held: &BTreeSet<String>) -> Result<Vec<Update>> {
     let conf = ConfPaths::default().conf;
@@ -379,12 +505,19 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
     let guard = TerminalGuard::enter().context("cannot set up the terminal")?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
+    let mut app = App::new(theme, holds);
+    app.conf = load_conf(&paths.arch_update_conf);
     let mut tui = Tui {
-        app: App::new(theme, holds),
+        app,
         paths,
         terminal,
         input: Input::new(),
         client: None,
+        scan_client: None,
+        orphans_task: Some(tokio::task::spawn_blocking(local_orphans)),
+        orphans_before: None,
+        post_scan: None,
+        rescan: false,
         check: None,
         news: None,
         check_dir: None,
@@ -413,6 +546,15 @@ struct Tui {
     terminal: Term,
     input: Input,
     client: Option<HelperClient>,
+    /// A helper running only the service scan, after the fallback's plain pacman (no
+    /// helper scanned then). Separate from `client`: its Finished is not an operation's.
+    scan_client: Option<HelperClient>,
+    /// The orphan baseline, taken at startup from the real local db.
+    orphans_task: Option<JoinHandle<Option<BTreeSet<String>>>>,
+    orphans_before: Option<BTreeSet<String>>,
+    /// The running post-update scan, and whether another was asked for meanwhile.
+    post_scan: Option<JoinHandle<PostFacts>>,
+    rescan: bool,
     check: Option<JoinHandle<Result<Vec<Update>>>>,
     news: Option<JoinHandle<Result<Vec<NewsItem>>>>,
     /// The running check's temp dir and start time. Removed when the check ends, unless
@@ -471,6 +613,32 @@ impl Tui {
                     }
                     None => self.client = None,
                 },
+                ev = next_helper_event(&mut self.scan_client), if self.scan_client.is_some() => match ev {
+                    // Not a post-update operation: Finished must not reach the app.
+                    Some(Event::Finished { ok: false, error, .. }) => {
+                        let why = error.unwrap_or_else(|| "the helper failed".into());
+                        self.app.show_toast(format!("Service scan failed: {why}"), std::time::Instant::now());
+                        self.dirty = true;
+                    }
+                    Some(Event::Finished { .. }) => {}
+                    Some(ev) => {
+                        let eff = self.app.on_event(ev);
+                        self.apply(eff).await?;
+                        self.dirty = true;
+                    }
+                    None => self.scan_client = None,
+                },
+                r = join(&mut self.post_scan), if self.post_scan.is_some() => {
+                    self.post_scan = None;
+                    match r {
+                        Ok(facts) => self.app.set_post_facts(facts),
+                        Err(e) => self.app.show_toast(format!("The post-update scan failed: {e}"), std::time::Instant::now()),
+                    }
+                    if std::mem::take(&mut self.rescan) {
+                        self.start_post_scan().await;
+                    }
+                    self.dirty = true;
+                }
                 r = join(&mut self.check), if self.check.is_some() => {
                     self.check = None;
                     let failed = !matches!(r, Ok(Ok(_)));
@@ -619,12 +787,26 @@ impl Tui {
                     }
                     Effect::None
                 }
-                // plan 2 Task 8 wires the post-update effects.
-                Effect::PostScan
-                | Effect::HelperOp(_)
-                | Effect::Reboot
-                | Effect::MergePacnew
-                | Effect::LoadDiff(_) => Effect::None,
+                Effect::PostScan => {
+                    self.start_post_scan().await;
+                    Effect::None
+                }
+                Effect::HelperOp(req) => {
+                    self.helper_op(req).await?;
+                    Effect::None
+                }
+                Effect::Reboot => {
+                    if let Err(e) = reboot().await {
+                        self.app.show_toast(format!("Couldn't reboot: {e}"), std::time::Instant::now());
+                    }
+                    Effect::None
+                }
+                Effect::MergePacnew => self.merge_pacnew().await?,
+                Effect::LoadDiff(path) => {
+                    let text = load_diff(&path).await;
+                    self.app.set_pacnew_diff(&path, text);
+                    Effect::None
+                }
             };
         }
     }
@@ -640,6 +822,98 @@ impl Tui {
         }
     }
 
+    /// The orphan baseline; waits for the startup task if it hasn't finished yet.
+    async fn orphan_baseline(&mut self) -> Option<BTreeSet<String>> {
+        if let Some(h) = self.orphans_task.take() {
+            self.orphans_before = h.await.ok().flatten();
+        }
+        self.orphans_before.clone()
+    }
+
+    /// Starts the post-update scan in the background (or queues one if it is running).
+    async fn start_post_scan(&mut self) {
+        if self.post_scan.is_some() {
+            self.rescan = true;
+            return;
+        }
+        let Screen::Done(done) = &self.app.screen else { return };
+        let kernel_updated = done.kernel_updated;
+        let conf = self.app.conf.clone();
+        let before = self.orphan_baseline().await;
+        self.post_scan =
+            Some(tokio::task::spawn_blocking(move || post_scan(&conf, kernel_updated, before)));
+    }
+
+    /// Hands the terminal to `sudo -v` after sudo -n wanted a password.
+    async fn reauthenticate(&mut self) -> Result<bool> {
+        self.suspend();
+        println!("Your sudo session has expired. Authenticating again…");
+        let auth = tokio::task::spawn_blocking(client::sudo_validate).await;
+        self.resume()?;
+        Ok(matches!(auth, Ok(Ok(true))))
+    }
+
+    /// Starts the helper, re-authenticating once if sudo wants a password. The inner
+    /// error is why it didn't start.
+    async fn launch_helper(&mut self) -> Result<Result<HelperClient, String>> {
+        launch_with_reauth(
+            async || HelperClient::start(client::default_launch(), &[]).await,
+            async || self.reauthenticate().await,
+        )
+        .await
+    }
+
+    /// A post-update operation in a fresh helper. Without a busy item it is the
+    /// background service scan after the fallback. Never opens the Fallback popup.
+    async fn helper_op(&mut self, req: Request) -> Result<()> {
+        let background = self.app.post_op.is_none();
+        // Show the item as Busy: starting the helper can take a while.
+        self.draw()?;
+        match self.launch_helper().await? {
+            Ok(c) => {
+                if let Err(e) = c.send(req).await {
+                    // The helper then finishes on its own (input closed) and says why.
+                    self.app.show_toast(format!("Couldn't send to the helper: {e}"), std::time::Instant::now());
+                }
+                if background {
+                    self.scan_client = Some(c);
+                } else {
+                    self.client = Some(c);
+                }
+            }
+            Err(reason) => {
+                let msg = format!("Couldn't start the helper: {reason}");
+                if background {
+                    self.app.show_toast(msg, std::time::Instant::now());
+                } else {
+                    self.app.post_op_failed(msg);
+                }
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// `sudo pacdiff` over every pending `.pacnew`, in the terminal; then rescan.
+    async fn merge_pacnew(&mut self) -> Result<Effect> {
+        let args = merge_args(self.app.conf.diff_prog.as_deref());
+        self.suspend();
+        println!("Running \"sudo {}\"…\n", args.join(" "));
+        let status = tokio::process::Command::new("sudo")
+            .args(&args)
+            .kill_on_drop(false)
+            .status()
+            .await;
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => println!("\npacdiff did not finish successfully ({s})."),
+            Err(e) => println!("\nCouldn't run \"sudo pacdiff\": {e}"),
+        }
+        wait_for_enter().await;
+        self.resume()?;
+        Ok(Effect::PostScan)
+    }
+
     async fn start_upgrade(&mut self, ignore: Vec<String>) -> Result<Effect> {
         self.suspend();
         println!("Authenticating to update the system…");
@@ -652,18 +926,22 @@ impl Tui {
             self.app.show_toast("Authentication failed", std::time::Instant::now());
             return Ok(Effect::None);
         }
+        // The post-update summary's orphan baseline must predate the transaction.
+        self.orphan_baseline().await;
         self.app.begin_run();
         self.draw()?;
-        match HelperClient::start(client::default_launch(), &[]).await {
+        // Re-authenticates once if sudo's timestamp ran out meanwhile; only a second
+        // failure (or any other) offers the fallback.
+        match self.launch_helper().await? {
             Ok(c) => {
                 // Only held packages with a pending update stay pending afterwards.
                 self.ignored = self.app.pending_held();
                 self.client = Some(c);
                 self.send(Request::SysUpgrade { ignore }).await;
             }
-            Err(e) => {
+            Err(reason) => {
                 self.app.screen = Screen::Updates;
-                self.app.popup = Some(Popup::Fallback { reason: e.to_string() });
+                self.app.popup = Some(Popup::Fallback { reason });
             }
         }
         Ok(Effect::None)
@@ -671,6 +949,7 @@ impl Tui {
 
     async fn run_fallback(&mut self) -> Result<Effect> {
         let args = fallback_args(&self.app.ignore_list());
+        self.orphan_baseline().await;
         self.suspend();
         println!("Running \"sudo {}\"…\n", args.join(" "));
         let status = tokio::process::Command::new("sudo")
@@ -678,12 +957,7 @@ impl Tui {
             .kill_on_drop(false)
             .status()
             .await;
-        println!("\nPress Enter to return to cachy-nichy.");
-        let _ = tokio::task::spawn_blocking(|| {
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)
-        })
-        .await;
+        wait_for_enter().await;
         self.resume()?;
         let kernel_pending = self.app.updates.iter().any(|u| u.info.is_kernel);
         let done = fallback_done(&status, kernel_pending);
@@ -692,8 +966,27 @@ impl Tui {
         self.app.popup = None;
         // Held packages were passed to --ignore: those with an update stay pending.
         self.ignored = self.app.pending_held();
-        Ok(if ok { Effect::RecordSuccess } else { Effect::None })
+        // No helper ran, so nothing scanned the services: a helper does that alone.
+        Ok(if ok {
+            Effect::Many(vec![
+                Effect::RecordSuccess,
+                Effect::PostScan,
+                Effect::HelperOp(Request::ScanServices),
+            ])
+        } else {
+            Effect::None
+        })
     }
+}
+
+/// Waits for Enter on the (suspended, cooked) terminal.
+async fn wait_for_enter() {
+    println!("\nPress Enter to return to cachy-nichy.");
+    let _ = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)
+    })
+    .await;
 }
 
 /// `xdg-open <url>`, detached with null stdio; reaped in the background.
@@ -916,6 +1209,127 @@ mod tests {
         .unwrap();
         check_with(fake_check(d.path(), &p.state_dir, ""), &p);
         assert_eq!(std::fs::read_to_string(d.path().join("seen")).unwrap(), "mesa 1 -> 2\nfoo 1 -> 2\n");
+    }
+
+    fn password_error() -> client::ClientError {
+        client::ClientError::Mismatch {
+            expected: "proto 2, libalpm 16".into(),
+            got: "no output (helper said: sudo: a password is required)".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn op_launch_reauthenticates_once() {
+        let (mut calls, mut validates) = (0, 0);
+        let r = launch_with_reauth(
+            async || {
+                calls += 1;
+                if calls == 1 { Err(password_error()) } else { Ok(42) }
+            },
+            async || -> Result<bool, ()> {
+                validates += 1;
+                Ok(true)
+            },
+        )
+        .await;
+        assert_eq!(r, Ok(Ok(42)));
+        assert_eq!((calls, validates), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn op_launch_fails_after_one_retry() {
+        let (mut calls, mut validates) = (0, 0);
+        let r: Result<Result<(), String>, ()> = launch_with_reauth(
+            async || {
+                calls += 1;
+                Err(password_error())
+            },
+            async || {
+                validates += 1;
+                Ok(true)
+            },
+        )
+        .await;
+        assert!(r.unwrap().unwrap_err().contains("a password is required"));
+        assert_eq!((calls, validates), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn op_launch_other_errors_do_not_reauthenticate() {
+        let (mut calls, mut validates) = (0, 0);
+        let r: Result<Result<(), String>, ()> = launch_with_reauth(
+            async || {
+                calls += 1;
+                Err(client::ClientError::Spawn(io::Error::from(io::ErrorKind::NotFound)))
+            },
+            async || {
+                validates += 1;
+                Ok(true)
+            },
+        )
+        .await;
+        assert!(r.unwrap().unwrap_err().starts_with("could not start the helper"));
+        assert_eq!((calls, validates), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn op_launch_refused_authentication_does_not_retry() {
+        let (mut calls, mut validates) = (0, 0);
+        let r: Result<Result<(), String>, ()> = launch_with_reauth(
+            async || {
+                calls += 1;
+                Err(password_error())
+            },
+            async || {
+                validates += 1;
+                Ok(false)
+            },
+        )
+        .await;
+        assert_eq!(r, Ok(Err("authentication failed".into())));
+        assert_eq!((calls, validates), (1, 1));
+    }
+
+    #[test]
+    fn merge_command_uses_diff_prog() {
+        assert_eq!(merge_args(None), s(&["pacdiff"]));
+        assert_eq!(merge_args(Some("meld")), s(&["env", "DIFFPROG=meld", "pacdiff"]));
+        // A program with arguments stays one word: pacdiff splits $DIFFPROG itself.
+        assert_eq!(merge_args(Some("nvim -d")), s(&["env", "DIFFPROG=nvim -d", "pacdiff"]));
+    }
+
+    #[test]
+    fn conf_loaded_from_arch_update_conf() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(d.path());
+        assert_eq!(load_conf(&p.arch_update_conf), ArchUpdateConf::default());
+        std::fs::create_dir_all(p.arch_update_conf.parent().unwrap()).unwrap();
+        std::fs::write(&p.arch_update_conf, "KeepOldPackages=5\nKeepUninstalledPackages=1\nDiffProg=meld\n")
+            .unwrap();
+        let c = load_conf(&p.arch_update_conf);
+        assert_eq!((c.keep_old, c.keep_uninstalled, c.diff_prog.as_deref()), (5, 1, Some("meld")));
+    }
+
+    #[test]
+    fn diff_text_from_diff_output() {
+        assert_eq!(diff_text(Some(1), b"--- a\n+++ b\n", b""), "--- a\n+++ b\n");
+        assert_eq!(diff_text(Some(0), b"", b""), "The files are identical.");
+        assert_eq!(
+            diff_text(Some(2), b"", b"diff: /etc/shadow.pacnew: Permission denied\n"),
+            "Can't read this file without root. Use m to review it with pacdiff."
+        );
+        assert_eq!(
+            diff_text(Some(2), b"", b"diff: /etc/x: No such file or directory\n"),
+            "Couldn't show the diff: diff: /etc/x: No such file or directory"
+        );
+        assert_eq!(diff_text(None, b"", b""), "Couldn't show the diff: diff was killed");
+    }
+
+    #[test]
+    fn post_scan_without_a_baseline_reports_no_new_orphans() {
+        let after: BTreeSet<String> = ["a".to_string()].into();
+        assert_eq!(orphan_baseline_or(None, &after), after);
+        assert!(orphan_baseline_or(Some(BTreeSet::new()), &after).is_empty());
     }
 
     #[test]
