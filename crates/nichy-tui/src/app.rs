@@ -10,7 +10,7 @@ use chrono::NaiveDate;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use nichy_alpm::Update;
 use nichy_core::aur::{AurInfo, BuildSet, ReviewItem};
-use nichy_core::cleanup::CleanupFacts;
+use nichy_core::cleanup::{CleanupFacts, RemovalPlan};
 use nichy_core::foreign::ForeignLists;
 use nichy_core::holds::Holds;
 use nichy_core::news::{self, NewsItem};
@@ -113,9 +113,10 @@ pub enum Popup {
     ConfirmStop {
         stage: ForeignStage,
     },
-    /// Default No. `all` is every package that goes (the checked ones and what only they
-    /// needed, de-duplicated); `size` is their installed size, a lower bound unless
-    /// `size_exact`. The helper's Plan popup shows the authoritative list afterwards.
+    /// Default No. `all` is every package that goes: the `-Rs` set of the whole
+    /// selection, worked out against the local db (`set_removal_plan`); `size` is their
+    /// installed size, a lower bound unless `size_exact`. The helper's Plan popup shows
+    /// libalpm's own list afterwards.
     ConfirmRemove {
         names: Vec<String>,
         all: Vec<String>,
@@ -175,6 +176,9 @@ pub enum Effect {
     CleanupScan,
     /// Run `flatpak uninstall --unused` as the user; its end goes to `cleanup_op_finished`.
     RemoveUnusedFlatpaks,
+    /// Work out the real `-Rs` set of these checked packages against the local db; the
+    /// result goes to `set_removal_plan`, which opens the confirmation.
+    ComputeRemoval(Vec<String>),
     Many(Vec<Effect>),
 }
 
@@ -1966,6 +1970,44 @@ impl App {
         }
     }
 
+    /// The real removal set for the checked packages (see [`Effect::ComputeRemoval`]):
+    /// opens the confirmation, unless the view, its selection or its state moved on
+    /// meanwhile. A failure only toasts.
+    pub fn set_removal_plan(&mut self, plan: Result<RemovalPlan, String>) {
+        let now = std::time::Instant::now();
+        let busy = self.post_op.is_some() || self.popup.is_some();
+        let Some(c) = self.cleanup_mut() else {
+            return;
+        };
+        let plan = match plan {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("Couldn't work out what the removal takes: {e}");
+                self.show_toast(msg, now);
+                return;
+            }
+        };
+        let current: Vec<String> = c.selected.iter().cloned().collect();
+        if busy || plan.names != current {
+            return;
+        }
+        let sizes = c.facts.as_ref().map(|f| &f.sizes);
+        let size_of = |n: &String| {
+            sizes
+                .and_then(|s| s.get(n))
+                .or_else(|| plan.sizes.get(n))
+                .copied()
+        };
+        let size = plan.all.iter().filter_map(size_of).sum();
+        let size_exact = plan.all.iter().all(|n| size_of(n).is_some());
+        self.popup = Some(Popup::ConfirmRemove {
+            names: plan.names,
+            all: plan.all,
+            size,
+            size_exact,
+        });
+    }
+
     /// Emits a cleanup operation (`req` for the helper, `None` for the flatpak removal),
     /// one at a time. Its `Finished` (or [`Self::cleanup_op_finished`]) ends it.
     fn start_cleanup_op(&mut self, op: CleanupOp, req: Option<Request>, done: String) -> Effect {
@@ -2118,13 +2160,7 @@ impl App {
                 );
                 if !c.selected.is_empty() && on_pkgs {
                     let names: Vec<String> = c.selected.iter().cloned().collect();
-                    let (all, size, size_exact) = c.removal_union(&names);
-                    self.popup = Some(Popup::ConfirmRemove {
-                        names,
-                        all,
-                        size,
-                        size_exact,
-                    });
+                    return Effect::ComputeRemoval(names);
                 } else {
                     match c.selected_row() {
                         Some(CRow::Cache) => self.popup = Some(Popup::ConfirmCache),

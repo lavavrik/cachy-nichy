@@ -234,23 +234,6 @@ impl CleanupState {
             None => Vec::new(),
         }
     }
-
-    /// Everything that goes with `names` (they included), de-duplicated and sorted, and the
-    /// installed size of it, summed over that union from the scan's `sizes`. `exact` is
-    /// false only if a name has no recorded size (the total is then a lower bound).
-    pub fn removal_union(&self, names: &[String]) -> (Vec<String>, u64, bool) {
-        let mut all: BTreeSet<String> = names.iter().cloned().collect();
-        for n in names {
-            if let Some(c) = self.find(n) {
-                all.extend(c.cascade.iter().cloned());
-            }
-        }
-        let sizes = self.facts.as_ref().map(|f| &f.sizes);
-        let size_of = |n: &String| sizes.and_then(|s| s.get(n)).copied();
-        let size = all.iter().filter_map(size_of).sum();
-        let exact = all.iter().all(|n| size_of(n).is_some());
-        (all.into_iter().collect(), size, exact)
-    }
 }
 
 #[cfg(test)]
@@ -259,7 +242,7 @@ mod tests {
     use crate::cleanup::*;
     use crate::theme::{Theme, ThemeChoice};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use nichy_core::cleanup::{Candidate, CleanupFacts};
+    use nichy_core::cleanup::{Candidate, CleanupFacts, RemovalPlan};
     use nichy_core::holds::Holds;
     use nichy_core::post::CacheDry;
     use nichy_core::post::PostFacts;
@@ -307,6 +290,18 @@ mod tests {
             .into_iter()
             .map(|(n, s)| (n.to_string(), s))
             .collect(),
+        }
+    }
+    /// The computed set for `names` (a, b): their cascades plus "shared", which only the
+    /// whole selection frees.
+    fn plan(names: &[&str]) -> RemovalPlan {
+        let all = ["a", "b", "libx", "liby", "libz", "shared"];
+        RemovalPlan {
+            names: names.iter().map(|s| s.to_string()).collect(),
+            all: all.iter().map(|s| s.to_string()).collect(),
+            sizes: [("shared".to_string(), 7)].into_iter().collect(),
+            blocked_by: None,
+            optional_for: vec![],
         }
     }
     fn app() -> App {
@@ -430,7 +425,13 @@ mod tests {
         a.handle_key(ch(' '));
         move_to(&mut a, name_is("b"));
         a.handle_key(ch(' '));
-        a.handle_key(key(KeyCode::Enter));
+        // Enter asks for the real -Rs set of the whole selection first.
+        assert_eq!(
+            a.handle_key(key(KeyCode::Enter)),
+            Effect::ComputeRemoval(vec!["a".into(), "b".into()])
+        );
+        assert!(a.popup.is_none());
+        a.set_removal_plan(Ok(plan(&["a", "b"])));
         let Some(Popup::ConfirmRemove {
             names,
             all,
@@ -442,16 +443,17 @@ mod tests {
             panic!("{:?}", a.popup)
         };
         assert_eq!(names, ["a", "b"]);
-        // De-duplicated union: liby is listed once.
-        assert_eq!(all, ["a", "b", "libx", "liby", "libz"]);
-        // Exact: the de-duplicated union summed from `sizes` (liby counted once).
-        assert_eq!(size, 230);
+        // The computed set, shared dependency included (not the union of the cascades).
+        assert_eq!(all, ["a", "b", "libx", "liby", "libz", "shared"]);
+        // Exact: summed from the scan's `sizes`, then the plan's own for "shared".
+        assert_eq!(size, 237);
         assert!(size_exact);
         // Default No: Enter closes without an op.
         assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::None);
         assert!(a.popup.is_none());
         // y removes.
         a.handle_key(key(KeyCode::Enter));
+        a.set_removal_plan(Ok(plan(&["a", "b"])));
         let e = a.handle_key(ch('y'));
         assert_eq!(
             e,
@@ -483,12 +485,41 @@ mod tests {
     }
 
     #[test]
+    fn removal_plan_failure_or_stale_opens_no_confirm() {
+        let mut a = app();
+        open(&mut a);
+        move_to(&mut a, name_is("a"));
+        a.handle_key(ch(' '));
+        a.handle_key(key(KeyCode::Enter));
+        a.set_removal_plan(Err("db is locked".into()));
+        assert!(a.popup.is_none());
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("Couldn't work out what the removal takes: db is locked")
+        );
+        // A plan for a selection that has changed since is ignored.
+        a.handle_key(key(KeyCode::Enter));
+        move_to(&mut a, name_is("b"));
+        a.handle_key(ch(' '));
+        a.set_removal_plan(Ok(plan(&["a"])));
+        assert!(a.popup.is_none());
+        // So is one arriving after the view was left.
+        a.set_removal_plan(Ok(plan(&["a", "b"])));
+        assert!(a.popup.is_some());
+        a.popup = None;
+        a.handle_key(key(KeyCode::Esc));
+        a.set_removal_plan(Ok(plan(&["a", "b"])));
+        assert!(a.popup.is_none());
+    }
+
+    #[test]
     fn cant_stop_remove_popup() {
         let mut a = app();
         open(&mut a);
         move_to(&mut a, name_is("a"));
         a.handle_key(ch(' '));
         a.handle_key(key(KeyCode::Enter));
+        a.set_removal_plan(Ok(plan(&["a"])));
         a.handle_key(ch('y'));
         a.on_event(Event::Log {
             level: nichy_proto::LogLevel::Warning,

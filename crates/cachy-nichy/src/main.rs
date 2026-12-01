@@ -528,6 +528,17 @@ fn cleanup_scan(conf: &ArchUpdateConf) -> Result<nichy_core::cleanup::CleanupFac
     ))
 }
 
+/// The real `-Rs` set of the checked packages (blocking: opens the local db).
+fn compute_removal(names: &[String]) -> Result<nichy_core::cleanup::RemovalPlan, String> {
+    let (alpm, _) = nichy_alpm::open(&ConfPaths::default()).map_err(|e| e.to_string())?;
+    let dm = nichy_core::cleanup::display_manager_package(&alpm);
+    Ok(nichy_core::cleanup::removal_plan(
+        &alpm,
+        names,
+        dm.as_deref(),
+    ))
+}
+
 /// An event from the background service scan's helper. It is not a post-update
 /// operation: its `Finished` never reaches the app (it would end a running operation).
 fn scan_event(app: &mut App, ev: Event) -> Effect {
@@ -835,6 +846,7 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         cleanup_scan: None,
         cleanup_rescan: false,
         cleanup_stage: None,
+        removal_task: None,
         check: None,
         synced_db: None,
         foreign_check: None,
@@ -896,6 +908,8 @@ struct Tui {
     cleanup_rescan: bool,
     /// The cleanup view's unused-flatpak removal.
     cleanup_stage: Option<mpsc::Receiver<StageLine>>,
+    /// The removal set being worked out for the cleanup view's confirmation.
+    removal_task: Option<JoinHandle<Result<nichy_core::cleanup::RemovalPlan, String>>>,
     check: Option<JoinHandle<Result<CheckResult>>>,
     /// The last successful check's synced dbpath (inside `check_dir`, kept alive).
     synced_db: Option<PathBuf>,
@@ -1038,6 +1052,11 @@ impl Tui {
                     if std::mem::take(&mut self.cleanup_rescan) {
                         self.start_cleanup_scan();
                     }
+                    self.dirty = true;
+                }
+                r = join(&mut self.removal_task), if self.removal_task.is_some() => {
+                    self.removal_task = None;
+                    self.app.set_removal_plan(r.unwrap_or_else(|e| Err(e.to_string())));
                     self.dirty = true;
                 }
                 l = next_stage_line(&mut self.cleanup_stage), if self.cleanup_stage.is_some() => {
@@ -1610,6 +1629,14 @@ impl Tui {
                 }
                 Effect::CleanupScan => {
                     self.start_cleanup_scan();
+                    Effect::None
+                }
+                Effect::ComputeRemoval(names) => {
+                    // One at a time; a plan for an older selection is dropped by the app.
+                    if self.removal_task.is_none() {
+                        self.removal_task =
+                            Some(tokio::task::spawn_blocking(move || compute_removal(&names)));
+                    }
                     Effect::None
                 }
                 Effect::RemoveUnusedFlatpaks => {

@@ -75,8 +75,11 @@ pub fn optional_only(alpm: &Alpm) -> std::collections::BTreeSet<String> {
 }
 
 /// What `pacman -Rs` would remove for `targets`: the targets (in the order given, those
-/// installed), then every dependency that is installed as a dependency, is required by
-/// nothing outside the set and is not `protected`, sorted. Repeated until nothing new joins.
+/// installed), then, sorted, every package reachable through dependencies that is
+/// installed as a dependency, is not `protected` and is required by nothing outside the
+/// set. Like libalpm 16, it collects every such dependency first and then drops those
+/// still needed from outside until nothing changes, so a dependency cycle that only the
+/// targets keep alive goes too.
 pub fn removal_set(
     alpm: &Alpm,
     targets: &[String],
@@ -85,41 +88,53 @@ pub fn removal_set(
     use std::collections::BTreeSet;
     let db = alpm.localdb();
     let mut ordered: Vec<String> = Vec::new();
-    let mut set: BTreeSet<String> = BTreeSet::new();
+    let mut tset: BTreeSet<String> = BTreeSet::new();
     for t in targets {
-        if db.pkg(t.as_str()).is_ok() && set.insert(t.clone()) {
+        if db.pkg(t.as_str()).is_ok() && tset.insert(t.clone()) {
             ordered.push(t.clone());
         }
     }
+    // Every candidate reachable from the targets.
     let mut cascade: BTreeSet<String> = BTreeSet::new();
-    loop {
-        let mut added = Vec::new();
-        for name in &set {
-            let Ok(pkg) = db.pkg(name.as_str()) else {
+    let mut todo: Vec<String> = ordered.clone();
+    while let Some(name) = todo.pop() {
+        let Ok(pkg) = db.pkg(name.as_str()) else {
+            continue;
+        };
+        for dep in pkg.depends() {
+            let Some(d) = db.pkgs().find_satisfier(dep.to_string()) else {
                 continue;
             };
-            for dep in pkg.depends() {
-                let Some(d) = db.pkgs().find_satisfier(dep.to_string()) else {
-                    continue;
-                };
-                let dn = d.name();
-                if set.contains(dn)
-                    || added.iter().any(|a: &String| a == dn)
-                    || d.reason() != PackageReason::Depend
-                    || protected(dn)
-                    || !d.required_by().iter().all(|r| set.contains(r))
-                {
-                    continue;
-                }
-                added.push(dn.to_string());
+            let dn = d.name();
+            if tset.contains(dn)
+                || cascade.contains(dn)
+                || d.reason() != PackageReason::Depend
+                || protected(dn)
+            {
+                continue;
             }
+            cascade.insert(dn.to_string());
+            todo.push(dn.to_string());
         }
-        if added.is_empty() {
+    }
+    // Drop the ones something outside the set still needs, until stable.
+    loop {
+        let keep: Vec<String> = cascade
+            .iter()
+            .filter(|n| {
+                db.pkg(n.as_str()).is_ok_and(|p| {
+                    p.required_by()
+                        .iter()
+                        .any(|r| !tset.contains(r) && !cascade.contains(r))
+                })
+            })
+            .cloned()
+            .collect();
+        if keep.is_empty() {
             break;
         }
-        for a in added {
-            set.insert(a.clone());
-            cascade.insert(a);
+        for k in keep {
+            cascade.remove(&k);
         }
     }
     ordered.extend(cascade);

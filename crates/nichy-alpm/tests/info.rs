@@ -162,3 +162,101 @@ fn installed_at_least_uses_vercmp_on_the_local_db() {
     assert!(installed_at_least(&alpm, "cc", "9.9-1"));
     assert!(!installed_at_least(&alpm, "missing", "1-1"));
 }
+
+/// What libalpm itself plans for `pacman -Rs targets` (trans_remove after prepare with
+/// RECURSE), as a sorted list. Takes and releases the fixture's db lock.
+fn libalpm_rs_plan(s: &FakeSystem, targets: &[&str]) -> Vec<String> {
+    let (mut alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
+    alpm.trans_init(alpm::TransFlag::RECURSE | alpm::TransFlag::NO_SAVE)
+        .unwrap();
+    for t in targets {
+        let pkg = alpm.localdb().pkg(*t).unwrap();
+        alpm.trans_remove_pkg(pkg).unwrap();
+    }
+    alpm.trans_prepare().unwrap();
+    let mut plan: Vec<String> = alpm
+        .trans_remove()
+        .iter()
+        .map(|p| p.name().to_string())
+        .collect();
+    alpm.trans_release().unwrap();
+    plan.sort();
+    plan
+}
+
+fn rs(s: &FakeSystem, targets: &[&str]) -> Vec<String> {
+    let (alpm, _) = open(&ConfPaths {
+        conf: s.conf.clone(),
+        dbpath_override: None,
+    })
+    .unwrap();
+    let t: Vec<String> = targets.iter().map(|x| x.to_string()).collect();
+    removal_set(&alpm, &t, &|_| false)
+}
+
+fn sorted(mut v: Vec<String>) -> Vec<String> {
+    v.sort();
+    v
+}
+
+#[test]
+fn removal_set_diamond_takes_the_shared_dependency() {
+    // a and b both need c; removing both takes c, removing one alone doesn't.
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("a", "1-1").as_dep().dep("c"));
+    s.install_local(&FakePkg::new("b", "1-1").as_dep().dep("c"));
+    s.install_local(&FakePkg::new("c", "1-1").as_dep());
+    assert_eq!(rs(&s, &["a", "b"]), ["a", "b", "c"]);
+    assert_eq!(rs(&s, &["a"]), ["a"]);
+    assert_eq!(
+        sorted(rs(&s, &["a", "b"])),
+        libalpm_rs_plan(&s, &["a", "b"])
+    );
+    assert_eq!(sorted(rs(&s, &["a"])), libalpm_rs_plan(&s, &["a"]));
+}
+
+#[test]
+fn removal_set_follows_provides() {
+    // a needs "virt", which only impl provides; impl goes with a. b needs "virt2",
+    // provided by impl2, which explicit x needs too: impl2 stays.
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("a", "1-1").as_dep().dep("virt"));
+    s.install_local(&FakePkg::new("impl", "1-1").as_dep().provides("virt"));
+    s.install_local(&FakePkg::new("b", "1-1").as_dep().dep("virt2"));
+    s.install_local(&FakePkg::new("impl2", "1-1").as_dep().provides("virt2"));
+    s.install_local(&FakePkg::new("x", "1-1").dep("virt2"));
+    assert_eq!(rs(&s, &["a", "b"]), ["a", "b", "impl"]);
+    assert_eq!(
+        sorted(rs(&s, &["a", "b"])),
+        libalpm_rs_plan(&s, &["a", "b"])
+    );
+}
+
+#[test]
+fn removal_set_cycle_matches_libalpm() {
+    // a needs m; m and n need each other. libalpm's -Rs takes a cycle that only the
+    // targets keep alive, and so must we. A cycle through a target goes whole too.
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("a", "1-1").as_dep().dep("m"));
+    s.install_local(&FakePkg::new("m", "1-1").as_dep().dep("n"));
+    s.install_local(&FakePkg::new("n", "1-1").as_dep().dep("m"));
+    s.install_local(&FakePkg::new("t", "1-1").as_dep().dep("u"));
+    s.install_local(&FakePkg::new("u", "1-1").as_dep().dep("t"));
+    assert_eq!(rs(&s, &["a"]), ["a", "m", "n"]);
+    assert_eq!(sorted(rs(&s, &["a"])), libalpm_rs_plan(&s, &["a"]));
+    assert_eq!(rs(&s, &["t"]), ["t", "u"]);
+    assert_eq!(sorted(rs(&s, &["t"])), libalpm_rs_plan(&s, &["t"]));
+    assert_eq!(rs(&s, &["a", "m"]), ["a", "m", "n"]);
+    assert_eq!(
+        sorted(rs(&s, &["a", "m"])),
+        libalpm_rs_plan(&s, &["a", "m"])
+    );
+    // An explicit package needing n keeps the whole cycle.
+    s.install_local(&FakePkg::new("x", "1-1").dep("n"));
+    assert_eq!(rs(&s, &["a"]), ["a"]);
+    assert_eq!(sorted(rs(&s, &["a"])), libalpm_rs_plan(&s, &["a"]));
+}

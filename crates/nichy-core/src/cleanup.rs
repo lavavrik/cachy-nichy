@@ -68,6 +68,63 @@ fn candidates(
         .collect()
 }
 
+/// What removing a selection really takes, computed against the local db right before
+/// the confirmation opens. The helper's Plan (libalpm's own) still follows Proceed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovalPlan {
+    /// The selection, as asked for.
+    pub names: Vec<String>,
+    /// [`nichy_alpm::removal_set`] over the whole selection (protected filter on).
+    pub all: Vec<String>,
+    /// Installed size of each member of `all`, from the local db.
+    pub sizes: BTreeMap<String, u64>,
+    /// The first protected package in the unfiltered set: the removal is refused.
+    pub blocked_by: Option<String>,
+    /// Members of `all` that something staying installed optionally uses, with those users.
+    pub optional_for: Vec<(String, Vec<String>)>,
+}
+
+/// The first protected package `-Rs` of `names` would take, other than the names themselves.
+fn first_protected_in_cascade(alpm: &Alpm, names: &[String], dm: Option<&str>) -> Option<String> {
+    nichy_alpm::removal_set(alpm, names, &|_| false)
+        .into_iter()
+        .find(|n| !names.contains(n) && is_protected(n, dm))
+}
+
+/// The real removal set of `names` (see [`RemovalPlan`]).
+pub fn removal_plan(alpm: &Alpm, names: &[String], dm: Option<&str>) -> RemovalPlan {
+    let db = alpm.localdb();
+    let protected = |n: &str| is_protected(n, dm);
+    let all = nichy_alpm::removal_set(alpm, names, &protected);
+    let blocked_by = names
+        .iter()
+        .find(|n| protected(n))
+        .cloned()
+        .or_else(|| first_protected_in_cascade(alpm, names, dm));
+    let mut sizes = BTreeMap::new();
+    let mut optional_for = Vec::new();
+    for n in &all {
+        let Ok(p) = db.pkg(n.as_str()) else { continue };
+        sizes.insert(n.clone(), p.isize().max(0) as u64);
+        let users: Vec<String> = p
+            .optional_for()
+            .iter()
+            .filter(|u| !all.iter().any(|a| a == u))
+            .map(str::to_string)
+            .collect();
+        if !users.is_empty() {
+            optional_for.push((n.clone(), users));
+        }
+    }
+    RemovalPlan {
+        names: names.to_vec(),
+        all,
+        sizes,
+        blocked_by,
+        optional_for,
+    }
+}
+
 fn flatpak_unused(r: &dyn Runner) -> Option<Result<Vec<String>, String>> {
     match r.run(&["flatpak", "uninstall", "--unused"]) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -194,6 +251,27 @@ mod tests {
         );
         let c = candidates(&alpm, s(&["o"]), None);
         assert_eq!(c[0].optional_for, s(&["x"]));
+    }
+
+    #[test]
+    fn removal_plan_is_the_real_set_over_the_whole_selection() {
+        // a and b both need shared, so it only goes when both are removed; x is
+        // optional for explicit y.
+        let sys = FakeSystem::new();
+        sys.install_local(&FakePkg::new("a", "1-1").as_dep().dep("shared"));
+        sys.install_local(&FakePkg::new("b", "1-1").as_dep().dep("shared").dep("x"));
+        sys.install_local(&FakePkg::new("shared", "1-1").as_dep());
+        sys.install_local(&FakePkg::new("x", "1-1").as_dep());
+        sys.install_local(&FakePkg::new("y", "1-1").optdep("x: extra"));
+        let alpm = alpm_for(&sys);
+        let p = removal_plan(&alpm, &s(&["a", "b"]), None);
+        assert_eq!(p.names, s(&["a", "b"]));
+        assert_eq!(p.all, s(&["a", "b", "shared", "x"]));
+        assert_eq!(p.blocked_by, None);
+        let sz = "fixture\n".len() as u64;
+        assert_eq!(p.sizes.len(), 4);
+        assert!(p.sizes.values().all(|v| *v == sz));
+        assert_eq!(p.optional_for, vec![("x".to_string(), s(&["y"]))]);
     }
 
     struct Fake(HashMap<String, std::io::Result<(i32, String)>>);
