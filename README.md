@@ -52,7 +52,8 @@ the red icon opens cachy-nichy instead of the chain of y/N prompts.
   exact total size) and asks, defaulting to No. `k` keeps a package (marks it as
   explicitly installed) and `u` undoes that. Protected system packages (boot, firmware,
   network, audio, display manager and similar) are shown with a lock and are never
-  selectable, and the helper refuses to remove them. Removal goes through the same plan
+  selectable, and the helper refuses to remove them; so is a package whose removal would
+  take a protected one with it. Removal goes through the same plan
   popup and re-authentication as an update; unused flatpaks are removed as your user.
 
 ## Install

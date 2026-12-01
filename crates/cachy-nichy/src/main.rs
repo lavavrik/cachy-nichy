@@ -876,6 +876,7 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         cleanup_stage: None,
         cleanup_flatpak: FlatpakRemoval::default(),
         removal_task: None,
+        removal_next: None,
         check: None,
         synced_db: None,
         foreign_check: None,
@@ -941,6 +942,8 @@ struct Tui {
     cleanup_flatpak: FlatpakRemoval,
     /// The removal set being worked out for the cleanup view's confirmation.
     removal_task: Option<JoinHandle<Result<nichy_core::cleanup::RemovalPlan, String>>>,
+    /// Asked for while `removal_task` ran; started when it ends.
+    removal_next: Option<Vec<String>>,
     check: Option<JoinHandle<Result<CheckResult>>>,
     /// The last successful check's synced dbpath (inside `check_dir`, kept alive).
     synced_db: Option<PathBuf>,
@@ -1088,6 +1091,9 @@ impl Tui {
                 r = join(&mut self.removal_task), if self.removal_task.is_some() => {
                     self.removal_task = None;
                     self.app.set_removal_plan(r.unwrap_or_else(|e| Err(e.to_string())));
+                    if let Some(names) = self.removal_next.take() {
+                        self.apply(Effect::ComputeRemoval(names)).await?;
+                    }
                     self.dirty = true;
                 }
                 l = next_stage_line(&mut self.cleanup_stage), if self.cleanup_stage.is_some() => {
@@ -1660,8 +1666,11 @@ impl Tui {
                     Effect::None
                 }
                 Effect::ComputeRemoval(names) => {
-                    // One at a time; a plan for an older selection is dropped by the app.
-                    if self.removal_task.is_none() {
+                    // One at a time; a newer request runs when it ends (the app drops a
+                    // plan for a selection that has changed since).
+                    if self.removal_task.is_some() {
+                        self.removal_next = Some(names);
+                    } else {
                         self.removal_task =
                             Some(tokio::task::spawn_blocking(move || compute_removal(&names)));
                     }
