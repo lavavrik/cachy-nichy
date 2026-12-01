@@ -76,6 +76,8 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
         Popup::CantStop => {
             let msg = match &app.screen {
                 Screen::Running(rs) => rs.cant_stop_text(),
+                // Only a removal is refused there.
+                Screen::Cleanup(_) => nichy_proto::CANT_STOP_REMOVE.to_string(),
                 _ => CANT_STOP_MESSAGE.to_string(),
             };
             (" Can't stop ".into(), vec![Line::from(msg)])

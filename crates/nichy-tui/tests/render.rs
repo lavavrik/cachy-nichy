@@ -1740,6 +1740,15 @@ fn failed_scan_replaces_the_loading_line() {
 }
 
 #[test]
+fn cant_stop_on_cleanup_names_the_removal() {
+    let mut a = cleanup_app();
+    a.popup = Some(Popup::CantStop);
+    let t = text(&a, 140, 30);
+    assert!(t.contains("packages are being removed"), "{t}");
+    assert!(!t.contains(CANT_STOP_MESSAGE), "{t}");
+}
+
+#[test]
 fn confirm_remove_lists_all() {
     let mut a = cleanup_app();
     a.popup = Some(Popup::ConfirmRemove {
