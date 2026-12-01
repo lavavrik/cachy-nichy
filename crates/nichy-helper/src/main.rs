@@ -18,7 +18,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nichy_proto::{
-    CANT_STOP, Event, LogLevel, PROTO_VERSION, Planned, Request, read_line, write_line,
+    CANT_STOP, CANT_STOP_REMOVE, Event, LogLevel, PROTO_VERSION, Planned, Request, read_line,
+    write_line,
 };
 
 pub(crate) const CANCELLED: &str = "Cancelled";
@@ -114,6 +115,8 @@ pub(crate) struct Gate {
     pub(crate) phase: Phase,
     /// The libalpm handle, set while the handle exists (cleared before it is freed).
     pub(crate) handle: *mut alpm_sys::alpm_handle_t,
+    /// The transaction removes packages (changes the Committing refusal text).
+    pub(crate) removing: bool,
 }
 
 // The pointer is only used under the mutex, and only for alpm_unlock right before _exit.
@@ -207,7 +210,7 @@ fn stop(out: &Out, shared: &Shared, tx: &Sender<Msg>, why: Stop) {
             unsafe { libc::_exit(1) }
         }
         Phase::Committing | Phase::Operating | Phase::Done => {
-            if let Some(line) = refusal(g.phase, why) {
+            if let Some(line) = refusal(g.phase, why, g.removing) {
                 out.log(LogLevel::Warning, line);
             }
         }
@@ -222,8 +225,10 @@ fn stop(out: &Out, shared: &Shared, tx: &Sender<Msg>, why: Stop) {
 }
 
 /// What to log when a stop is refused in `phase` (None: ignored silently or not refused).
-fn refusal(phase: Phase, why: Stop) -> Option<String> {
+/// `removing`: the transaction removes packages.
+fn refusal(phase: Phase, why: Stop, removing: bool) -> Option<String> {
     match (phase, why) {
+        (Phase::Committing, _) if removing => Some(CANT_STOP_REMOVE.into()),
         (Phase::Committing, Stop::Request(_)) => Some(CANT_STOP.into()),
         (Phase::Committing, Stop::Signal(sig)) => Some(format!(
             "Ignoring signal {sig}: packages are being installed."
@@ -371,6 +376,7 @@ fn run(conf: &std::path::Path, out: &Arc<Out>, shared: &Arc<Shared>, rx: Receive
             Ok(done)
         }
         Request::RemovePackages { names } => {
+            nichy_post::check_package_names(&names)?;
             txn::run_transaction(conf, txn::Kind::Remove { names }, out, shared, &rx)?;
             shared.set_phase(Phase::Done);
             Ok(vec![])
@@ -475,12 +481,13 @@ fn post_op(
             ops::restore(std::path::Path::new(ops::BACKUP_ROOT), &original)
         }
         Request::SetReason { names, explicit } => {
-            let (mut alpm, _) = nichy_alpm::open(&nichy_alpm::ConfPaths {
+            nichy_post::check_package_names(&names)?;
+            let (mut alpm, pconf) = nichy_alpm::open(&nichy_alpm::ConfPaths {
                 conf: conf.to_path_buf(),
                 dbpath_override: None,
             })
             .map_err(|e| format!("{e:#}"))?;
-            ops::set_reason(&mut alpm, &names, explicit, &emit)
+            ops::set_reason(&mut alpm, &names, explicit, &pconf.hold_pkg, &emit)
         }
         other => Err(format!("Unexpected request: {other:?}")),
     }
@@ -500,6 +507,7 @@ fn main() {
         gate: Mutex::new(Gate {
             phase: Phase::Idle,
             handle: std::ptr::null_mut(),
+            removing: false,
         }),
     });
     let (tx, rx) = mpsc::channel();
@@ -525,23 +533,32 @@ mod tests {
     fn refusals_name_what_is_running() {
         let cancel = Stop::Request(StopRequest::Cancel);
         assert_eq!(
-            refusal(Phase::Committing, cancel).as_deref(),
+            refusal(Phase::Committing, cancel, false).as_deref(),
             Some(CANT_STOP)
         );
         assert_eq!(
-            refusal(Phase::Committing, Stop::Signal(15)).as_deref(),
+            refusal(Phase::Committing, Stop::Signal(15), false).as_deref(),
             Some("Ignoring signal 15: packages are being installed.")
         );
         for why in [cancel, Stop::Request(StopRequest::Abort), Stop::Signal(2)] {
             assert_eq!(
-                refusal(Phase::Operating, why).as_deref(),
+                refusal(Phase::Operating, why, false).as_deref(),
                 Some(OP_CANT_STOP)
             );
+            // During a removal's commit every stop gets the removal text.
+            assert_eq!(
+                refusal(Phase::Committing, why, true).as_deref(),
+                Some(CANT_STOP_REMOVE)
+            );
         }
+        assert_eq!(
+            CANT_STOP_REMOVE,
+            "Can't stop now: packages are being removed. Stopping here could leave the system broken."
+        );
         assert_eq!(
             OP_CANT_STOP,
             "Can't stop now: this step is already running."
         );
-        assert_eq!(refusal(Phase::Done, cancel), None);
+        assert_eq!(refusal(Phase::Done, cancel, false), None);
     }
 }

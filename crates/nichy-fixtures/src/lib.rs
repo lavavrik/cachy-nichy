@@ -208,6 +208,13 @@ impl FakeSystem {
         self.add_server(repo, &url);
     }
 
+    /// Sets pacman.conf's `HoldPkg` to `names`.
+    pub fn hold_pkg(&self, names: &[&str]) {
+        let text = fs::read_to_string(&self.conf).unwrap();
+        let line = format!("[options]\nHoldPkg = {}\n", names.join(" "));
+        fs::write(&self.conf, text.replacen("[options]\n", &line, 1)).unwrap();
+    }
+
     /// Append a `[repo]` section with the given `Server` (no-op if already present).
     pub fn add_server(&self, repo: &str, url: &str) {
         let text = fs::read_to_string(&self.conf).unwrap();

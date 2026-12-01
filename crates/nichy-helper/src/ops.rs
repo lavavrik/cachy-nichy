@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use alpm::{Alpm, PackageReason, TransFlag};
 use nichy_post::{
-    DM_UNITS, account_db_refusal, is_account_db, is_network_unit, parse_checkservices,
-    placed_without_backup, protected_reason_refusal, replace_risk, symlink_refusal,
+    DM_UNITS, account_db_refusal, hold_pkg_reason_refusal, is_account_db, is_network_unit,
+    parse_checkservices, placed_without_backup, protected_reason_refusal, replace_risk,
+    symlink_refusal,
 };
 use nichy_proto::{Event, LogLevel, PacnewAction};
 
@@ -738,18 +739,20 @@ pub fn enable_modules_cleanup(sys: &dyn Sys, out: &dyn Fn(Event)) {
 
 /// `pacman -D --asexplicit` (`explicit`) or `--asdeps` for `names`. Like pacman, holds the
 /// db lock through an empty transaction while it writes the local db, so no other package
-/// manager runs meanwhile. Every name is checked (installed; a protected package is never
-/// made a dependency) after taking the lock and before anything changes.
+/// manager runs meanwhile. Every name is checked (installed; a protected package or a
+/// pacman.conf `HoldPkg` entry (`hold`) is never made a dependency) after taking the lock
+/// and before anything changes.
 pub fn set_reason(
     alpm: &mut Alpm,
     names: &[String],
     explicit: bool,
+    hold: &[String],
     out: &dyn Fn(Event),
 ) -> Result<(), String> {
     let lockfile = alpm.lockfile().to_string();
     alpm.trans_init(TransFlag::NONE)
         .map_err(|e| crate::txn::describe(&crate::txn::alpm_failure(e, &lockfile), &[]))?;
-    let res = set_reason_locked(alpm, names, explicit, out);
+    let res = set_reason_locked(alpm, names, explicit, hold, out);
     if let Err(e) = alpm.trans_release() {
         log(
             out,
@@ -764,6 +767,7 @@ fn set_reason_locked(
     alpm: &Alpm,
     names: &[String],
     explicit: bool,
+    hold: &[String],
     out: &dyn Fn(Event),
 ) -> Result<(), String> {
     let db = alpm.localdb();
@@ -778,12 +782,16 @@ fn set_reason_locked(
         {
             return Err(protected_reason_refusal(bad));
         }
+        if let Some(bad) = names.iter().find(|n| nichy_post::is_held_pkg(n, hold)) {
+            return Err(hold_pkg_reason_refusal(bad));
+        }
     }
     let (reason, what) = if explicit {
         (PackageReason::Explicit, "explicitly installed")
     } else {
         (PackageReason::Depend, "a dependency")
     };
+    let mut changed: Vec<&str> = Vec::new();
     for name in names {
         let pkg = db
             .pkg(name.as_str())
@@ -791,8 +799,17 @@ fn set_reason_locked(
         if pkg.reason() == reason {
             continue;
         }
-        pkg.set_reason(reason)
-            .map_err(|e| format!("Couldn't change the install reason of {name}: {e}"))?;
+        if let Err(e) = pkg.set_reason(reason) {
+            return Err(if changed.is_empty() {
+                format!("Couldn't change the install reason of {name}: {e}")
+            } else {
+                format!(
+                    "Changed {} before failing on {name}: {e}",
+                    changed.join(", ")
+                )
+            });
+        }
+        changed.push(name);
         if let Err(e) = alpm.log_action("cachy-nichy", format!("marked {name} as {what}\n")) {
             log(
                 out,

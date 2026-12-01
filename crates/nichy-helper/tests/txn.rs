@@ -1124,8 +1124,111 @@ fn remove_orphan_and_cascade_after_plan() {
         )),
         "{evs:#?}"
     );
-    let log = std::fs::read_to_string(s.dir.path().join("pacman.log")).unwrap();
-    assert!(log.contains("[cachy-nichy] removing leftover"), "{log}");
+    // The log line names what was actually removed, cascade included.
+    let log = pacman_log(&s);
+    let line = log
+        .lines()
+        .find(|l| l.contains("[cachy-nichy] removing "))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(
+        line.contains("leftover") && line.contains("libdeep"),
+        "{line}"
+    );
+}
+
+/// The fixture's pacman.log ("" when nothing was ever logged).
+fn pacman_log(s: &FakeSystem) -> String {
+    std::fs::read_to_string(s.dir.path().join("pacman.log")).unwrap_or_default()
+}
+
+#[test]
+fn remove_refuses_hold_pkg_in_plan() {
+    let s = FakeSystem::new();
+    s.hold_pkg(&["glibc"]);
+    s.install_local(&FakePkg::new("leftover", "1.0-1").as_dep().dep("glibc"));
+    s.install_local(&FakePkg::new("glibc", "2.0-1").as_dep());
+    let evs = drive(&s.conf, remove(&["leftover"]));
+    assert_eq!(
+        finished(&evs),
+        (
+            false,
+            Some("Refusing to remove glibc: pacman.conf lists it in HoldPkg.".into()),
+            vec![]
+        ),
+        "{evs:#?}"
+    );
+    assert!(remove_plan(&evs).is_none());
+    assert!(installed(&s, "leftover-1.0-1"));
+    assert!(installed(&s, "glibc-2.0-1"));
+    assert!(!s.dbpath.join("db.lck").exists());
+    assert!(!pacman_log(&s).contains("removing"));
+}
+
+#[test]
+fn remove_refuses_the_running_display_manager() {
+    let s = FakeSystem::new();
+    // This system's display manager is mydm (not on the fixed list); gdm is just a package.
+    s.install_local(
+        &FakePkg::new("mydm", "1-1")
+            .as_dep()
+            .file("usr/lib/systemd/system/mydm.service", b"u"),
+    );
+    s.install_local(&FakePkg::new("gdm", "1-1").as_dep());
+    let units = s.root.join("etc/systemd/system");
+    std::fs::create_dir_all(&units).unwrap();
+    std::os::unix::fs::symlink(
+        "/usr/lib/systemd/system/mydm.service",
+        units.join("display-manager.service"),
+    )
+    .unwrap();
+    let evs = drive(&s.conf, remove(&["mydm"]));
+    assert_eq!(
+        finished(&evs),
+        (
+            false,
+            Some("Refusing to remove mydm: it's part of the protected system set.".into()),
+            vec![]
+        ),
+        "{evs:#?}"
+    );
+    assert!(installed(&s, "mydm-1-1"));
+    let evs = drive(&s.conf, remove(&["gdm"]));
+    assert!(finished(&evs).0, "{evs:#?}");
+    assert!(!installed(&s, "gdm-1-1"));
+}
+
+#[test]
+fn remove_refuses_names_with_control_chars_or_whitespace() {
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("leftover", "1.0-1").as_dep());
+    for (bad, shown) in [("leftover\nfake", "leftover\\nfake"), ("a b", "a b")] {
+        let evs = drive(&s.conf, remove(&["leftover", bad]));
+        assert_eq!(
+            finished(&evs),
+            (
+                false,
+                Some(format!("Refusing: {shown} isn't a valid package name.")),
+                vec![]
+            )
+        );
+        assert!(remove_plan(&evs).is_none());
+        assert!(
+            !evs.iter().any(|e| matches!(e, Event::Stage { .. })),
+            "{evs:#?}"
+        );
+        let evs = set_reason(&s, &[bad], true);
+        assert_eq!(
+            finished(&evs),
+            (
+                false,
+                Some(format!("Refusing: {shown} isn't a valid package name.")),
+                vec![]
+            )
+        );
+    }
+    assert!(installed(&s, "leftover-1.0-1"));
+    assert_eq!(pacman_log(&s), "");
+    assert!(!s.dbpath.join("db.lck").exists());
 }
 
 #[test]
@@ -1214,6 +1317,7 @@ fn remove_abort_at_plan_changes_nothing() {
     });
     assert_eq!(finished(&evs), (false, Some("Cancelled".into()), vec![]));
     assert!(!status.success());
+    assert!(!pacman_log(&s).contains("removing"), "{}", pacman_log(&s));
     // Input closing at the plan is a clean failure.
     let (evs, status) = drive_with(&s.conf, |e| match e {
         Event::Hello { .. } => Act::Send(Request::RemovePackages {
@@ -1226,6 +1330,7 @@ fn remove_abort_at_plan_changes_nothing() {
     assert!(!status.success());
     assert!(installed(&s, "leftover-1.0-1"));
     assert!(!s.dbpath.join("db.lck").exists());
+    assert!(!pacman_log(&s).contains("removing"));
 }
 
 fn set_reason(s: &FakeSystem, names: &[&str], explicit: bool) -> Vec<Event> {
@@ -1272,6 +1377,21 @@ fn set_reason_explicit_and_back() {
     assert!(!is_dep(&s, "sudo-1.0-1"));
     assert!(!is_dep(&s, "libfoo-1.0-1"));
 
+    // pacman.conf's HoldPkg is never made a dependency either.
+    s.hold_pkg(&["libfoo"]);
+    let evs = set_reason(&s, &["libfoo"], false);
+    assert_eq!(
+        finished(&evs),
+        (
+            false,
+            Some("Refusing to change libfoo: pacman.conf lists it in HoldPkg.".into()),
+            vec![]
+        )
+    );
+    assert!(!is_dep(&s, "libfoo-1.0-1"));
+    let text = std::fs::read_to_string(&s.conf).unwrap();
+    std::fs::write(&s.conf, text.replacen("HoldPkg = libfoo\n", "", 1)).unwrap();
+
     // Unknown names fail, also before anything changes.
     let evs = set_reason(&s, &["libfoo", "ghost"], false);
     assert_eq!(
@@ -1294,4 +1414,27 @@ fn set_reason_explicit_and_back() {
     );
     assert!(!is_dep(&s, "libfoo-1.0-1"));
     assert!(s.dbpath.join("db.lck").exists());
+}
+
+#[test]
+fn set_reason_failure_names_what_already_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = FakeSystem::new();
+    s.install_local(&FakePkg::new("liba", "1-1").as_dep());
+    s.install_local(&FakePkg::new("libb", "1-1").as_dep());
+    // libalpm can't rewrite libb's desc.
+    let desc = s.dbpath.join("local/libb-1-1/desc");
+    std::fs::set_permissions(&desc, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let evs = set_reason(&s, &["liba", "libb"], true);
+    std::fs::set_permissions(&desc, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (ok, error, _) = finished(&evs);
+    assert!(!ok);
+    let error = error.unwrap();
+    assert!(
+        error.starts_with("Changed liba before failing on libb: "),
+        "{error}"
+    );
+    assert!(!is_dep(&s, "liba-1-1"));
+    assert!(is_dep(&s, "libb-1-1"));
+    assert!(!s.dbpath.join("db.lck").exists());
 }

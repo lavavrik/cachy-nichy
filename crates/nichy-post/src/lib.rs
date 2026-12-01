@@ -548,6 +548,46 @@ pub fn protected_refusal(pkg: &str) -> String {
     format!("Refusing to remove {pkg}: it's part of the protected system set.")
 }
 
+/// Whether `name` matches one of pacman.conf's `HoldPkg` entries. pacman matches them
+/// with fnmatch; package names have no `/` or `[`, so `*` and `?` are enough.
+pub fn is_held_pkg(name: &str, hold: &[String]) -> bool {
+    fn glob(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => glob(&p[1..], n) || (!n.is_empty() && glob(p, &n[1..])),
+            (Some(b'?'), Some(_)) => glob(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a == b => glob(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    hold.iter().any(|h| glob(h.as_bytes(), name.as_bytes()))
+}
+
+/// Why a removal is refused when its plan contains a pacman.conf `HoldPkg` entry.
+pub fn hold_pkg_refusal(pkg: &str) -> String {
+    format!("Refusing to remove {pkg}: pacman.conf lists it in HoldPkg.")
+}
+
+/// Why marking a pacman.conf `HoldPkg` entry as a dependency is refused.
+pub fn hold_pkg_reason_refusal(pkg: &str) -> String {
+    format!("Refusing to change {pkg}: pacman.conf lists it in HoldPkg.")
+}
+
+/// Package names from the TUI end up in the root helper's log lines: refuse any with a
+/// control character or whitespace before using them at all.
+pub fn check_package_names(names: &[String]) -> Result<(), String> {
+    match names
+        .iter()
+        .find(|n| n.chars().any(|c| c.is_control() || c.is_whitespace()))
+    {
+        Some(bad) => Err(format!(
+            "Refusing: {} isn't a valid package name.",
+            bad.escape_debug()
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Why marking a protected package as a dependency is refused (it would then show up as
 /// something the cleanup view can remove).
 pub fn protected_reason_refusal(pkg: &str) -> String {
@@ -573,6 +613,18 @@ pub fn parse_flatpak_unused(stdout: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hold_pkg_globs_like_pacman() {
+        let hold = vec!["glibc".to_string(), "linux*".to_string(), "a?c".to_string()];
+        for n in ["glibc", "linux", "linux-zen", "abc"] {
+            assert!(is_held_pkg(n, &hold), "{n}");
+        }
+        for n in ["glibc2", "xlinux", "ac", "abcd"] {
+            assert!(!is_held_pkg(n, &hold), "{n}");
+        }
+        assert!(!is_held_pkg("x", &[]));
+    }
+
     use super::*;
 
     #[test]

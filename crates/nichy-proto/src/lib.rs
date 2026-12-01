@@ -9,6 +9,10 @@ pub const PROTO_VERSION: u32 = 4;
 pub const CANT_STOP: &str =
     "Can't stop now: packages are being installed. Stopping here could leave the system broken.";
 
+/// As [`CANT_STOP`], while packages are being removed.
+pub const CANT_STOP_REMOVE: &str =
+    "Can't stop now: packages are being removed. Stopping here could leave the system broken.";
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {

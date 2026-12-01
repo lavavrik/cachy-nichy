@@ -507,6 +507,7 @@ impl Drop for Registered<'_> {
         let mut g = lock(&self.0.gate);
         g.phase = Phase::Done;
         g.handle = std::ptr::null_mut();
+        g.removing = false;
     }
 }
 
@@ -576,12 +577,15 @@ pub fn run_transaction(
             "Refusing to install {bad}: only kernel-modules-hook can be installed from here"
         ));
     }
+    if let Kind::Remove { names } = &kind {
+        nichy_post::check_package_names(names)?;
+    }
     let empty = Vec::new();
     let ignore: &[String] = match &kind {
         Kind::SysUpgrade { ignore } => ignore,
         Kind::Install { .. } | Kind::Remove { .. } => &empty,
     };
-    let (mut alpm, _) = open(&ConfPaths {
+    let (mut alpm, pconf) = open(&ConfPaths {
         conf: conf.to_path_buf(),
         dbpath_override: None,
     })
@@ -622,19 +626,19 @@ pub fn run_transaction(
         cb.on_download(file, ev)
     });
     alpm.set_question_cb(cb.clone(), |q, cb: &mut Rc<Cb>| cb.on_question(q));
+    // A removal logs what it removes right before committing, once the user has seen and
+    // accepted the plan (see prepare_and_commit).
     let action = match &kind {
-        Kind::SysUpgrade { .. } => "starting full system upgrade\n".to_string(),
-        Kind::Install { names } => format!("installing {}\n", names.join(" ")),
-        Kind::Remove { names } => format!("removing {}\n", names.join(" ")),
+        Kind::SysUpgrade { .. } => Some("starting full system upgrade\n".to_string()),
+        Kind::Install { names } => Some(format!("installing {}\n", names.join(" "))),
+        Kind::Remove { .. } => None,
     };
-    if let Err(e) = alpm.log_action("cachy-nichy", action) {
-        out.log(
-            LogLevel::Warning,
-            format!("Could not write to the pacman log: {e}"),
-        );
+    if let Some(action) = action {
+        log_action(&alpm, out, action);
     }
     let lockfile = alpm.lockfile().to_string();
     let _registered = Registered::new(shared, raw);
+    lock(&shared.gate).removing = matches!(kind, Kind::Remove { .. });
 
     // Sync, for the upgrade only. An install uses the dbs as they are (like `pacman -S`):
     // the upgrade before it has just synced them, and syncing without upgrading would
@@ -660,7 +664,15 @@ pub fn run_transaction(
     };
     alpm.trans_init(flags)
         .map_err(|e| describe(&alpm_failure(e, &lockfile), ignore))?;
-    let res = prepare_and_commit(&mut alpm, &kind, &cb, rx, ignore, &lockfile);
+    let res = prepare_and_commit(
+        &mut alpm,
+        &kind,
+        &cb,
+        rx,
+        ignore,
+        &pconf.hold_pkg,
+        &lockfile,
+    );
     shared.set_phase(Phase::Done);
     if let Err(e) = alpm.trans_release() {
         out.log(
@@ -671,12 +683,23 @@ pub fn run_transaction(
     res
 }
 
+fn log_action(alpm: &Alpm, out: &Out, action: String) {
+    if let Err(e) = alpm.log_action("cachy-nichy", action) {
+        out.log(
+            LogLevel::Warning,
+            format!("Could not write to the pacman log: {e}"),
+        );
+    }
+}
+
+/// `hold`: pacman.conf's HoldPkg; a removal never takes any of them.
 fn prepare_and_commit(
     alpm: &mut Alpm,
     kind: &Kind,
     cb: &Cb,
     rx: &Receiver<Msg>,
     ignore: &[String],
+    hold: &[String],
     lockfile: &str,
 ) -> Result<Vec<Planned>, String> {
     match kind {
@@ -735,6 +758,13 @@ fn prepare_and_commit(
         if let Some(bad) = first_protected(planned.iter().map(|p| p.name()), dm.as_deref()) {
             return Err(nichy_post::protected_refusal(bad));
         }
+        // pacman asks before removing a HoldPkg; we don't remove them at all.
+        if let Some(bad) = planned
+            .iter()
+            .find(|p| nichy_post::is_held_pkg(p.name(), hold))
+        {
+            return Err(nichy_post::hold_pkg_refusal(bad.name()));
+        }
         // A removal never installs anything.
         if !alpm.trans_add().is_empty() {
             return Err("Refusing to remove: the plan would also install packages".into());
@@ -788,7 +818,15 @@ fn prepare_and_commit(
             }
         }
     }
-    cb.shared.set_phase(Phase::Downloading);
+    // A removal downloads nothing, so it goes straight to Committing: from here on stops
+    // are refused (and the process never exits with packages half removed). An install or
+    // upgrade can still be stopped while it downloads.
+    let removing = matches!(kind, Kind::Remove { .. });
+    cb.shared.set_phase(if removing {
+        Phase::Committing
+    } else {
+        Phase::Downloading
+    });
     // A Cancel sent right after Proceed was queued before the phase change; honour it.
     while let Ok(m) = rx.try_recv() {
         match m {
@@ -802,6 +840,10 @@ fn prepare_and_commit(
                 format!("Ignoring unexpected request: {other:?}"),
             ),
         }
+    }
+    if removing {
+        let names: Vec<&str> = alpm.trans_remove().iter().map(|p| p.name()).collect();
+        log_action(alpm, &cb.out, format!("removing {}\n", names.join(" ")));
     }
     let committed = alpm.trans_commit();
     cb.shared.set_phase(Phase::Done);
