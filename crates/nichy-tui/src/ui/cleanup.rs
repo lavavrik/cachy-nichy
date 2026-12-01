@@ -49,7 +49,7 @@ fn row_text(c: &CleanupState, row: &Row) -> String {
             };
             let name = display_safe(&cand.name);
             let mark = if cand.protected {
-                "🔒".to_string()
+                "🔒 ".to_string()
             } else if c.selected.contains(&cand.name) {
                 "[x]".to_string()
             } else {
@@ -76,7 +76,7 @@ fn row_text(c: &CleanupState, row: &Row) -> String {
                 format::bytes(d.bytes),
                 d.candidates
             ),
-            _ => "⌫ package cache".to_string(),
+            _ => String::new(),
         },
         Row::Flatpak => {
             let ids = c.flatpak_ids();
@@ -127,7 +127,27 @@ pub(super) fn draw(f: &mut Frame, app: &App, c: &CleanupState, body: Rect) {
         );
         return;
     }
-    if c.rows.is_empty() {
+    let scan_errs: Vec<String> = c
+        .facts
+        .as_ref()
+        .map(|f| {
+            let mut v = Vec::new();
+            if let Err(e) = &f.cache {
+                v.push(format!(
+                    "Couldn't check the package cache: {}",
+                    display_safe(e)
+                ));
+            }
+            if let Some(Err(e)) = &f.flatpak_unused {
+                v.push(format!(
+                    "Couldn't check unused flatpaks: {}",
+                    display_safe(e)
+                ));
+            }
+            v
+        })
+        .unwrap_or_default();
+    if c.rows.is_empty() && scan_errs.is_empty() {
         let text = format::truncate(" Nothing to clean up.", w);
         f.render_widget(Paragraph::new(Span::styled(text, t.style(Token::Ok))), list);
         return;
@@ -156,9 +176,16 @@ pub(super) fn draw(f: &mut Frame, app: &App, c: &CleanupState, body: Rect) {
             sel_at = (start, lines.len() - start);
         }
     }
+    for e in &scan_errs {
+        let text = format::truncate(&format!(" {e}"), w);
+        lines.push(Line::from(Span::styled(text, t.style(Token::Warn))));
+    }
     let h = usize::from(list.height);
     let end = sel_at.0 + sel_at.1;
-    let top = end.saturating_sub(h).min(lines.len().saturating_sub(h));
+    let top = end
+        .saturating_sub(h)
+        .min(sel_at.0)
+        .min(lines.len().saturating_sub(h));
     let shown: Vec<Line> = lines.into_iter().skip(top).take(h).collect();
     f.render_widget(Paragraph::new(shown), list);
 }

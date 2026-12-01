@@ -1762,3 +1762,108 @@ fn cleanup_renders_small() {
     render(&a, 20, 5);
     render(&a, 50, 12);
 }
+
+fn footer(a: &App) -> String {
+    render(a, 100, 30).last().unwrap().clone()
+}
+
+fn count_text(a: &App) -> String {
+    text(a, 100, 30)
+}
+
+#[test]
+fn scan_errors_are_shown_and_block_empty_state() {
+    let mut a = cleanup_app();
+    if let Some(f) = &mut cleanup_mut(&mut a).facts {
+        f.orphans.clear();
+        f.optional_only.clear();
+        f.cache = Err("pacman\x1b broke".into());
+        f.flatpak_unused = Some(Err("no flatpak".into()));
+    }
+    let c = cleanup_mut(&mut a);
+    let f = c.facts.take().unwrap();
+    c.set_facts(f);
+    let t = count_text(&a);
+    assert!(
+        t.contains("Couldn't check the package cache: pacman  broke"),
+        "{t}"
+    );
+    assert!(
+        t.contains("Couldn't check unused flatpaks: no flatpak"),
+        "{t}"
+    );
+    assert!(!t.contains("Nothing to clean up."), "{t}");
+    assert!(!t.contains('\x1b'));
+    // No failure and nothing found: the empty state.
+    let c = cleanup_mut(&mut a);
+    let mut f = c.facts.take().unwrap();
+    f.cache = Ok(CacheDry {
+        candidates: 0,
+        bytes: 0,
+    });
+    f.flatpak_unused = None;
+    c.set_facts(f);
+    assert!(count_text(&a).contains("Nothing to clean up."));
+}
+
+#[test]
+fn selected_row_stays_visible_in_long_list() {
+    let mut a = cleanup_app();
+    let c = cleanup_mut(&mut a);
+    let mut f = c.facts.take().unwrap();
+    f.orphans = (0..30)
+        .map(|i| cand(&format!("pkg{i:02}"), &[], &[], false))
+        .collect();
+    f.cache = Err("x".into());
+    c.set_facts(f);
+    let c = cleanup_mut(&mut a);
+    c.sel = c
+        .rows
+        .iter()
+        .position(|r| matches!(r, nichy_tui::cleanup::Row::Orphan(29)))
+        .unwrap();
+    for h in [8, 5] {
+        let t = text(&a, 100, h);
+        assert!(t.contains("pkg29"), "{h}: {t}");
+    }
+    assert!(!text(&a, 100, 8).contains("pkg00"));
+}
+
+#[test]
+fn cleanup_footer_follows_the_row() {
+    let mut a = cleanup_app();
+    let at = |a: &mut App, i: usize| cleanup_mut(a).sel = i;
+    at(&mut a, 3); // protected
+    let f = footer(&a);
+    assert!(
+        !f.contains("space select") && !f.contains("k keep") && f.contains("esc back"),
+        "{f}"
+    );
+    at(&mut a, 7); // cache
+    let f = footer(&a);
+    assert!(f.contains("enter remove") && !f.contains("space"), "{f}");
+    cleanup_mut(&mut a).kept_this_session.insert("zed".into());
+    cleanup_mut(&mut a).rebuild();
+    let c = cleanup_mut(&mut a);
+    c.sel = c.rows.len() - 1;
+    let f = footer(&a);
+    assert!(f.contains("u undo") && !f.contains("enter"), "{f}");
+    at(&mut a, 1);
+    assert!(!footer(&a).contains("enter remove"));
+    cleanup_mut(&mut a).selected.insert("alpha".into());
+    let f = footer(&a);
+    assert!(
+        f.contains("enter remove") && f.contains("(1 selected)"),
+        "{f}"
+    );
+}
+
+#[test]
+fn busy_line_remove_and_keep() {
+    use nichy_tui::cleanup::CleanupOp;
+    let mut a = cleanup_app();
+    cleanup_mut(&mut a).op = Some(CleanupOp::Remove(vec!["alpha".into()]));
+    assert!(text(&a, 100, 30).contains("Removing…"));
+    cleanup_mut(&mut a).op = Some(CleanupOp::Keep(vec!["alpha".into()]));
+    assert!(text(&a, 100, 30).contains("Keeping…"));
+}
