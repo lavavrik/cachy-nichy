@@ -515,6 +515,19 @@ fn post_scan(
     )
 }
 
+/// The unprivileged cleanup scan (blocking: opens the local db, runs paccache and
+/// flatpak dry runs).
+fn cleanup_scan(conf: &ArchUpdateConf) -> Result<nichy_core::cleanup::CleanupFacts, String> {
+    let (alpm, _) = nichy_alpm::open(&ConfPaths::default()).map_err(|e| e.to_string())?;
+    let dm = nichy_core::cleanup::display_manager_package(&alpm);
+    Ok(nichy_core::cleanup::scan(
+        &alpm,
+        &post::SystemRunner,
+        conf,
+        dm.as_deref(),
+    ))
+}
+
 /// An event from the background service scan's helper. It is not a post-update
 /// operation: its `Finished` never reaches the app (it would end a running operation).
 fn scan_event(app: &mut App, ev: Event) -> Effect {
@@ -819,6 +832,9 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         orphans_before: None,
         post_scan: None,
         rescan: false,
+        cleanup_scan: None,
+        cleanup_rescan: false,
+        cleanup_stage: None,
         check: None,
         synced_db: None,
         foreign_check: None,
@@ -875,6 +891,11 @@ struct Tui {
     /// The running post-update scan, and whether another was asked for meanwhile.
     post_scan: Option<JoinHandle<(PostFacts, BTreeMap<String, String>)>>,
     rescan: bool,
+    /// The running cleanup scan, and whether another was asked for meanwhile.
+    cleanup_scan: Option<JoinHandle<Result<nichy_core::cleanup::CleanupFacts, String>>>,
+    cleanup_rescan: bool,
+    /// The cleanup view's unused-flatpak removal.
+    cleanup_stage: Option<mpsc::Receiver<StageLine>>,
     check: Option<JoinHandle<Result<CheckResult>>>,
     /// The last successful check's synced dbpath (inside `check_dir`, kept alive).
     synced_db: Option<PathBuf>,
@@ -1004,6 +1025,31 @@ impl Tui {
                     }
                     if std::mem::take(&mut self.rescan) {
                         self.start_post_scan().await;
+                    }
+                    self.dirty = true;
+                }
+                r = join(&mut self.cleanup_scan), if self.cleanup_scan.is_some() => {
+                    self.cleanup_scan = None;
+                    match r {
+                        Ok(Ok(facts)) => self.app.set_cleanup_facts(facts),
+                        Ok(Err(e)) => self.app.show_toast(format!("The cleanup scan failed: {e}"), std::time::Instant::now()),
+                        Err(e) => self.app.show_toast(format!("The cleanup scan failed: {e}"), std::time::Instant::now()),
+                    }
+                    if std::mem::take(&mut self.cleanup_rescan) {
+                        self.start_cleanup_scan();
+                    }
+                    self.dirty = true;
+                }
+                l = next_stage_line(&mut self.cleanup_stage), if self.cleanup_stage.is_some() => {
+                    // Only the end matters; a closed channel without Done failed.
+                    if let StageLine::Done { ok, .. } =
+                        l.unwrap_or(StageLine::Done { ok: false, code: None })
+                    {
+                        self.cleanup_stage = None;
+                        let err = (!ok)
+                            .then(|| "flatpak couldn't remove the unused runtimes.".to_string());
+                        let eff = self.app.cleanup_op_finished(ok, err);
+                        self.apply(eff).await?;
                     }
                     self.dirty = true;
                 }
@@ -1562,8 +1608,16 @@ impl Tui {
                     self.helper_op(req).await?;
                     Effect::None
                 }
-                // Wired in a later task.
-                Effect::CleanupScan | Effect::RemoveUnusedFlatpaks => Effect::None,
+                Effect::CleanupScan => {
+                    self.start_cleanup_scan();
+                    Effect::None
+                }
+                Effect::RemoveUnusedFlatpaks => {
+                    let args = runner::flatpak_unused_args();
+                    let stage = runner::run_stage("flatpak", &args, StageKind::Flatpak).await;
+                    self.cleanup_stage = Some(stage.lines);
+                    Effect::None
+                }
                 Effect::Reboot => {
                     if let Err(e) = reboot().await {
                         self.app
@@ -1598,6 +1652,16 @@ impl Tui {
             self.orphans_before = h.await.ok().flatten();
         }
         self.orphans_before.clone()
+    }
+
+    /// Starts the cleanup scan in the background (or queues one if it is running).
+    fn start_cleanup_scan(&mut self) {
+        if self.cleanup_scan.is_some() {
+            self.cleanup_rescan = true;
+            return;
+        }
+        let conf = self.app.conf.clone();
+        self.cleanup_scan = Some(tokio::task::spawn_blocking(move || cleanup_scan(&conf)));
     }
 
     /// Starts the post-update scan in the background (or queues one if it is running).

@@ -2,6 +2,7 @@
 
 use alpm::Alpm;
 use nichy_post::{ArchUpdateConf, CacheDry, is_protected, parse_flatpak_unused};
+use std::collections::BTreeMap;
 
 use crate::post::{self, Runner};
 
@@ -28,6 +29,9 @@ pub struct CleanupFacts {
     pub cache: Result<CacheDry, String>,
     /// `None` when flatpak isn't installed.
     pub flatpak_unused: Option<Result<Vec<String>, String>>,
+    /// Installed size of every candidate and every cascade member, so a removal total
+    /// over any selection is exact.
+    pub sizes: BTreeMap<String, u64>,
 }
 
 fn candidates(
@@ -86,11 +90,21 @@ fn flatpak_unused(r: &dyn Runner) -> Option<Result<Vec<String>, String>> {
 }
 
 pub fn scan(alpm: &Alpm, r: &dyn Runner, conf: &ArchUpdateConf, dm: Option<&str>) -> CleanupFacts {
+    let orphans = candidates(alpm, nichy_alpm::orphans(alpm), dm);
+    let optional_only = candidates(alpm, nichy_alpm::optional_only(alpm), dm);
+    let db = alpm.localdb();
+    let sizes = orphans
+        .iter()
+        .chain(&optional_only)
+        .flat_map(|c| std::iter::once(&c.name).chain(&c.cascade))
+        .filter_map(|n| Some((n.clone(), db.pkg(n.as_str()).ok()?.isize().max(0) as u64)))
+        .collect();
     CleanupFacts {
-        orphans: candidates(alpm, nichy_alpm::orphans(alpm), dm),
-        optional_only: candidates(alpm, nichy_alpm::optional_only(alpm), dm),
+        orphans,
+        optional_only,
         cache: post::cache_dry(r, conf),
         flatpak_unused: flatpak_unused(r),
+        sizes,
     }
 }
 
@@ -234,6 +248,12 @@ mod tests {
         assert_eq!(a.size, "fixture\n".len() as u64);
         assert_eq!(a.cascade_size, "fixture\n".len() as u64);
         assert!(!a.protected);
+        // Every candidate and cascade member has an installed size; others don't.
+        let sz = "fixture\n".len() as u64;
+        assert_eq!(f.sizes.get("a"), Some(&sz));
+        assert_eq!(f.sizes.get("b"), Some(&sz));
+        assert_eq!(f.sizes.get("o"), Some(&sz));
+        assert_eq!(f.sizes.get("x"), None);
         assert!(
             f.orphans
                 .iter()

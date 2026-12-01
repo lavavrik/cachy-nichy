@@ -1645,6 +1645,7 @@ fn cleanup_app() -> App {
             bytes: 5 * 1024 * 1024,
         }),
         flatpak_unused: Some(Ok(vec!["org.a.Runtime".into(), "org.b.Runtime".into()])),
+        sizes: Default::default(),
     });
     a
 }

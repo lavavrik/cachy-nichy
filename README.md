@@ -46,6 +46,15 @@ the red icon opens cachy-nichy instead of the chain of y/N prompts.
   Undoing a replace keeps the replaced version as the `.pacnew` (unless one is already
   there), so it can be merged later.
 
+- Cleanup view (`c` on the main screen, or from the summary): orphans, packages that are
+  only optional dependencies, the package cache and unused flatpaks. Pick packages with
+  `space`; `Enter` lists everything that would go (the `-Rns` cascade included, with an
+  exact total size) and asks, defaulting to No. `k` keeps a package (marks it as
+  explicitly installed) and `u` undoes that. Protected system packages (boot, firmware,
+  network, audio, display manager and similar) are shown with a lock and are never
+  selectable, and the helper refuses to remove them. Removal goes through the same plan
+  popup and re-authentication as an update; unused flatpaks are removed as your user.
+
 ## Install
 
 ```sh
@@ -88,7 +97,7 @@ launcher), puts a backed-up override back, and gives cachy-update its own behavi
 | `cachy-nichy --setup` / `--unsetup` | See above. |
 
 Keys on the main screen: `u` update, `space` pick an AUR or flatpak entry, `h` hold, `/` filter, `n` news, `o` open the
-package's website, `r` check again, `?` help, `q` quit.
+package's website, `c` cleanup, `r` check again, `?` help, `q` quit.
 
 ## Development
 

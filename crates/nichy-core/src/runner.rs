@@ -50,6 +50,14 @@ pub fn flatpak_args(refs: &[String]) -> Vec<String> {
     a
 }
 
+/// Arguments of the cleanup view's unused-flatpak removal.
+pub fn flatpak_unused_args() -> Vec<String> {
+    ["uninstall", "--unused", "--noninteractive", "-y"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 /// Removes terminal escape sequences: CSI (`ESC [` ... final byte `@`-`~`),
 /// charset selects (`ESC (`/`ESC )` + one byte), OSC (`ESC ]` ... BEL or
 /// `ESC \`), and any other `ESC` + one byte. Never panics on truncated input.
@@ -332,6 +340,14 @@ mod tests {
             ])
         );
         assert!(!paru_args(&s(&["a"]), true).contains(&"--noconfirm".to_string()));
+    }
+
+    #[test]
+    fn flatpak_unused_args_exact() {
+        assert_eq!(
+            flatpak_unused_args(),
+            s(&["uninstall", "--unused", "--noninteractive", "-y"])
+        );
     }
 
     #[test]

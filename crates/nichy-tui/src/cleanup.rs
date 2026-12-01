@@ -236,10 +236,8 @@ impl CleanupState {
     }
 
     /// Everything that goes with `names` (they included), de-duplicated and sorted, and the
-    /// installed size of it. The size counts the packages' own sizes plus cascade members
-    /// that are candidates themselves; with exactly one package the candidate's own
-    /// `cascade_size` is exact. `cascade_size`s are never summed across candidates, since
-    /// cascades overlap. `exact` is false when overlap makes the total a lower bound.
+    /// installed size of it, summed over that union from the scan's `sizes`. `exact` is
+    /// false only if a name has no recorded size (the total is then a lower bound).
     pub fn removal_union(&self, names: &[String]) -> (Vec<String>, u64, bool) {
         let mut all: BTreeSet<String> = names.iter().cloned().collect();
         for n in names {
@@ -247,17 +245,10 @@ impl CleanupState {
                 all.extend(c.cascade.iter().cloned());
             }
         }
-        if let [n] = names
-            && let Some(c) = self.find(n)
-        {
-            return (all.into_iter().collect(), c.size + c.cascade_size, true);
-        }
-        let size = all
-            .iter()
-            .filter_map(|n| self.find(n))
-            .map(|c| c.size)
-            .sum();
-        let exact = all.iter().all(|n| self.find(n).is_some());
+        let sizes = self.facts.as_ref().map(|f| &f.sizes);
+        let size_of = |n: &String| sizes.and_then(|s| s.get(n)).copied();
+        let size = all.iter().filter_map(size_of).sum();
+        let exact = all.iter().all(|n| size_of(n).is_some());
         (all.into_iter().collect(), size, exact)
     }
 }
@@ -304,6 +295,18 @@ mod tests {
                 bytes: 1000,
             }),
             flatpak_unused: Some(Ok(vec!["org.a.Runtime".into(), "org.b.Runtime".into()])),
+            sizes: [
+                ("a", 100),
+                ("b", 100),
+                ("opt", 100),
+                ("linux-firmware", 100),
+                ("libx", 10),
+                ("liby", 10),
+                ("libz", 10),
+            ]
+            .into_iter()
+            .map(|(n, s)| (n.to_string(), s))
+            .collect(),
         }
     }
     fn app() -> App {
@@ -429,7 +432,11 @@ mod tests {
         a.handle_key(ch(' '));
         a.handle_key(key(KeyCode::Enter));
         let Some(Popup::ConfirmRemove {
-            names, all, size, ..
+            names,
+            all,
+            size,
+            size_exact,
+            ..
         }) = a.popup.clone()
         else {
             panic!("{:?}", a.popup)
@@ -437,8 +444,9 @@ mod tests {
         assert_eq!(names, ["a", "b"]);
         // De-duplicated union: liby is listed once.
         assert_eq!(all, ["a", "b", "libx", "liby", "libz"]);
-        // a + b only (cascade members are not candidates): no summed cascade_size.
-        assert_eq!(size, 200);
+        // Exact: the de-duplicated union summed from `sizes` (liby counted once).
+        assert_eq!(size, 230);
+        assert!(size_exact);
         // Default No: Enter closes without an op.
         assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::None);
         assert!(a.popup.is_none());
