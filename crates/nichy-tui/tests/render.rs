@@ -1609,3 +1609,156 @@ fn changed_section_renders_and_is_selectable() {
     }
     assert!(t.contains("esc close"), "{t}");
 }
+
+// ---- cleanup view ----
+
+use nichy_core::cleanup::{Candidate, CleanupFacts};
+
+fn cand(name: &str, cascade: &[&str], optional_for: &[&str], protected: bool) -> Candidate {
+    Candidate {
+        name: name.into(),
+        desc: format!("{name} desc"),
+        size: 2048,
+        cascade: cascade.iter().map(|s| s.to_string()).collect(),
+        cascade_size: 1024 * cascade.len() as u64,
+        optional_for: optional_for.iter().map(|s| s.to_string()).collect(),
+        protected,
+    }
+}
+
+fn cleanup_app() -> App {
+    let mut a = App::new(
+        Theme::detect(ThemeChoice::Dark, &|_| None),
+        Holds::default(),
+    );
+    a.set_updates(vec![]);
+    a.handle_key(key(crossterm::event::KeyCode::Char('c')));
+    a.set_cleanup_facts(CleanupFacts {
+        orphans: vec![
+            cand("alpha", &["libx", "liby"], &[], false),
+            cand("beta", &[], &[], false),
+            cand("linux-firmware", &[], &[], true),
+        ],
+        optional_only: vec![cand("gamma", &[], &["foo", "bar"], false)],
+        cache: Ok(CacheDry {
+            candidates: 3,
+            bytes: 5 * 1024 * 1024,
+        }),
+        flatpak_unused: Some(Ok(vec!["org.a.Runtime".into(), "org.b.Runtime".into()])),
+    });
+    a
+}
+
+fn cleanup_mut(a: &mut App) -> &mut nichy_tui::cleanup::CleanupState {
+    match &mut a.screen {
+        Screen::Cleanup(c) => c,
+        _ => panic!("not cleanup"),
+    }
+}
+
+#[test]
+fn rows_render_with_markers() {
+    let mut a = cleanup_app();
+    cleanup_mut(&mut a).selected.insert("beta".into());
+    let t = text(&a, 100, 30);
+    assert!(t.contains("[ ] alpha  2.0 KiB  alpha desc"), "{t}");
+    assert!(t.contains("[x] beta"), "{t}");
+    // The test buffer pads the wide glyph with a blank cell.
+    assert!(
+        t.contains("🔒") && t.contains("linux-firmware  2.0 KiB"),
+        "{t}"
+    );
+    assert!(t.contains("[ ] gamma"), "{t}");
+    assert!(t.contains(" · optional for foo, bar"), "{t}");
+    assert!(t.contains("⌫ 5.0 MiB can be freed (3 packages)"), "{t}");
+    assert!(
+        t.contains("2 runtimes no app uses: org.a.Runtime, org.b.Runtime"),
+        "{t}"
+    );
+    assert!(t.contains("space select"), "{t}");
+    assert!(t.contains("k keep"), "{t}");
+}
+
+#[test]
+fn cascade_detail() {
+    let mut a = cleanup_app();
+    let t = text(&a, 100, 30);
+    assert!(
+        t.contains("Removing it also removes: libx, liby (4.0 KiB)"),
+        "{t}"
+    );
+    cleanup_mut(&mut a).sel = 2; // beta
+    let t = text(&a, 100, 30);
+    assert!(t.contains("Nothing else goes with it."), "{t}");
+    assert!(!t.contains("libx"), "{t}");
+}
+
+#[test]
+fn confirm_remove_lists_all() {
+    let mut a = cleanup_app();
+    a.popup = Some(Popup::ConfirmRemove {
+        names: vec!["alpha".into()],
+        all: vec!["alpha".into(), "libx".into(), "liby".into()],
+        size: 4096,
+        size_exact: true,
+    });
+    let t = text(&a, 100, 30);
+    assert!(t.contains("Remove 3 packages (4.0 KiB)?"), "{t}");
+    for n in ["alpha", "libx", "liby"] {
+        assert!(t.contains(n), "{n}: {t}");
+    }
+    assert!(
+        t.contains("A snapshot is taken first if snap-pac is installed."),
+        "{t}"
+    );
+    a.popup = Some(Popup::ConfirmRemove {
+        names: vec![],
+        all: vec!["alpha".into()],
+        size: 4096,
+        size_exact: false,
+    });
+    let t = text(&a, 100, 30);
+    assert!(t.contains("Remove 1 packages (at least 4.0 KiB)?"), "{t}");
+    a.popup = Some(Popup::ConfirmFlatpakUnused {
+        ids: vec!["org.a.Runtime".into()],
+    });
+    let t = text(&a, 100, 30);
+    assert!(t.contains("org.a.Runtime"), "{t}");
+}
+
+#[test]
+fn busy_line_and_untrusted_text() {
+    let mut a = cleanup_app();
+    cleanup_mut(&mut a).op = Some(nichy_tui::cleanup::CleanupOp::Cache);
+    assert!(text(&a, 100, 30).contains("Cleaning the cache…"));
+    cleanup_mut(&mut a).op = Some(nichy_tui::cleanup::CleanupOp::Flatpak);
+    assert!(text(&a, 100, 30).contains("Removing unused flatpaks…"));
+    let mut a = cleanup_app();
+    if let Some(f) = &mut cleanup_mut(&mut a).facts {
+        f.orphans[1].desc = "bad\x1b[31mred".into();
+    }
+    let t = text(&a, 100, 30);
+    assert!(!t.contains('\x1b'), "{t:?}");
+}
+
+#[test]
+fn updates_footer_has_cleanup() {
+    let a = sample();
+    assert!(text(&a, 100, 30).contains("c cleanup"));
+}
+
+#[test]
+fn cleanup_renders_small() {
+    let mut a = cleanup_app();
+    for (w, h) in [(20, 5), (1, 1), (40, 8), (60, 12)] {
+        render(&a, w, h);
+    }
+    a.popup = Some(Popup::ConfirmRemove {
+        names: vec![],
+        all: (0..50).map(|i| format!("pkg{i}")).collect(),
+        size: 1,
+        size_exact: true,
+    });
+    render(&a, 20, 5);
+    render(&a, 50, 12);
+}

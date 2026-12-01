@@ -158,6 +158,9 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
                 format::bytes(*size)
             ))];
             l.extend(all.iter().map(|n| Line::from(display_safe(n).into_owned())));
+            l.push(dim(
+                "A snapshot is taken first if snap-pac is installed.".into()
+            ));
             (" Remove ".into(), l)
         }
         Popup::ConfirmFlatpakUnused { ids } => {
@@ -511,6 +514,7 @@ fn help<'a>(app: &App) -> Vec<Line<'a>> {
         ("↑↓ j k", "move"),
         ("PgUp PgDn g G", "jump"),
         ("u", "update the system"),
+        ("c", "clean up unneeded packages"),
         ("h", "hold or release the selected package"),
         ("/", "filter by name"),
         ("n", "read Arch news"),

@@ -84,6 +84,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
         Screen::Updates => vec![
             ("u", "update"),
             ("h", "hold"),
+            ("c", "cleanup"),
             ("/", "filter"),
             ("n", "news"),
             ("o", "open"),
@@ -104,13 +105,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ]
         }
         Screen::Done(_) => vec![("l", "log"), ("q", "quit")],
-        Screen::Cleanup(_) => vec![
-            ("space", "select"),
-            ("enter", "remove"),
-            ("k", "keep"),
-            ("u", "undo"),
-            ("esc", "back"),
-        ],
+        Screen::Cleanup(c) => cleanup_hints(c),
         Screen::Review(_) => vec![
             ("a", "approve"),
             ("x", "drop"),
@@ -120,6 +115,34 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ("esc", "back"),
         ],
     }
+}
+
+/// Only the keys that apply to the highlighted row.
+fn cleanup_hints(c: &crate::cleanup::CleanupState) -> Vec<(&'static str, &'static str)> {
+    use crate::cleanup::Row;
+    let mut v = Vec::new();
+    match c.selected_row() {
+        Some(r @ (Row::Orphan(_) | Row::Optional(_))) => {
+            if c.candidate(r).is_some_and(|x| !x.protected) {
+                v.push(("space", "select"));
+                v.push(("k", "keep"));
+            }
+            if !c.selected.is_empty() {
+                v.push(("enter", "remove"));
+            }
+        }
+        Some(Row::Cache | Row::Flatpak) => {
+            if c.selected.is_empty() {
+                v.push(("enter", "remove"));
+            } else {
+                v.push(("enter", "remove selected"));
+            }
+        }
+        Some(Row::Kept(_)) => v.push(("u", "undo")),
+        _ => {}
+    }
+    v.push(("esc", "back"));
+    v
 }
 
 pub(super) fn draw(f: &mut Frame, app: &App, area: Rect, now: Instant) {

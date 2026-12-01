@@ -1,5 +1,6 @@
 //! Drawing: turns an `App` into a ratatui frame. Layout follows the design spec sketches.
 
+mod cleanup;
 mod detail;
 mod done;
 mod footer;
@@ -58,8 +59,7 @@ pub fn draw_at(f: &mut Frame, app: &App, now: SystemTime, inst: Instant, tick: u
         Screen::Review(r) => review::draw(f, app, r, body),
         Screen::Running(rs) => running::draw(f, app, rs, body, inst, tick),
         Screen::Done(d) => done::draw(f, app, d, body),
-        // Rendered in Task 5.
-        Screen::Cleanup(_) => {}
+        Screen::Cleanup(c) => cleanup::draw(f, app, c, body),
     }
     if foot.height > 0 {
         footer::draw(f, app, foot, inst);
