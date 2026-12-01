@@ -131,7 +131,11 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             (" .pacnew ".into(), l)
         }
         Popup::ConfirmCache => {
-            let l = match app.post().and_then(|p| p.facts.as_ref()).map(|f| &f.cache) {
+            let cache = match &app.screen {
+                Screen::Cleanup(c) => c.facts.as_ref().map(|f| &f.cache),
+                _ => app.post().and_then(|p| p.facts.as_ref()).map(|f| &f.cache),
+            };
+            let l = match cache {
                 Some(Ok(c)) => format!(
                     "Remove {} old package files and free {}?",
                     c.candidates,

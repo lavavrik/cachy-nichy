@@ -140,5 +140,14 @@ pub(super) fn draw(f: &mut Frame, app: &App, area: Rect, now: Instant) {
         spans.push(Span::styled(k, t.style(Token::Key)));
         spans.push(Span::styled(format!(" {l}  "), t.style(Token::KeyLabel)));
     }
+    if let Screen::Cleanup(c) = &app.screen
+        && !c.selected.is_empty()
+        && app.popup.is_none()
+    {
+        spans.push(Span::styled(
+            format!("({} selected)", c.selected.len()),
+            t.style(Token::KeyLabel),
+        ));
+    }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }

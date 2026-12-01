@@ -116,6 +116,18 @@ impl CleanupState {
     /// same row when it is still there.
     pub fn rebuild(&mut self) {
         let before = self.rows.get(self.sel).and_then(|r| self.key(r));
+        self.rebuild_keeping(before);
+    }
+
+    /// Replaces the facts (a rescan), keeping the cursor on the same row by identity.
+    pub fn set_facts(&mut self, f: CleanupFacts) {
+        // The key must be read against the old facts: row indices point into them.
+        let before = self.rows.get(self.sel).and_then(|r| self.key(r));
+        self.facts = Some(f);
+        self.rebuild_keeping(before);
+    }
+
+    fn rebuild_keeping(&mut self, before: Option<String>) {
         let mut rows = Vec::new();
         if let Some(f) = &self.facts {
             let visible = |c: &Candidate| !self.kept_this_session.contains(&c.name);
@@ -576,5 +588,37 @@ mod tests {
         // Leaving is blocked too.
         a.handle_key(key(KeyCode::Esc));
         assert!(matches!(a.screen, Screen::Cleanup(_)));
+    }
+
+    #[test]
+    fn rescan_keeps_cursor_on_same_package() {
+        let mut a = app();
+        open(&mut a);
+        move_to(&mut a, name_is("b"));
+        let mut f = facts();
+        f.orphans.remove(0); // "a", above "b"
+        a.set_cleanup_facts(f);
+        let c = cs(&a);
+        let Row::Orphan(i) = c.rows[c.sel] else {
+            panic!("{:?}", c.rows[c.sel])
+        };
+        assert_eq!(c.facts.as_ref().unwrap().orphans[i].name, "b");
+    }
+
+    #[test]
+    fn protected_keep_and_enter_on_cache_with_checked() {
+        let mut a = app();
+        open(&mut a);
+        move_to(&mut a, name_is("linux-firmware"));
+        assert_eq!(a.handle_key(ch('k')), Effect::None);
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("linux-firmware is part of the protected system set.")
+        );
+        move_to(&mut a, name_is("a"));
+        a.handle_key(ch(' '));
+        move_to(&mut a, |r| matches!(r, Row::Cache));
+        a.handle_key(key(KeyCode::Enter));
+        assert!(matches!(a.popup, Some(Popup::ConfirmCache)));
     }
 }

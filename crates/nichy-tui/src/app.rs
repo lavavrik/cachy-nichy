@@ -1962,8 +1962,7 @@ impl App {
     /// The scan result for the open view; ignored on any other screen.
     pub fn set_cleanup_facts(&mut self, f: CleanupFacts) {
         if let Some(c) = self.cleanup_mut() {
-            c.facts = Some(f);
-            c.rebuild();
+            c.set_facts(f);
         }
     }
 
@@ -2066,6 +2065,14 @@ impl App {
                 if busy {
                     return self.busy_toast();
                 }
+                if c.selected.is_empty()
+                    && let Some(cand) = c.selected_row().and_then(|r| c.candidate(r))
+                    && cand.protected
+                {
+                    let msg = format!("{} is part of the protected system set.", cand.name);
+                    self.show_toast(msg, now);
+                    return Effect::None;
+                }
                 if names.is_empty() {
                     return Effect::None;
                 }
@@ -2105,7 +2112,11 @@ impl App {
                 if busy {
                     return self.busy_toast();
                 }
-                if !c.selected.is_empty() {
+                let on_pkgs = matches!(
+                    c.selected_row(),
+                    Some(CRow::Orphan(_) | CRow::Optional(_) | CRow::Header(_))
+                );
+                if !c.selected.is_empty() && on_pkgs {
                     let names: Vec<String> = c.selected.iter().cloned().collect();
                     let (all, size, size_exact) = c.removal_union(&names);
                     self.popup = Some(Popup::ConfirmRemove {
@@ -3323,11 +3334,20 @@ mod tests {
         assert_eq!(a.handle_key(ch('y')), Effect::Reboot);
     }
 
+    fn facts_with_orphan() -> PostFacts {
+        let mut f = facts();
+        f.new_orphans = vec!["x".into()];
+        f
+    }
+
     #[test]
     fn done_keys_keep_working_with_items() {
         let mut f = facts();
         f.new_orphans = vec!["x".into()];
         let mut a = done_app(f, &[]);
+        assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::CleanupScan);
+        assert!(matches!(a.screen, Screen::Cleanup(_)));
+        let mut a = done_app(facts_with_orphan(), &[]);
         a.handle_key(ch('l'));
         assert!(a.log_expanded);
         assert_eq!(a.handle_key(ch('q')), Effect::Quit);
