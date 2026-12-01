@@ -20,6 +20,9 @@ pub struct Candidate {
     pub cascade_size: u64,
     pub optional_for: Vec<String>,
     pub protected: bool,
+    /// The first protected package the real `-Rs` of this one would take: it can't be
+    /// removed (the helper would refuse), so it is shown like a protected row.
+    pub blocked_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +65,7 @@ fn candidates(
                 cascade_size,
                 optional_for: pkg.optional_for().iter().map(str::to_string).collect(),
                 protected: protected(&name),
+                blocked_by: first_protected_in_cascade(alpm, std::slice::from_ref(&name), dm),
                 name,
             })
         })
@@ -326,6 +330,13 @@ mod tests {
         assert_eq!(a.size, "fixture\n".len() as u64);
         assert_eq!(a.cascade_size, "fixture\n".len() as u64);
         assert!(!a.protected);
+        // The real -Rs of a would take sudo (protected): a can't be removed.
+        assert_eq!(a.blocked_by.as_deref(), Some("sudo"));
+        assert!(f.optional_only.iter().all(|c| c.blocked_by.is_none()));
+        // The whole-selection plan refuses it the same way.
+        let p = removal_plan(&alpm, &s(&["a"]), None);
+        assert_eq!(p.blocked_by.as_deref(), Some("sudo"));
+        assert_eq!(p.all, s(&["a", "b"]));
         // Every candidate and cascade member has an installed size; others don't.
         let sz = "fixture\n".len() as u64;
         assert_eq!(f.sizes.get("a"), Some(&sz));

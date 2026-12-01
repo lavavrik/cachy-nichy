@@ -32,6 +32,16 @@ impl Row {
     }
 }
 
+/// Why a removal whose real `-Rs` would take the protected `pkg` is refused.
+pub fn blocked_message(pkg: &str) -> String {
+    format!("Removing it would also take {pkg}, which is protected.")
+}
+
+/// Why `c` can't be checked for removal (see [`blocked_message`]).
+pub fn blocked_text(c: &Candidate) -> Option<String> {
+    c.blocked_by.as_deref().map(blocked_message)
+}
+
 /// The helper or flatpak operation running for the view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanupOp {
@@ -173,7 +183,11 @@ impl CleanupState {
         let names: BTreeSet<String> = self
             .selected
             .iter()
-            .filter(|n| self.find(n).is_some() && !self.kept_this_session.contains(*n))
+            .filter(|n| {
+                self.find(n)
+                    .is_some_and(|c| !c.protected && c.blocked_by.is_none())
+                    && !self.kept_this_session.contains(*n)
+            })
             .cloned()
             .collect();
         self.selected = names;
@@ -263,6 +277,7 @@ mod tests {
             cascade_size: 10 * cascade.len() as u64,
             optional_for: vec![],
             protected,
+            blocked_by: None,
         }
     }
     fn facts() -> CleanupFacts {
@@ -510,6 +525,30 @@ mod tests {
         a.handle_key(key(KeyCode::Esc));
         a.set_removal_plan(Ok(plan(&["a", "b"])));
         assert!(a.popup.is_none());
+    }
+
+    #[test]
+    fn blocked_candidate_is_like_protected() {
+        let mut a = app();
+        assert_eq!(a.handle_key(ch('c')), Effect::CleanupScan);
+        let mut f = facts();
+        f.orphans[1].blocked_by = Some("sudo".into());
+        a.set_cleanup_facts(f);
+        let blocked = "Removing it would also take sudo, which is protected.";
+        move_to(&mut a, name_is("b"));
+        a.handle_key(ch(' '));
+        assert!(cs(&a).selected.is_empty());
+        assert_eq!(a.live_toast(std::time::Instant::now()), Some(blocked));
+        // The whole-selection plan is refused the same way: no confirm.
+        move_to(&mut a, name_is("a"));
+        a.handle_key(ch(' '));
+        a.handle_key(key(KeyCode::Enter));
+        a.toast = None;
+        let mut p = plan(&["a"]);
+        p.blocked_by = Some("sudo".into());
+        a.set_removal_plan(Ok(p));
+        assert!(a.popup.is_none());
+        assert_eq!(a.live_toast(std::time::Instant::now()), Some(blocked));
     }
 
     #[test]

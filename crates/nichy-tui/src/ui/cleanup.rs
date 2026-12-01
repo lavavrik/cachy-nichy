@@ -23,6 +23,9 @@ fn busy_text(op: &CleanupOp) -> &'static str {
 /// The dim line under the selected package row.
 fn detail(c: &CleanupState, row: &Row) -> Option<String> {
     let cand = c.candidate(row)?;
+    if let Some(b) = crate::cleanup::blocked_text(cand) {
+        return Some(display_safe(&b).into_owned());
+    }
     Some(if cand.cascade.is_empty() {
         "Nothing else goes with it.".to_string()
     } else {
@@ -48,7 +51,7 @@ fn row_text(c: &CleanupState, row: &Row) -> String {
                 return String::new();
             };
             let name = display_safe(&cand.name);
-            let mark = if cand.protected {
+            let mark = if cand.protected || cand.blocked_by.is_some() {
                 "🔒 ".to_string()
             } else if c.selected.contains(&cand.name) {
                 "[x]".to_string()
@@ -165,7 +168,10 @@ pub(super) fn draw(f: &mut Frame, app: &App, c: &CleanupState, body: Rect) {
         let style = match row {
             Row::Header(_) => t.style(Token::Title),
             _ if is_sel => t.style(Token::Selected),
-            Row::Orphan(_) | Row::Optional(_) if c.candidate(row).is_some_and(|x| x.protected) => {
+            Row::Orphan(_) | Row::Optional(_)
+                if c.candidate(row)
+                    .is_some_and(|x| x.protected || x.blocked_by.is_some()) =>
+            {
                 t.style(Token::Dim)
             }
             _ => t.style(Token::Text),

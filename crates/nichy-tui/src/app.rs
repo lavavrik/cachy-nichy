@@ -1991,6 +1991,11 @@ impl App {
         if busy || plan.names != current {
             return;
         }
+        // The helper would refuse it: its real plan takes a protected package.
+        if let Some(p) = &plan.blocked_by {
+            self.show_toast(crate::cleanup::blocked_message(p), now);
+            return;
+        }
         let sizes = c.facts.as_ref().map(|f| &f.sizes);
         let size_of = |n: &String| {
             sizes
@@ -2096,6 +2101,8 @@ impl App {
                 if let Some(cand) = hit {
                     if cand.protected {
                         let msg = format!("{} is part of the protected system set.", cand.name);
+                        self.show_toast(msg, now);
+                    } else if let Some(msg) = crate::cleanup::blocked_text(&cand) {
                         self.show_toast(msg, now);
                     } else if !c.selected.remove(&cand.name) {
                         c.selected.insert(cand.name);

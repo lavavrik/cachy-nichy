@@ -123,8 +123,11 @@ fn cleanup_hints(c: &crate::cleanup::CleanupState) -> Vec<(&'static str, &'stati
     let mut v = Vec::new();
     match c.selected_row() {
         Some(r @ (Row::Orphan(_) | Row::Optional(_))) => {
-            if c.candidate(r).is_some_and(|x| !x.protected) {
-                v.push(("space", "select"));
+            if let Some(x) = c.candidate(r).filter(|x| !x.protected) {
+                // Keeping a blocked one is fine; removing it isn't.
+                if x.blocked_by.is_none() {
+                    v.push(("space", "select"));
+                }
                 v.push(("k", "keep"));
             }
             if !c.selected.is_empty() {

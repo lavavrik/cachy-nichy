@@ -1623,6 +1623,7 @@ fn cand(name: &str, cascade: &[&str], optional_for: &[&str], protected: bool) ->
         cascade_size: 1024 * cascade.len() as u64,
         optional_for: optional_for.iter().map(|s| s.to_string()).collect(),
         protected,
+        blocked_by: None,
     }
 }
 
@@ -1695,6 +1696,27 @@ fn cascade_detail() {
     let t = text(&a, 100, 30);
     assert!(t.contains("Nothing else goes with it."), "{t}");
     assert!(!t.contains("libx"), "{t}");
+}
+
+#[test]
+fn blocked_row_renders_like_protected() {
+    let mut a = cleanup_app();
+    let c = cleanup_mut(&mut a);
+    let mut f = c.facts.take().unwrap();
+    f.orphans[1].blocked_by = Some("sudo\x1b".into());
+    c.set_facts(f);
+    cleanup_mut(&mut a).sel = 2; // beta
+    let t = text(&a, 100, 30);
+    let row = t.lines().find(|l| l.contains("beta")).unwrap();
+    assert!(row.starts_with("│ 🔒"), "{t}");
+    assert!(
+        t.contains("Removing it would also take sudo , which is protected."),
+        "{t}"
+    );
+    assert!(!t.contains('\x1b'));
+    // Not selectable: no space hint; keeping it is still fine.
+    let f = footer(&a);
+    assert!(!f.contains("space select") && f.contains("k keep"), "{f}");
 }
 
 #[test]
