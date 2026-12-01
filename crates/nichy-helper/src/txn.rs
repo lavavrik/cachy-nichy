@@ -822,25 +822,7 @@ fn prepare_and_commit(
     // are refused (and the process never exits with packages half removed). An install or
     // upgrade can still be stopped while it downloads.
     let removing = matches!(kind, Kind::Remove { .. });
-    cb.shared.set_phase(if removing {
-        Phase::Committing
-    } else {
-        Phase::Downloading
-    });
-    // A Cancel sent right after Proceed was queued before the phase change; honour it.
-    while let Ok(m) = rx.try_recv() {
-        match m {
-            Msg::Req(Request::Abort | Request::Cancel) => return Err(CANCELLED.into()),
-            Msg::Closed => {
-                cb.stdin_closed.set(true);
-                break;
-            }
-            Msg::Req(other) => cb.out.log(
-                LogLevel::Warning,
-                format!("Ignoring unexpected request: {other:?}"),
-            ),
-        }
-    }
+    begin_commit(&cb.shared, rx, &cb.out, removing, &cb.stdin_closed)?;
     if removing {
         let names: Vec<&str> = alpm.trans_remove().iter().map(|p| p.name()).collect();
         log_action(alpm, &cb.out, format!("removing {}\n", names.join(" ")));
@@ -854,9 +836,93 @@ fn prepare_and_commit(
     Ok(install)
 }
 
+/// Right after Proceed: moves to Committing (a removal) or Downloading, unless a Cancel
+/// sent right after Proceed was queued before the phase change; that one is honoured.
+///
+/// The gate is held across the drain and the phase change. The reader decides about a
+/// Cancel (and queues it, while Preparing) under the gate, so every Cancel it forwarded is
+/// in the channel by now, and none can be decided in between: a Cancel is either drained
+/// here (we cancel, and later stops see Done and stay silent) or comes after Committing
+/// (refused, and nothing drains it). Never both "can't stop" and cancelled.
+fn begin_commit(
+    shared: &Shared,
+    rx: &Receiver<Msg>,
+    out: &Out,
+    removing: bool,
+    stdin_closed: &Cell<bool>,
+) -> Result<(), String> {
+    let mut g = lock(&shared.gate);
+    while let Ok(m) = rx.try_recv() {
+        match m {
+            Msg::Req(Request::Abort | Request::Cancel) => {
+                g.phase = Phase::Done;
+                return Err(CANCELLED.into());
+            }
+            Msg::Closed => {
+                stdin_closed.set(true);
+                break;
+            }
+            // Same lock order as the reader's stop(): gate, then the writer.
+            Msg::Req(other) => out.log(
+                LogLevel::Warning,
+                format!("Ignoring unexpected request: {other:?}"),
+            ),
+        }
+    }
+    g.phase = if removing {
+        Phase::Committing
+    } else {
+        Phase::Downloading
+    };
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gate(phase: Phase) -> Shared {
+        Shared {
+            gate: std::sync::Mutex::new(crate::Gate {
+                phase,
+                handle: std::ptr::null_mut(),
+                removing: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn cancel_drained_at_commit_is_never_also_refused() {
+        let cancel = crate::Stop::Request(crate::StopRequest::Cancel);
+        let out = crate::Out::new();
+        for removing in [true, false] {
+            // A Cancel queued while Preparing: the drain cancels, and a stop arriving
+            // after it must not log "can't stop" for a removal that isn't happening.
+            let shared = gate(Phase::Preparing);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Msg::Req(Request::Cancel)).unwrap();
+            let closed = Cell::new(false);
+            assert_eq!(
+                begin_commit(&shared, &rx, &out, removing, &closed),
+                Err(CANCELLED.into())
+            );
+            let phase = lock(&shared.gate).phase;
+            assert_eq!(crate::refusal(phase, cancel, removing), None, "{phase:?}");
+            // Nothing queued: on to the commit, where stops are refused (removal) or
+            // still stop the process (downloads).
+            let shared = gate(Phase::Preparing);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Msg::Closed).unwrap();
+            assert_eq!(begin_commit(&shared, &rx, &out, removing, &closed), Ok(()));
+            assert!(closed.get());
+            let want = if removing {
+                Phase::Committing
+            } else {
+                Phase::Downloading
+            };
+            assert_eq!(lock(&shared.gate).phase, want);
+        }
+    }
 
     fn held(h: &[&str]) -> Vec<String> {
         h.iter().map(|s| s.to_string()).collect()
