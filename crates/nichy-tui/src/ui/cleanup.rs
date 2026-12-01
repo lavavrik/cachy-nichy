@@ -122,19 +122,28 @@ pub(super) fn draw(f: &mut Frame, app: &App, c: &CleanupState, body: Rect) {
             return;
         }
     }
+    let failed = c
+        .scan_error
+        .as_ref()
+        .map(|e| format!("Couldn't scan for things to clean up: {}", display_safe(e)));
     if c.facts.is_none() {
-        let text = format::truncate(" Looking for things to clean up…", w);
-        f.render_widget(
-            Paragraph::new(Span::styled(text, t.style(Token::Dim))),
-            list,
-        );
+        let (text, style) = match &failed {
+            Some(e) => (format!(" {e}"), t.style(Token::Warn)),
+            None => (
+                " Looking for things to clean up…".into(),
+                t.style(Token::Dim),
+            ),
+        };
+        let text = format::truncate(&text, w);
+        f.render_widget(Paragraph::new(Span::styled(text, style)), list);
         return;
     }
     let scan_errs: Vec<String> = c
         .facts
         .as_ref()
         .map(|f| {
-            let mut v = Vec::new();
+            // A rescan that failed outright keeps the last facts, under its error.
+            let mut v: Vec<String> = failed.into_iter().collect();
             if let Err(e) = &f.cache {
                 v.push(format!(
                     "Couldn't check the package cache: {}",

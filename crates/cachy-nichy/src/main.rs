@@ -1046,8 +1046,8 @@ impl Tui {
                     self.cleanup_scan = None;
                     match r {
                         Ok(Ok(facts)) => self.app.set_cleanup_facts(facts),
-                        Ok(Err(e)) => self.app.show_toast(format!("The cleanup scan failed: {e}"), std::time::Instant::now()),
-                        Err(e) => self.app.show_toast(format!("The cleanup scan failed: {e}"), std::time::Instant::now()),
+                        Ok(Err(e)) => self.app.set_cleanup_scan_error(e),
+                        Err(e) => self.app.set_cleanup_scan_error(e.to_string()),
                     }
                     if std::mem::take(&mut self.cleanup_rescan) {
                         self.start_cleanup_scan();

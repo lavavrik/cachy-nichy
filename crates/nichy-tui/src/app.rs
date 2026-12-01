@@ -1970,6 +1970,13 @@ impl App {
         }
     }
 
+    /// The cleanup scan failed outright; shown in the view until `r` retries it.
+    pub fn set_cleanup_scan_error(&mut self, e: String) {
+        if let Some(c) = self.cleanup_mut() {
+            c.scan_error = Some(e);
+        }
+    }
+
     /// The real removal set for the checked packages (see [`Effect::ComputeRemoval`]):
     /// opens the confirmation, unless the view, its selection or its state moved on
     /// meanwhile. A failure only toasts.
@@ -2095,6 +2102,10 @@ impl App {
                     return self.busy_toast();
                 }
                 return self.leave_cleanup();
+            }
+            KeyCode::Char('r') if c.scan_error.is_some() => {
+                c.scan_error = None;
+                return Effect::CleanupScan;
             }
             KeyCode::Char(' ') => {
                 let hit = c.selected_row().and_then(|r| c.candidate(r)).cloned();

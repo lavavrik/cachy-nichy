@@ -1720,6 +1720,26 @@ fn blocked_row_renders_like_protected() {
 }
 
 #[test]
+fn failed_scan_replaces_the_loading_line() {
+    let mut a = App::new(
+        Theme::detect(ThemeChoice::Dark, &|_| None),
+        Holds::default(),
+    );
+    a.set_updates(vec![]);
+    a.handle_key(key(crossterm::event::KeyCode::Char('c')));
+    assert!(text(&a, 100, 30).contains("Looking for things to clean up…"));
+    a.set_cleanup_scan_error("bad\x1b[31m db".into());
+    let t = text(&a, 100, 30);
+    assert!(
+        t.contains("Couldn't scan for things to clean up: bad [31m db"),
+        "{t}"
+    );
+    assert!(!t.contains("Looking for things"), "{t}");
+    assert!(!t.contains('\x1b'));
+    assert!(footer(&a).contains("r retry"), "{}", footer(&a));
+}
+
+#[test]
 fn confirm_remove_lists_all() {
     let mut a = cleanup_app();
     a.popup = Some(Popup::ConfirmRemove {

@@ -56,6 +56,8 @@ pub enum CleanupOp {
 pub struct CleanupState {
     /// `None` until the scan result arrives.
     pub facts: Option<CleanupFacts>,
+    /// Why the last scan failed outright (no facts from it); `r` retries.
+    pub scan_error: Option<String>,
     pub rows: Vec<Row>,
     /// Position within `rows`.
     pub sel: usize,
@@ -70,6 +72,7 @@ impl CleanupState {
     pub fn new(return_to: ReturnTo) -> Self {
         Self {
             facts: None,
+            scan_error: None,
             rows: Vec::new(),
             sel: 0,
             selected: BTreeSet::new(),
@@ -134,6 +137,7 @@ impl CleanupState {
         // The key must be read against the old facts: row indices point into them.
         let before = self.rows.get(self.sel).and_then(|r| self.key(r));
         self.facts = Some(f);
+        self.scan_error = None;
         self.rebuild_keeping(before);
     }
 
@@ -549,6 +553,20 @@ mod tests {
         a.set_removal_plan(Ok(p));
         assert!(a.popup.is_none());
         assert_eq!(a.live_toast(std::time::Instant::now()), Some(blocked));
+    }
+
+    #[test]
+    fn failed_scan_is_kept_and_r_retries() {
+        let mut a = app();
+        assert_eq!(a.handle_key(ch('c')), Effect::CleanupScan);
+        assert_eq!(a.handle_key(ch('r')), Effect::None, "nothing to retry yet");
+        a.set_cleanup_scan_error("no db".into());
+        assert_eq!(cs(&a).scan_error.as_deref(), Some("no db"));
+        assert_eq!(a.handle_key(ch('r')), Effect::CleanupScan);
+        assert_eq!(cs(&a).scan_error, None);
+        a.set_cleanup_scan_error("still no db".into());
+        a.set_cleanup_facts(facts());
+        assert_eq!(cs(&a).scan_error, None);
     }
 
     #[test]

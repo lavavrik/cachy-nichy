@@ -144,6 +144,9 @@ fn cleanup_hints(c: &crate::cleanup::CleanupState) -> Vec<(&'static str, &'stati
         Some(Row::Kept(_)) => v.push(("u", "undo")),
         _ => {}
     }
+    if c.scan_error.is_some() {
+        v.push(("r", "retry"));
+    }
     v.push(("esc", "back"));
     v
 }
