@@ -551,14 +551,33 @@ pub fn protected_refusal(pkg: &str) -> String {
 /// Whether `name` matches one of pacman.conf's `HoldPkg` entries. pacman matches them
 /// with fnmatch; package names have no `/` or `[`, so `*` and `?` are enough.
 pub fn is_held_pkg(name: &str, hold: &[String]) -> bool {
+    // Iterative, backtracking only to the last star: linear-ish, never exponential.
     fn glob(p: &[u8], n: &[u8]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => glob(&p[1..], n) || (!n.is_empty() && glob(p, &n[1..])),
-            (Some(b'?'), Some(_)) => glob(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => glob(&p[1..], &n[1..]),
-            _ => false,
+        let (mut pi, mut ni) = (0, 0);
+        // Position just after the last star, and the name position it was tried at.
+        let mut star: Option<(usize, usize)> = None;
+        while ni < n.len() {
+            match p.get(pi) {
+                Some(b'*') => {
+                    pi += 1;
+                    star = Some((pi, ni));
+                }
+                Some(&c) if c == b'?' || c == n[ni] => {
+                    pi += 1;
+                    ni += 1;
+                }
+                _ => match star {
+                    // Let the last star take one more character and retry from there.
+                    Some((sp, sn)) => {
+                        pi = sp;
+                        ni = sn + 1;
+                        star = Some((sp, sn + 1));
+                    }
+                    None => return false,
+                },
+            }
         }
+        p[pi..].iter().all(|&c| c == b'*')
     }
     hold.iter().any(|h| glob(h.as_bytes(), name.as_bytes()))
 }
@@ -623,6 +642,28 @@ mod tests {
             assert!(!is_held_pkg(n, &hold), "{n}");
         }
         assert!(!is_held_pkg("x", &[]));
+        // `?` still matches exactly one character, also next to a star.
+        let hold = ["*-?z".to_string(), "?*".to_string()];
+        assert!(is_held_pkg("a-bz", &hold[..1]));
+        assert!(!is_held_pkg("a-z", &hold[..1]));
+        assert!(is_held_pkg("q", &hold[1..]));
+        assert!(!is_held_pkg("", &hold[1..]));
+    }
+
+    #[test]
+    fn hold_pkg_glob_is_not_exponential() {
+        // Many stars against a long name that almost matches: recursive backtracking
+        // takes exponential time here.
+        let hold = vec![format!("{}b", "*a".repeat(16))];
+        let name = "a".repeat(200);
+        let t = std::time::Instant::now();
+        assert!(!is_held_pkg(&name, &hold));
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(100),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(is_held_pkg(&format!("{name}b"), &hold));
     }
 
     use super::*;
