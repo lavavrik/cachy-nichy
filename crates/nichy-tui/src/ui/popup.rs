@@ -141,6 +141,29 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             };
             (" Package cache ".into(), vec![Line::from(l)])
         }
+        Popup::ConfirmRemove {
+            all,
+            size,
+            size_exact,
+            ..
+        } => {
+            let mut l = vec![Line::from(format!(
+                "Remove {} packages ({}{})?",
+                all.len(),
+                if *size_exact { "" } else { "at least " },
+                format::bytes(*size)
+            ))];
+            l.extend(all.iter().map(|n| Line::from(display_safe(n).into_owned())));
+            (" Remove ".into(), l)
+        }
+        Popup::ConfirmFlatpakUnused { ids } => {
+            let mut l = vec![Line::from(format!(
+                "Remove {} unused flatpak runtimes?",
+                ids.len()
+            ))];
+            l.extend(ids.iter().map(|n| Line::from(display_safe(n).into_owned())));
+            (" Flatpak ".into(), l)
+        }
         Popup::ConfirmReboot => (" Reboot ".into(), vec![Line::from("Reboot now?")]),
         Popup::ConfirmStop { stage } => match stage {
             ForeignStage::Aur => (

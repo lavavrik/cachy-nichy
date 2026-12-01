@@ -58,6 +58,8 @@ pub fn draw_at(f: &mut Frame, app: &App, now: SystemTime, inst: Instant, tick: u
         Screen::Review(r) => review::draw(f, app, r, body),
         Screen::Running(rs) => running::draw(f, app, rs, body, inst, tick),
         Screen::Done(d) => done::draw(f, app, d, body),
+        // Rendered in Task 5.
+        Screen::Cleanup(_) => {}
     }
     if foot.height > 0 {
         footer::draw(f, app, foot, inst);
@@ -90,6 +92,7 @@ fn draw_title(f: &mut Frame, app: &App, area: Rect, now: SystemTime) {
         }
         Screen::Running(_) => " Updating".to_string(),
         Screen::Done(_) => " Done".to_string(),
+        Screen::Cleanup(_) => " Cleanup".to_string(),
         _ => " cachy-nichy".to_string(),
     };
     let right = app

@@ -69,7 +69,10 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             Popup::ConfirmPacnew { .. } | Popup::ConfirmCache | Popup::ConfirmModulesHook => {
                 vec![("enter", "yes"), ("esc", "no")]
             }
-            Popup::ConfirmReboot | Popup::ConfirmStop { .. } => vec![("y", "yes"), ("esc", "no")],
+            Popup::ConfirmReboot
+            | Popup::ConfirmStop { .. }
+            | Popup::ConfirmRemove { .. }
+            | Popup::ConfirmFlatpakUnused { .. } => vec![("y", "yes"), ("esc", "no")],
         };
     }
     match &app.screen {
@@ -101,6 +104,13 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             ]
         }
         Screen::Done(_) => vec![("l", "log"), ("q", "quit")],
+        Screen::Cleanup(_) => vec![
+            ("space", "select"),
+            ("enter", "remove"),
+            ("k", "keep"),
+            ("u", "undo"),
+            ("esc", "back"),
+        ],
         Screen::Review(_) => vec![
             ("a", "approve"),
             ("x", "drop"),

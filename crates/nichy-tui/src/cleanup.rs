@@ -1,0 +1,580 @@
+//! The cleanup view's model: rows, selection, kept packages and the operation in flight.
+
+use crate::run_state::DoneState;
+use nichy_core::cleanup::{Candidate, CleanupFacts};
+use std::collections::BTreeSet;
+
+/// Where the view was opened from; Esc returns there.
+#[derive(Debug, Clone)]
+pub enum ReturnTo {
+    Updates,
+    /// The summary, kept as it was.
+    Done(Box<DoneState>),
+}
+
+/// One row of the cleanup list, in display order. Headers can't be selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Header(String),
+    /// Index into `facts.orphans`.
+    Orphan(usize),
+    /// Index into `facts.optional_only`.
+    Optional(usize),
+    Cache,
+    Flatpak,
+    /// A package kept (marked explicit) this session.
+    Kept(String),
+}
+
+impl Row {
+    pub fn selectable(&self) -> bool {
+        !matches!(self, Row::Header(_))
+    }
+}
+
+/// The helper or flatpak operation running for the view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupOp {
+    Remove(Vec<String>),
+    Keep(Vec<String>),
+    Undo(Vec<String>),
+    Cache,
+    Flatpak,
+}
+
+#[derive(Debug, Clone)]
+pub struct CleanupState {
+    /// `None` until the scan result arrives.
+    pub facts: Option<CleanupFacts>,
+    pub rows: Vec<Row>,
+    /// Position within `rows`.
+    pub sel: usize,
+    /// Checked package names.
+    pub selected: BTreeSet<String>,
+    pub kept_this_session: BTreeSet<String>,
+    pub op: Option<CleanupOp>,
+    pub return_to: ReturnTo,
+}
+
+impl CleanupState {
+    pub fn new(return_to: ReturnTo) -> Self {
+        Self {
+            facts: None,
+            rows: Vec::new(),
+            sel: 0,
+            selected: BTreeSet::new(),
+            kept_this_session: BTreeSet::new(),
+            op: None,
+            return_to,
+        }
+    }
+
+    /// `"updates"` or `"done"`.
+    pub fn return_to_kind(&self) -> &'static str {
+        match self.return_to {
+            ReturnTo::Updates => "updates",
+            ReturnTo::Done(_) => "done",
+        }
+    }
+
+    /// The candidate a package row stands for.
+    pub fn candidate(&self, r: &Row) -> Option<&Candidate> {
+        let f = self.facts.as_ref()?;
+        match r {
+            Row::Orphan(i) => f.orphans.get(*i),
+            Row::Optional(i) => f.optional_only.get(*i),
+            _ => None,
+        }
+    }
+
+    pub fn selected_row(&self) -> Option<&Row> {
+        self.rows.get(self.sel)
+    }
+
+    /// Candidate by name, over both groups.
+    fn find(&self, name: &str) -> Option<&Candidate> {
+        let f = self.facts.as_ref()?;
+        f.orphans
+            .iter()
+            .chain(&f.optional_only)
+            .find(|c| c.name == name)
+    }
+
+    /// Cache row shown: the dry run worked and found something.
+    fn cache_row(&self) -> bool {
+        matches!(self.facts.as_ref().map(|f| &f.cache), Some(Ok(c)) if c.candidates > 0)
+    }
+
+    pub fn flatpak_ids(&self) -> Vec<String> {
+        match self.facts.as_ref().and_then(|f| f.flatpak_unused.as_ref()) {
+            Some(Ok(v)) => v.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Rebuilds `rows` from the facts and the kept set, keeping the selection on the
+    /// same row when it is still there.
+    pub fn rebuild(&mut self) {
+        let before = self.rows.get(self.sel).and_then(|r| self.key(r));
+        let mut rows = Vec::new();
+        if let Some(f) = &self.facts {
+            let visible = |c: &Candidate| !self.kept_this_session.contains(&c.name);
+            let orphans: Vec<usize> = (0..f.orphans.len())
+                .filter(|&i| visible(&f.orphans[i]))
+                .collect();
+            let optional: Vec<usize> = (0..f.optional_only.len())
+                .filter(|&i| visible(&f.optional_only[i]))
+                .collect();
+            if !orphans.is_empty() {
+                rows.push(Row::Header(format!("No longer needed ({})", orphans.len())));
+                rows.extend(orphans.into_iter().map(Row::Orphan));
+            }
+            if !optional.is_empty() {
+                rows.push(Row::Header(format!(
+                    "Only optional for something ({})",
+                    optional.len()
+                )));
+                rows.extend(optional.into_iter().map(Row::Optional));
+            }
+            if self.cache_row() {
+                rows.push(Row::Header("Package cache".into()));
+                rows.push(Row::Cache);
+            }
+            let ids = self.flatpak_ids();
+            if !ids.is_empty() {
+                rows.push(Row::Header(format!(
+                    "Unused flatpak runtimes ({})",
+                    ids.len()
+                )));
+                rows.push(Row::Flatpak);
+            }
+        }
+        if !self.kept_this_session.is_empty() {
+            rows.push(Row::Header(format!(
+                "Kept this session ({})",
+                self.kept_this_session.len()
+            )));
+            rows.extend(self.kept_this_session.iter().cloned().map(Row::Kept));
+        }
+        self.rows = rows;
+        // Checked names that are gone from the lists are dropped.
+        let names: BTreeSet<String> = self
+            .selected
+            .iter()
+            .filter(|n| self.find(n).is_some() && !self.kept_this_session.contains(*n))
+            .cloned()
+            .collect();
+        self.selected = names;
+        self.sel = before
+            .and_then(|k| {
+                self.rows
+                    .iter()
+                    .position(|r| self.key(r).as_ref() == Some(&k))
+            })
+            .unwrap_or(self.sel);
+        self.fix_sel();
+    }
+
+    /// Identity of a row across rebuilds.
+    fn key(&self, r: &Row) -> Option<String> {
+        Some(match r {
+            Row::Header(_) => return None,
+            Row::Orphan(_) | Row::Optional(_) => format!("p:{}", self.candidate(r)?.name),
+            Row::Cache => "cache".into(),
+            Row::Flatpak => "flatpak".into(),
+            Row::Kept(n) => format!("k:{n}"),
+        })
+    }
+
+    /// Moves `sel` to the nearest selectable row.
+    fn fix_sel(&mut self) {
+        let n = self.rows.len();
+        self.sel = self.sel.min(n.saturating_sub(1));
+        if self.rows.get(self.sel).is_some_and(Row::selectable) {
+            return;
+        }
+        let down = (self.sel..n).find(|&i| self.rows[i].selectable());
+        let up = (0..self.sel).rev().find(|&i| self.rows[i].selectable());
+        self.sel = down.or(up).unwrap_or(0);
+    }
+
+    pub fn move_sel(&mut self, delta: isize) {
+        let mut i = self.sel;
+        loop {
+            let Some(next) = i.checked_add_signed(delta).filter(|n| *n < self.rows.len()) else {
+                return;
+            };
+            i = next;
+            if self.rows[i].selectable() {
+                self.sel = i;
+                return;
+            }
+        }
+    }
+
+    /// The packages `k` acts on: the checked ones, else the highlighted package row.
+    pub fn keep_targets(&self) -> Vec<String> {
+        if !self.selected.is_empty() {
+            return self.selected.iter().cloned().collect();
+        }
+        match self.selected_row().and_then(|r| self.candidate(r)) {
+            Some(c) => vec![c.name.clone()],
+            None => Vec::new(),
+        }
+    }
+
+    /// Everything that goes with `names` (they included), de-duplicated and sorted, and the
+    /// installed size of it. The size counts the packages' own sizes plus cascade members
+    /// that are candidates themselves; with exactly one package the candidate's own
+    /// `cascade_size` is exact. `cascade_size`s are never summed across candidates, since
+    /// cascades overlap. `exact` is false when overlap makes the total a lower bound.
+    pub fn removal_union(&self, names: &[String]) -> (Vec<String>, u64, bool) {
+        let mut all: BTreeSet<String> = names.iter().cloned().collect();
+        for n in names {
+            if let Some(c) = self.find(n) {
+                all.extend(c.cascade.iter().cloned());
+            }
+        }
+        if let [n] = names
+            && let Some(c) = self.find(n)
+        {
+            return (all.into_iter().collect(), c.size + c.cascade_size, true);
+        }
+        let size = all
+            .iter()
+            .filter_map(|n| self.find(n))
+            .map(|c| c.size)
+            .sum();
+        let exact = all.iter().all(|n| self.find(n).is_some());
+        (all.into_iter().collect(), size, exact)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{App, Effect, Popup, Screen};
+    use crate::cleanup::*;
+    use crate::theme::{Theme, ThemeChoice};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use nichy_core::cleanup::{Candidate, CleanupFacts};
+    use nichy_core::holds::Holds;
+    use nichy_core::post::CacheDry;
+    use nichy_core::post::PostFacts;
+    use nichy_proto::{Event, Request};
+
+    fn ch(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+    fn cand(name: &str, cascade: &[&str], protected: bool) -> Candidate {
+        Candidate {
+            name: name.into(),
+            desc: String::new(),
+            size: 100,
+            cascade: cascade.iter().map(|s| s.to_string()).collect(),
+            cascade_size: 10 * cascade.len() as u64,
+            optional_for: vec![],
+            protected,
+        }
+    }
+    fn facts() -> CleanupFacts {
+        CleanupFacts {
+            orphans: vec![
+                cand("a", &["libx", "liby"], false),
+                cand("b", &["liby", "libz"], false),
+                cand("linux-firmware", &[], true),
+            ],
+            optional_only: vec![cand("opt", &[], false)],
+            cache: Ok(CacheDry {
+                candidates: 3,
+                bytes: 1000,
+            }),
+            flatpak_unused: Some(Ok(vec!["org.a.Runtime".into(), "org.b.Runtime".into()])),
+        }
+    }
+    fn app() -> App {
+        let mut a = App::new(
+            Theme::detect(ThemeChoice::Dark, &|_| None),
+            Holds::default(),
+        );
+        a.set_updates(vec![]);
+        a
+    }
+    fn open(a: &mut App) {
+        assert_eq!(a.handle_key(ch('c')), Effect::CleanupScan);
+        a.set_cleanup_facts(facts());
+    }
+    fn cs(a: &App) -> &CleanupState {
+        match &a.screen {
+            Screen::Cleanup(c) => c,
+            s => panic!("{s:?}"),
+        }
+    }
+    fn move_to(a: &mut App, pred: impl Fn(&Row) -> bool) {
+        for _ in 0..20 {
+            a.handle_key(key(KeyCode::Up));
+        }
+        for _ in 0..20 {
+            let c = cs(a);
+            if pred(&c.rows[c.sel]) {
+                return;
+            }
+            a.handle_key(key(KeyCode::Down));
+        }
+        panic!("row not found");
+    }
+    fn name_is(n: &'static str) -> impl Fn(&Row) -> bool {
+        move |r| matches!(r, Row::Orphan(_) | Row::Optional(_)) && cs_name(r) == n
+    }
+    // Row indices are into the facts built by `facts()`.
+    fn cs_name(r: &Row) -> &'static str {
+        match r {
+            Row::Orphan(0) => "a",
+            Row::Orphan(1) => "b",
+            Row::Orphan(2) => "linux-firmware",
+            Row::Optional(0) => "opt",
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn open_from_updates_and_summary() {
+        let mut a = app();
+        open(&mut a);
+        let c = cs(&a);
+        assert_eq!(c.return_to_kind(), "updates");
+        assert!(matches!(&c.rows[0], Row::Header(h) if h == "No longer needed (3)"));
+        assert!(
+            c.rows
+                .contains(&Row::Header("Only optional for something (1)".into()))
+        );
+        assert!(c.rows.contains(&Row::Header("Package cache".into())));
+        assert!(
+            c.rows
+                .contains(&Row::Header("Unused flatpak runtimes (2)".into()))
+        );
+        assert!(
+            !c.rows
+                .iter()
+                .any(|r| matches!(r, Row::Header(h) if h.starts_with("Kept")))
+        );
+        assert_eq!(c.sel, 1, "first selectable row");
+        // Esc returns to Updates.
+        a.handle_key(key(KeyCode::Esc));
+        assert!(matches!(a.screen, Screen::Updates));
+
+        // From the summary's Orphans item.
+        let mut a = app();
+        let mut d = crate::run_state::DoneState::default();
+        d.post.facts = Some(PostFacts {
+            kernel_reboot: false,
+            hook_installed: true,
+            pacnew: Ok(vec![]),
+            cache: Ok(CacheDry {
+                candidates: 0,
+                bytes: 0,
+            }),
+            new_orphans: vec!["a".into()],
+        });
+        d.post.rebuild_items();
+        assert_eq!(d.post.items.len(), 1);
+        a.screen = Screen::Done(d);
+        assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::CleanupScan);
+        assert!(matches!(a.screen, Screen::Cleanup(_)));
+        a.set_cleanup_facts(facts());
+        assert_eq!(cs(&a).return_to_kind(), "done");
+        assert_eq!(a.handle_key(ch('q')), Effect::PostScan);
+        assert!(matches!(a.screen, Screen::Done(_)));
+    }
+
+    #[test]
+    fn protected_not_selectable() {
+        let mut a = app();
+        open(&mut a);
+        move_to(&mut a, name_is("linux-firmware"));
+        a.handle_key(ch(' '));
+        assert!(cs(&a).selected.is_empty());
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("linux-firmware is part of the protected system set.")
+        );
+        move_to(&mut a, name_is("a"));
+        a.handle_key(ch(' '));
+        assert!(cs(&a).selected.contains("a"));
+        a.handle_key(ch(' '));
+        assert!(cs(&a).selected.is_empty());
+    }
+
+    #[test]
+    fn confirm_lists_cascade_default_no() {
+        let mut a = app();
+        open(&mut a);
+        move_to(&mut a, name_is("a"));
+        a.handle_key(ch(' '));
+        move_to(&mut a, name_is("b"));
+        a.handle_key(ch(' '));
+        a.handle_key(key(KeyCode::Enter));
+        let Some(Popup::ConfirmRemove {
+            names, all, size, ..
+        }) = a.popup.clone()
+        else {
+            panic!("{:?}", a.popup)
+        };
+        assert_eq!(names, ["a", "b"]);
+        // De-duplicated union: liby is listed once.
+        assert_eq!(all, ["a", "b", "libx", "liby", "libz"]);
+        // a + b only (cascade members are not candidates): no summed cascade_size.
+        assert_eq!(size, 200);
+        // Default No: Enter closes without an op.
+        assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::None);
+        assert!(a.popup.is_none());
+        // y removes.
+        a.handle_key(key(KeyCode::Enter));
+        let e = a.handle_key(ch('y'));
+        assert_eq!(
+            e,
+            Effect::HelperOp(Request::RemovePackages {
+                names: vec!["a".into(), "b".into()]
+            })
+        );
+        // The helper's plan opens over the view; Proceed / Abort.
+        a.on_event(Event::Plan {
+            install: vec![],
+            remove: vec!["a".into(), "libx".into()],
+            download_total: 0,
+        });
+        assert!(matches!(a.popup, Some(Popup::Plan { .. })));
+        assert_eq!(
+            a.handle_key(key(KeyCode::Enter)),
+            Effect::Send(Request::Proceed)
+        );
+        // Finished goes to the cleanup view: toast then rescan.
+        let e = a.on_event(Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![],
+        });
+        assert_eq!(e, Effect::CleanupScan);
+        assert!(matches!(a.screen, Screen::Cleanup(_)));
+        assert!(cs(&a).op.is_none() && cs(&a).selected.is_empty());
+        assert!(a.live_toast(std::time::Instant::now()).is_some());
+    }
+
+    #[test]
+    fn cant_stop_remove_popup() {
+        let mut a = app();
+        open(&mut a);
+        move_to(&mut a, name_is("a"));
+        a.handle_key(ch(' '));
+        a.handle_key(key(KeyCode::Enter));
+        a.handle_key(ch('y'));
+        a.on_event(Event::Log {
+            level: nichy_proto::LogLevel::Warning,
+            line: nichy_proto::CANT_STOP_REMOVE.into(),
+        });
+        assert!(matches!(a.popup, Some(Popup::CantStop)));
+    }
+
+    #[test]
+    fn keep_then_undo() {
+        let mut a = app();
+        open(&mut a);
+        move_to(&mut a, name_is("a"));
+        let e = a.handle_key(ch('k'));
+        assert_eq!(
+            e,
+            Effect::HelperOp(Request::SetReason {
+                names: vec!["a".into()],
+                explicit: true
+            })
+        );
+        let fin = Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![],
+        };
+        assert_eq!(a.on_event(fin.clone()), Effect::CleanupScan);
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("Kept a; it won't show up as unneeded any more.")
+        );
+        assert!(cs(&a).kept_this_session.contains("a"));
+        // The rescan result no longer has it; the kept section shows it.
+        let mut f = facts();
+        f.orphans.remove(0);
+        a.set_cleanup_facts(f);
+        let c = cs(&a);
+        assert!(
+            c.rows
+                .contains(&Row::Header("Kept this session (1)".into()))
+        );
+        assert!(c.rows.contains(&Row::Kept("a".into())));
+        move_to(&mut a, |r| matches!(r, Row::Kept(_)));
+        let e = a.handle_key(ch('u'));
+        assert_eq!(
+            e,
+            Effect::HelperOp(Request::SetReason {
+                names: vec!["a".into()],
+                explicit: false
+            })
+        );
+        a.on_event(fin);
+        assert_eq!(
+            a.live_toast(std::time::Instant::now()),
+            Some("a is back to being a dependency.")
+        );
+        assert!(cs(&a).kept_this_session.is_empty());
+    }
+
+    #[test]
+    fn cache_and_flatpak_confirms_defaults() {
+        let mut a = app();
+        open(&mut a);
+        move_to(&mut a, |r| matches!(r, Row::Cache));
+        a.handle_key(key(KeyCode::Enter));
+        assert!(matches!(a.popup, Some(Popup::ConfirmCache)));
+        // Default Yes.
+        assert!(matches!(
+            a.handle_key(key(KeyCode::Enter)),
+            Effect::HelperOp(Request::CleanCache { .. })
+        ));
+        a.on_event(Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![],
+        });
+        move_to(&mut a, |r| matches!(r, Row::Flatpak));
+        a.handle_key(key(KeyCode::Enter));
+        let Some(Popup::ConfirmFlatpakUnused { ids }) = a.popup.clone() else {
+            panic!("{:?}", a.popup)
+        };
+        assert_eq!(ids, ["org.a.Runtime", "org.b.Runtime"]);
+        // Default No.
+        assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::None);
+        assert!(a.popup.is_none() && cs(&a).op.is_none());
+        a.handle_key(key(KeyCode::Enter));
+        assert_eq!(a.handle_key(ch('y')), Effect::RemoveUnusedFlatpaks);
+        assert!(cs(&a).op.is_some());
+        assert_eq!(a.cleanup_op_finished(true, None), Effect::CleanupScan);
+        assert!(cs(&a).op.is_none());
+    }
+
+    #[test]
+    fn one_op_at_a_time() {
+        let mut a = app();
+        open(&mut a);
+        move_to(&mut a, name_is("a"));
+        assert!(matches!(a.handle_key(ch('k')), Effect::HelperOp(_)));
+        let busy = "Wait for the current action to finish.";
+        assert_eq!(a.handle_key(ch('k')), Effect::None);
+        assert_eq!(a.live_toast(std::time::Instant::now()), Some(busy));
+        a.handle_key(ch(' '));
+        a.handle_key(key(KeyCode::Enter));
+        assert!(a.popup.is_none(), "no confirm while busy");
+        // Leaving is blocked too.
+        a.handle_key(key(KeyCode::Esc));
+        assert!(matches!(a.screen, Screen::Cleanup(_)));
+    }
+}

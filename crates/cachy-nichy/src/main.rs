@@ -1562,6 +1562,8 @@ impl Tui {
                     self.helper_op(req).await?;
                     Effect::None
                 }
+                // Wired in a later task.
+                Effect::CleanupScan | Effect::RemoveUnusedFlatpaks => Effect::None,
                 Effect::Reboot => {
                     if let Err(e) = reboot().await {
                         self.app

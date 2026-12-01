@@ -1,5 +1,6 @@
 //! Pure application state: keys and events in, `Effect`s out. No I/O, no terminal.
 
+use crate::cleanup::{CleanupOp, CleanupState, ReturnTo, Row as CRow};
 use crate::review::ReviewState;
 use crate::run_state::{DoneState, ForeignStage, RunState, finish};
 use crate::split::Split;
@@ -9,6 +10,7 @@ use chrono::NaiveDate;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use nichy_alpm::Update;
 use nichy_core::aur::{AurInfo, BuildSet, ReviewItem};
+use nichy_core::cleanup::CleanupFacts;
 use nichy_core::foreign::ForeignLists;
 use nichy_core::holds::Holds;
 use nichy_core::news::{self, NewsItem};
@@ -38,6 +40,8 @@ pub enum Screen {
     Review(ReviewState),
     Running(RunState),
     Done(DoneState),
+    /// Packages and caches that can go; opened with `c` or from the summary's Orphans item.
+    Cleanup(CleanupState),
 }
 
 /// One row of the main list, in display order. Headers can't be selected.
@@ -109,6 +113,19 @@ pub enum Popup {
     ConfirmStop {
         stage: ForeignStage,
     },
+    /// Default No. `all` is every package that goes (the checked ones and what only they
+    /// needed, de-duplicated); `size` is their installed size, a lower bound unless
+    /// `size_exact`. The helper's Plan popup shows the authoritative list afterwards.
+    ConfirmRemove {
+        names: Vec<String>,
+        all: Vec<String>,
+        size: u64,
+        size_exact: bool,
+    },
+    /// Default No.
+    ConfirmFlatpakUnused {
+        ids: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +171,10 @@ pub enum Effect {
     /// Send SIGINT to the running AUR or flatpak stage's child; it then ends through
     /// its usual `Done`.
     StopForeignStage(ForeignStage),
+    /// Scan for what the cleanup view lists; the result goes to `set_cleanup_facts`.
+    CleanupScan,
+    /// Run `flatpak uninstall --unused` as the user; its end goes to `cleanup_op_finished`.
+    RemoveUnusedFlatpaks,
     Many(Vec<Effect>),
 }
 
@@ -234,6 +255,7 @@ enum PostTarget {
     /// The original path and the action on it.
     Pacnew(String, PacnewAction),
     Restore(String),
+    Cleanup(CleanupOp),
 }
 
 /// How long a toast stays in the footer.
@@ -282,6 +304,8 @@ fn popup_id(p: &Option<Popup>) -> (u8, usize) {
         Some(Popup::ConfirmReboot) => (13, 0),
         Some(Popup::ConfirmModulesHook) => (14, 0),
         Some(Popup::ConfirmStop { .. }) => (15, 0),
+        Some(Popup::ConfirmRemove { .. }) => (16, 0),
+        Some(Popup::ConfirmFlatpakUnused { .. }) => (17, 0),
     }
 }
 
@@ -631,7 +655,12 @@ impl App {
             return self.popup_key(k, now);
         }
         if ctrl_c {
-            return Effect::Quit;
+            return match &self.screen {
+                Screen::Cleanup(c) if matches!(c.op, Some(CleanupOp::Remove(_))) => {
+                    Effect::Send(Request::Cancel)
+                }
+                _ => Effect::Quit,
+            };
         }
         match &self.screen {
             Screen::Checking => match k.code {
@@ -645,6 +674,7 @@ impl App {
             },
             Screen::Updates => self.updates_key(k),
             Screen::Review(_) => self.review_key(k),
+            Screen::Cleanup(_) => self.cleanup_key(k),
             Screen::Running(_) => {
                 if k.code == KeyCode::Char('l') {
                     self.log_expanded = !self.log_expanded;
@@ -733,6 +763,13 @@ impl App {
     fn act_on_item(&mut self) -> Effect {
         if self.post_op.is_some() {
             return self.busy_toast();
+        }
+        if self
+            .post()
+            .and_then(|p| p.items.get(p.sel))
+            .is_some_and(|(k, _)| *k == ItemKind::Orphans)
+        {
+            return self.open_cleanup_from_done();
         }
         let Some(p) = self.post() else {
             return Effect::None;
@@ -903,6 +940,10 @@ impl App {
                 }
             }
             KeyCode::Char('r') => return Effect::Recheck,
+            KeyCode::Char('c') => {
+                self.screen = Screen::Cleanup(CleanupState::new(ReturnTo::Updates));
+                return Effect::CleanupScan;
+            }
             KeyCode::Char('o') => {
                 if let Some(url) = self
                     .selected()
@@ -1368,6 +1409,13 @@ impl App {
                         keep_old: self.conf.keep_old,
                         keep_uninstalled: self.conf.keep_uninstalled,
                     };
+                    if matches!(self.screen, Screen::Cleanup(_)) {
+                        return self.start_cleanup_op(
+                            CleanupOp::Cache,
+                            Some(req),
+                            "Cache cleaned".into(),
+                        );
+                    }
                     return self.start_op(ItemKind::Cache, req, "Cache cleaned".into());
                 }
                 if no {
@@ -1400,6 +1448,30 @@ impl App {
                     }
                     self.popup = None;
                     return Effect::StopForeignStage(stage);
+                }
+                if no || k.code == KeyCode::Enter {
+                    self.popup = None;
+                }
+            }
+            Popup::ConfirmRemove { names, .. } => {
+                if k.code == KeyCode::Char('y') {
+                    return self.start_cleanup_op(
+                        CleanupOp::Remove(names.clone()),
+                        Some(Request::RemovePackages { names }),
+                        "Removed the selected packages.".into(),
+                    );
+                }
+                if no || k.code == KeyCode::Enter {
+                    self.popup = None;
+                }
+            }
+            Popup::ConfirmFlatpakUnused { .. } => {
+                if k.code == KeyCode::Char('y') {
+                    return self.start_cleanup_op(
+                        CleanupOp::Flatpak,
+                        None,
+                        "Removed the unused flatpak runtimes.".into(),
+                    );
                 }
                 if no || k.code == KeyCode::Enter {
                     self.popup = None;
@@ -1466,6 +1538,14 @@ impl App {
                     p.service_results.push((unit, active, state));
                 }
             }
+            Event::Finished { ok, error, .. } if matches!(self.screen, Screen::Cleanup(_)) => {
+                // Not an upgrade: a stray one (no cleanup op running) is ignored.
+                if self.post_op.is_none() {
+                    return Effect::None;
+                }
+                self.popup = None;
+                return self.finish_cleanup_op(ok, error);
+            }
             Event::Finished { ok, error, .. }
                 if self.post_op.is_some() && self.post().is_some() =>
             {
@@ -1503,6 +1583,13 @@ impl App {
                     && line == placed_without_backup(&format!("{orig}.pacnew"), orig)
                 {
                     self.post_op_placed = true;
+                }
+                if matches!(self.screen, Screen::Cleanup(_))
+                    && self.post_op.is_some()
+                    && line == nichy_proto::CANT_STOP_REMOVE
+                    && self.popup.is_none()
+                {
+                    self.popup = Some(Popup::CantStop);
                 }
                 if let Screen::Running(rs) = &mut self.screen {
                     rs.apply(&e);
@@ -1818,11 +1905,229 @@ impl App {
     /// A post-update operation could not run or died: mark its item Failed.
     pub fn post_op_failed(&mut self, msg: String) {
         self.merge_after_backup = None;
+        if matches!(self.screen, Screen::Cleanup(_)) {
+            if self.post_op.take().is_some() {
+                self.post_op_target = None;
+                if let Screen::Cleanup(c) = &mut self.screen {
+                    c.op = None;
+                }
+                self.show_toast(msg, std::time::Instant::now());
+            }
+            return;
+        }
         if let Some(kind) = self.post_op.take()
             && let Some(p) = self.post_mut()
         {
             p.set_state(kind, ItemState::Failed(msg));
         }
+    }
+
+    fn cleanup_mut(&mut self) -> Option<&mut CleanupState> {
+        match &mut self.screen {
+            Screen::Cleanup(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Opens the view from the summary's Orphans item, keeping the summary to return to.
+    fn open_cleanup_from_done(&mut self) -> Effect {
+        let Screen::Done(d) = std::mem::replace(&mut self.screen, Screen::Updates) else {
+            return Effect::None;
+        };
+        self.screen = Screen::Cleanup(CleanupState::new(ReturnTo::Done(Box::new(d))));
+        Effect::CleanupScan
+    }
+
+    /// Esc or `q`: back to where the view was opened from.
+    fn leave_cleanup(&mut self) -> Effect {
+        if !matches!(self.screen, Screen::Cleanup(_)) {
+            return Effect::None;
+        }
+        let Screen::Cleanup(c) = std::mem::replace(&mut self.screen, Screen::Updates) else {
+            return Effect::None;
+        };
+        match c.return_to {
+            ReturnTo::Updates => {
+                self.fix_sel();
+                Effect::None
+            }
+            ReturnTo::Done(d) => {
+                self.screen = Screen::Done(*d);
+                // What is orphaned may have changed.
+                Effect::PostScan
+            }
+        }
+    }
+
+    /// The scan result for the open view; ignored on any other screen.
+    pub fn set_cleanup_facts(&mut self, f: CleanupFacts) {
+        if let Some(c) = self.cleanup_mut() {
+            c.facts = Some(f);
+            c.rebuild();
+        }
+    }
+
+    /// Emits a cleanup operation (`req` for the helper, `None` for the flatpak removal),
+    /// one at a time. Its `Finished` (or [`Self::cleanup_op_finished`]) ends it.
+    fn start_cleanup_op(&mut self, op: CleanupOp, req: Option<Request>, done: String) -> Effect {
+        self.popup = None;
+        if self.post_op.is_some() {
+            return self.busy_toast();
+        }
+        self.post_op_done = done;
+        self.post_op_placed = false;
+        self.merge_after_backup = None;
+        self.post_op = Some(ItemKind::Orphans);
+        self.post_op_target = Some(PostTarget::Cleanup(op.clone()));
+        if let Some(c) = self.cleanup_mut() {
+            c.op = Some(op);
+        }
+        match req {
+            Some(r) => Effect::HelperOp(r),
+            None => Effect::RemoveUnusedFlatpaks,
+        }
+    }
+
+    /// The flatpak removal ended (`error`: why it failed).
+    pub fn cleanup_op_finished(&mut self, ok: bool, error: Option<String>) -> Effect {
+        if self.post_op.is_none() || !matches!(self.screen, Screen::Cleanup(_)) {
+            return Effect::None;
+        }
+        self.finish_cleanup_op(ok, error)
+    }
+
+    /// An operation of the cleanup view ended: toast, update the kept set, rescan.
+    fn finish_cleanup_op(&mut self, ok: bool, error: Option<String>) -> Effect {
+        self.post_op = None;
+        let done = std::mem::take(&mut self.post_op_done);
+        let target = self.post_op_target.take();
+        let toast = if ok {
+            done
+        } else {
+            error.map_or_else(
+                || "The operation failed.".to_string(),
+                |e| crate::format::display_safe(&e).into_owned(),
+            )
+        };
+        if let Some(c) = self.cleanup_mut() {
+            c.op = None;
+            if ok {
+                match target {
+                    Some(PostTarget::Cleanup(CleanupOp::Keep(names))) => {
+                        c.selected.retain(|n| !names.contains(n));
+                        c.kept_this_session.extend(names);
+                    }
+                    Some(PostTarget::Cleanup(CleanupOp::Undo(names))) => {
+                        for n in &names {
+                            c.kept_this_session.remove(n);
+                        }
+                    }
+                    Some(PostTarget::Cleanup(CleanupOp::Remove(_))) => c.selected.clear(),
+                    _ => {}
+                }
+            }
+            c.rebuild();
+        }
+        self.show_toast(toast, std::time::Instant::now());
+        Effect::CleanupScan
+    }
+
+    fn cleanup_key(&mut self, k: KeyEvent) -> Effect {
+        let now = std::time::Instant::now();
+        let busy = self.post_op.is_some();
+        let Some(c) = self.cleanup_mut() else {
+            return Effect::None;
+        };
+        match k.code {
+            KeyCode::Up => c.move_sel(-1),
+            KeyCode::Down => c.move_sel(1),
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if matches!(c.op, Some(CleanupOp::Remove(_))) {
+                    return Effect::Send(Request::Cancel);
+                }
+                if busy {
+                    return self.busy_toast();
+                }
+                return self.leave_cleanup();
+            }
+            KeyCode::Char(' ') => {
+                let hit = c.selected_row().and_then(|r| c.candidate(r)).cloned();
+                if let Some(cand) = hit {
+                    if cand.protected {
+                        let msg = format!("{} is part of the protected system set.", cand.name);
+                        self.show_toast(msg, now);
+                    } else if !c.selected.remove(&cand.name) {
+                        c.selected.insert(cand.name);
+                    }
+                }
+            }
+            KeyCode::Char('k') => {
+                let names = c.keep_targets();
+                if busy {
+                    return self.busy_toast();
+                }
+                if names.is_empty() {
+                    return Effect::None;
+                }
+                let done = match names.as_slice() {
+                    [n] => format!("Kept {n}; it won't show up as unneeded any more."),
+                    _ => format!(
+                        "Kept {} packages; they won't show up as unneeded any more.",
+                        names.len()
+                    ),
+                };
+                return self.start_cleanup_op(
+                    CleanupOp::Keep(names.clone()),
+                    Some(Request::SetReason {
+                        names,
+                        explicit: true,
+                    }),
+                    done,
+                );
+            }
+            KeyCode::Char('u') => {
+                let Some(CRow::Kept(name)) = c.selected_row().cloned() else {
+                    return Effect::None;
+                };
+                if busy {
+                    return self.busy_toast();
+                }
+                return self.start_cleanup_op(
+                    CleanupOp::Undo(vec![name.clone()]),
+                    Some(Request::SetReason {
+                        names: vec![name.clone()],
+                        explicit: false,
+                    }),
+                    format!("{name} is back to being a dependency."),
+                );
+            }
+            KeyCode::Enter => {
+                if busy {
+                    return self.busy_toast();
+                }
+                if !c.selected.is_empty() {
+                    let names: Vec<String> = c.selected.iter().cloned().collect();
+                    let (all, size, size_exact) = c.removal_union(&names);
+                    self.popup = Some(Popup::ConfirmRemove {
+                        names,
+                        all,
+                        size,
+                        size_exact,
+                    });
+                } else {
+                    match c.selected_row() {
+                        Some(CRow::Cache) => self.popup = Some(Popup::ConfirmCache),
+                        Some(CRow::Flatpak) => {
+                            let ids = c.flatpak_ids();
+                            self.popup = Some(Popup::ConfirmFlatpakUnused { ids });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Effect::None
     }
 
     /// Shows `msg` in the footer for [`TOAST_TTL`] from `now`.
@@ -3023,7 +3328,6 @@ mod tests {
         let mut f = facts();
         f.new_orphans = vec!["x".into()];
         let mut a = done_app(f, &[]);
-        assert_eq!(a.handle_key(key(KeyCode::Enter)), Effect::None);
         a.handle_key(ch('l'));
         assert!(a.log_expanded);
         assert_eq!(a.handle_key(ch('q')), Effect::Quit);
