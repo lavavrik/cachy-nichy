@@ -1664,10 +1664,13 @@ fn rows_render_with_markers() {
     assert!(t.contains("[ ] alpha  2.0 KiB  alpha desc"), "{t}");
     assert!(t.contains("[x] beta"), "{t}");
     // The test buffer pads the wide glyph with a blank cell.
-    assert!(
-        t.contains("🔒") && t.contains("linux-firmware  2.0 KiB"),
-        "{t}"
-    );
+    let lock = t.lines().find(|l| l.contains("linux-firmware")).unwrap();
+    let alpha = t.lines().find(|l| l.contains("[ ] alpha")).unwrap();
+    assert!(lock.starts_with("│ 🔒"), "{lock}");
+    // Drop the blank cell the buffer adds after the wide glyph, then compare columns.
+    let norm = lock.replacen("🔒  ", "🔒 ", 1);
+    let col = |l: &str, n: &str| unicode_width::UnicodeWidthStr::width(&l[..l.find(n).unwrap()]);
+    assert_eq!(col(&norm, "linux-firmware"), col(alpha, "alpha"), "{t}");
     assert!(t.contains("[ ] gamma"), "{t}");
     assert!(t.contains(" · optional for foo, bar"), "{t}");
     assert!(t.contains("⌫ 5.0 MiB can be freed (3 packages)"), "{t}");
@@ -1793,6 +1796,11 @@ fn scan_errors_are_shown_and_block_empty_state() {
         "{t}"
     );
     assert!(!t.contains("Nothing to clean up."), "{t}");
+    let warn = t.find("Couldn't check the package cache").unwrap();
+    assert!(
+        warn < t.find("Couldn't check unused flatpaks").unwrap(),
+        "{t}"
+    );
     assert!(!t.contains('\x1b'));
     // No failure and nothing found: the empty state.
     let c = cleanup_mut(&mut a);
@@ -1866,4 +1874,24 @@ fn busy_line_remove_and_keep() {
     assert!(text(&a, 100, 30).contains("Removing…"));
     cleanup_mut(&mut a).op = Some(CleanupOp::Keep(vec!["alpha".into()]));
     assert!(text(&a, 100, 30).contains("Keeping…"));
+}
+
+#[test]
+fn scan_errors_come_before_the_first_group() {
+    let mut a = cleanup_app();
+    let c = cleanup_mut(&mut a);
+    let mut f = c.facts.take().unwrap();
+    f.cache = Err("boom".into());
+    f.flatpak_unused = Some(Err("nope".into()));
+    c.set_facts(f);
+    let t = text(&a, 100, 30);
+    let header = t.find("No longer needed").unwrap();
+    assert!(
+        t.find("Couldn't check the package cache: boom").unwrap() < header,
+        "{t}"
+    );
+    assert!(
+        t.find("Couldn't check unused flatpaks: nope").unwrap() < header,
+        "{t}"
+    );
 }

@@ -155,6 +155,10 @@ pub(super) fn draw(f: &mut Frame, app: &App, c: &CleanupState, body: Rect) {
     // Display lines; remember where the selected row sits so it stays in view.
     let mut lines: Vec<Line> = Vec::new();
     let mut sel_at = (0, 1);
+    for e in &scan_errs {
+        let text = format::truncate(&format!(" {e}"), w);
+        lines.push(Line::from(Span::styled(text, t.style(Token::Warn))));
+    }
     for (i, row) in c.rows.iter().enumerate() {
         let is_sel = i == c.sel && row.selectable();
         let text = format::truncate(&format!(" {}", row_text(c, row)), w);
@@ -175,10 +179,6 @@ pub(super) fn draw(f: &mut Frame, app: &App, c: &CleanupState, body: Rect) {
         if i == c.sel {
             sel_at = (start, lines.len() - start);
         }
-    }
-    for e in &scan_errs {
-        let text = format::truncate(&format!(" {e}"), w);
-        lines.push(Line::from(Span::styled(text, t.style(Token::Warn))));
     }
     let h = usize::from(list.height);
     let end = sel_at.0 + sel_at.1;
