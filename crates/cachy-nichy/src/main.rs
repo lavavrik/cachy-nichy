@@ -539,6 +539,34 @@ fn compute_removal(names: &[String]) -> Result<nichy_core::cleanup::RemovalPlan,
     ))
 }
 
+/// Follows the cleanup view's unused-flatpak removal: keeps its last non-empty output
+/// line so a failure can say what flatpak said.
+#[derive(Debug, Default)]
+struct FlatpakRemoval {
+    last: Option<String>,
+}
+
+impl FlatpakRemoval {
+    /// One line of the stage; at its end, `(ok, error)` for `cleanup_op_finished`.
+    fn line(&mut self, l: StageLine) -> Option<(bool, Option<String>)> {
+        match l {
+            StageLine::Done { ok, .. } => {
+                let err = (!ok).then(|| match self.last.take() {
+                    Some(l) => format!("flatpak couldn't remove the unused runtimes: {l}"),
+                    None => "flatpak couldn't remove the unused runtimes.".to_string(),
+                });
+                Some((ok, err))
+            }
+            StageLine::Flatpak(_, t) | StageLine::Aur(_, t) => {
+                if !t.trim().is_empty() {
+                    self.last = Some(t.trim().to_string());
+                }
+                None
+            }
+        }
+    }
+}
+
 /// An event from the background service scan's helper. It is not a post-update
 /// operation: its `Finished` never reaches the app (it would end a running operation).
 fn scan_event(app: &mut App, ev: Event) -> Effect {
@@ -846,6 +874,7 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         cleanup_scan: None,
         cleanup_rescan: false,
         cleanup_stage: None,
+        cleanup_flatpak: FlatpakRemoval::default(),
         removal_task: None,
         check: None,
         synced_db: None,
@@ -908,6 +937,8 @@ struct Tui {
     cleanup_rescan: bool,
     /// The cleanup view's unused-flatpak removal.
     cleanup_stage: Option<mpsc::Receiver<StageLine>>,
+    /// Its last output line, for the error toast.
+    cleanup_flatpak: FlatpakRemoval,
     /// The removal set being worked out for the cleanup view's confirmation.
     removal_task: Option<JoinHandle<Result<nichy_core::cleanup::RemovalPlan, String>>>,
     check: Option<JoinHandle<Result<CheckResult>>>,
@@ -1060,13 +1091,10 @@ impl Tui {
                     self.dirty = true;
                 }
                 l = next_stage_line(&mut self.cleanup_stage), if self.cleanup_stage.is_some() => {
-                    // Only the end matters; a closed channel without Done failed.
-                    if let StageLine::Done { ok, .. } =
-                        l.unwrap_or(StageLine::Done { ok: false, code: None })
-                    {
+                    // A closed channel without Done failed.
+                    let l = l.unwrap_or(StageLine::Done { ok: false, code: None });
+                    if let Some((ok, err)) = self.cleanup_flatpak.line(l) {
                         self.cleanup_stage = None;
-                        let err = (!ok)
-                            .then(|| "flatpak couldn't remove the unused runtimes.".to_string());
                         let eff = self.app.cleanup_op_finished(ok, err);
                         self.apply(eff).await?;
                     }
@@ -1642,6 +1670,7 @@ impl Tui {
                 Effect::RemoveUnusedFlatpaks => {
                     let args = runner::flatpak_unused_args();
                     let stage = runner::run_stage("flatpak", &args, StageKind::Flatpak).await;
+                    self.cleanup_flatpak = FlatpakRemoval::default();
                     self.cleanup_stage = Some(stage.lines);
                     Effect::None
                 }
@@ -1930,6 +1959,50 @@ mod tests {
             new: "2".into(),
             download_size: 1,
         }
+    }
+
+    #[test]
+    fn failed_flatpak_removal_names_its_last_line() {
+        use nichy_post::FlatpakLine;
+        let line = |t: &str| StageLine::Flatpak(FlatpakLine::Other, t.into());
+        let mut f = FlatpakRemoval::default();
+        assert_eq!(f.line(line("Uninstalling org.a.Runtime")), None);
+        assert_eq!(f.line(line("error: org.a.Runtime is in use")), None);
+        assert_eq!(f.line(line("   ")), None);
+        assert_eq!(
+            f.line(StageLine::Done {
+                ok: false,
+                code: Some(1)
+            }),
+            Some((
+                false,
+                Some(
+                    "flatpak couldn't remove the unused runtimes: error: org.a.Runtime is in use"
+                        .into()
+                )
+            ))
+        );
+        // Nothing printed: the plain message.
+        let mut f = FlatpakRemoval::default();
+        assert_eq!(
+            f.line(StageLine::Done {
+                ok: false,
+                code: None
+            }),
+            Some((
+                false,
+                Some("flatpak couldn't remove the unused runtimes.".into())
+            ))
+        );
+        let mut f = FlatpakRemoval::default();
+        f.line(line("done"));
+        assert_eq!(
+            f.line(StageLine::Done {
+                ok: true,
+                code: Some(0)
+            }),
+            Some((true, None))
+        );
     }
 
     #[test]
