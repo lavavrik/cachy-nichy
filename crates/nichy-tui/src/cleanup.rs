@@ -66,6 +66,8 @@ pub struct CleanupState {
     pub kept_this_session: BTreeSet<String>,
     pub op: Option<CleanupOp>,
     pub return_to: ReturnTo,
+    /// A removal succeeded during this visit: the update list may be stale.
+    pub removed_this_visit: bool,
 }
 
 impl CleanupState {
@@ -79,6 +81,7 @@ impl CleanupState {
             kept_this_session: BTreeSet::new(),
             op: None,
             return_to,
+            removed_this_visit: false,
         }
     }
 
@@ -573,6 +576,37 @@ mod tests {
         a.set_cleanup_scan_error("still no db".into());
         a.set_cleanup_facts(facts());
         assert_eq!(cs(&a).scan_error, None);
+    }
+
+    #[test]
+    fn leaving_after_a_removal_rechecks_updates() {
+        let remove = |a: &mut App, ok: bool| {
+            move_to(a, name_is("a"));
+            a.handle_key(ch(' '));
+            a.handle_key(key(KeyCode::Enter));
+            a.set_removal_plan(Ok(plan(&["a"])));
+            a.handle_key(ch('y'));
+            a.on_event(Event::Finished {
+                ok,
+                error: None,
+                upgraded: vec![],
+            });
+            a.set_cleanup_facts(facts());
+        };
+        // Nothing removed: plain return.
+        let mut a = app();
+        open(&mut a);
+        remove(&mut a, false);
+        assert_eq!(a.handle_key(key(KeyCode::Esc)), Effect::None);
+        assert!(matches!(a.screen, Screen::Updates));
+        // Removed something: the update list may have changed.
+        open(&mut a);
+        remove(&mut a, true);
+        assert_eq!(a.handle_key(key(KeyCode::Esc)), Effect::Recheck);
+        assert!(matches!(a.screen, Screen::Updates));
+        // A new visit starts clean.
+        open(&mut a);
+        assert_eq!(a.handle_key(ch('q')), Effect::None);
     }
 
     #[test]

@@ -1956,7 +1956,12 @@ impl App {
         match c.return_to {
             ReturnTo::Updates => {
                 self.fix_sel();
-                Effect::None
+                // Removed packages may have had pending updates (or been held).
+                if c.removed_this_visit {
+                    Effect::Recheck
+                } else {
+                    Effect::None
+                }
             }
             ReturnTo::Done(d) => {
                 self.screen = Screen::Done(*d);
@@ -2079,7 +2084,10 @@ impl App {
                             c.kept_this_session.remove(n);
                         }
                     }
-                    Some(PostTarget::Cleanup(CleanupOp::Remove(_))) => c.selected.clear(),
+                    Some(PostTarget::Cleanup(CleanupOp::Remove(_))) => {
+                        c.selected.clear();
+                        c.removed_this_visit = true;
+                    }
                     _ => {}
                 }
             }
