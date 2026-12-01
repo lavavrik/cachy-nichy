@@ -25,7 +25,10 @@ pub struct Update {
 /// The caller must keep `tmp` alive: after a timeout the background sync thread may still be
 /// using it.
 pub fn sync_temp(conf: &Path, tmp: &Path, timeout: Duration) -> Result<PathBuf> {
-    let (_, pconf) = open(&ConfPaths { conf: conf.to_path_buf(), dbpath_override: None })?;
+    let (_, pconf) = open(&ConfPaths {
+        conf: conf.to_path_buf(),
+        dbpath_override: None,
+    })?;
     let real = PathBuf::from(&pconf.db_path);
     let db = tmp.join("db");
     let sync = db.join("sync");
@@ -41,18 +44,25 @@ pub fn sync_temp(conf: &Path, tmp: &Path, timeout: Duration) -> Result<PathBuf> 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let r = (|| -> Result<()> {
-            let (mut alpm, _) = open(&ConfPaths { conf, dbpath_override: Some(dbp) })?;
+            let (mut alpm, _) = open(&ConfPaths {
+                conf,
+                dbpath_override: Some(dbp),
+            })?;
             // Unprivileged: libalpm cannot drop to DownloadUser, so disable the sandbox.
-            alpm.set_sandbox_user(None::<String>).context("disabling sandbox user")?;
+            alpm.set_sandbox_user(None::<String>)
+                .context("disabling sandbox user")?;
             alpm.set_disable_sandbox_filesystem(true);
             alpm.set_disable_sandbox_syscalls(true);
             let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let l2 = log.clone();
-            alpm.set_log_cb(l2, |level, msg, l: &mut std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
-                if level.intersects(alpm::LogLevel::ERROR | alpm::LogLevel::WARNING) {
-                    l.lock().unwrap().push(msg.trim().to_string());
-                }
-            });
+            alpm.set_log_cb(
+                l2,
+                |level, msg, l: &mut std::sync::Arc<std::sync::Mutex<Vec<String>>>| {
+                    if level.intersects(alpm::LogLevel::ERROR | alpm::LogLevel::WARNING) {
+                        l.lock().unwrap().push(msg.trim().to_string());
+                    }
+                },
+            );
             let res = alpm.syncdbs_mut().update(false);
             res.map_err(|e| {
                 let detail = log.lock().unwrap().join("; ");

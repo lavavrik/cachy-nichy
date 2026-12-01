@@ -35,7 +35,11 @@ fn script(dir: &tempfile::TempDir, body: &str) -> PathBuf {
 }
 
 fn major() -> String {
-    nichy_alpm::libalpm_version().split('.').next().unwrap().to_string()
+    nichy_alpm::libalpm_version()
+        .split('.')
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 /// Freshly written scripts can hit ETXTBSY when another test forks concurrently; retry.
@@ -68,7 +72,9 @@ async fn client_runs_a_full_upgrade() {
     )
     .await
     .unwrap();
-    c.send(Request::SysUpgrade { ignore: vec![] }).await.unwrap();
+    c.send(Request::SysUpgrade { ignore: vec![] })
+        .await
+        .unwrap();
     let mut last = None;
     while let Some(e) = next(&mut c).await {
         if matches!(e, Event::Plan { .. }) {
@@ -120,7 +126,7 @@ async fn helper_crash_synthesizes_failure() {
     let p = script(
         &d,
         &format!(
-            "echo '{{\"type\":\"hello\",\"proto\":2,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; echo oops >&2; exit 3",
+            "echo '{{\"type\":\"hello\",\"proto\":4,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; echo oops >&2; exit 3",
             major()
         ),
     );
@@ -130,12 +136,19 @@ async fn helper_crash_synthesizes_failure() {
         evs.push(e);
     }
     match evs.last() {
-        Some(Event::Finished { ok: false, error: Some(m), .. }) => {
+        Some(Event::Finished {
+            ok: false,
+            error: Some(m),
+            ..
+        }) => {
             assert!(m.contains("exit status 3"), "{m}")
         }
         other => panic!("{other:?}"),
     }
-    assert!(evs.iter().any(|e| matches!(e, Event::Log { line, .. } if line == "oops")));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::Log { line, .. } if line == "oops"))
+    );
 }
 
 #[tokio::test]
@@ -145,7 +158,7 @@ async fn open_stdout_after_exit_does_not_hang() {
     let p = script(
         &d,
         &format!(
-            "echo '{{\"type\":\"hello\",\"proto\":2,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; sleep 20 &\nexit 0",
+            "echo '{{\"type\":\"hello\",\"proto\":4,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'; sleep 20 &\nexit 0",
             major()
         ),
     );
@@ -163,7 +176,7 @@ async fn real_finished_survives_slow_consumer_and_fast_exit() {
     let p = script(
         &d,
         &format!(
-            "echo '{{\"type\":\"hello\",\"proto\":2,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'
+            "echo '{{\"type\":\"hello\",\"proto\":4,\"helper_version\":\"x\",\"libalpm\":\"{}.0.0\"}}'
 i=0; while [ $i -lt 600 ]; do echo '{{\"type\":\"log\",\"level\":\"info\",\"line\":\"l\"}}'; i=$((i+1)); done
 echo '{{\"type\":\"finished\",\"ok\":true,\"error\":null,\"upgraded\":[]}}'",
             major()
@@ -180,7 +193,10 @@ echo '{{\"type\":\"finished\",\"ok\":true,\"error\":null,\"upgraded\":[]}}'",
         last = Some(e);
     }
     assert_eq!(logs, 600);
-    assert!(matches!(last, Some(Event::Finished { ok: true, .. })), "{last:?}");
+    assert!(
+        matches!(last, Some(Event::Finished { ok: true, .. })),
+        "{last:?}"
+    );
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 use crate::paths::Paths;
+use crate::post::{FlatpakUpdate, ForeignUpdate};
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use std::collections::BTreeSet;
@@ -39,7 +40,8 @@ fn write_in_place(p: &Paths, name: &str, content: &str) -> Result<()> {
         .truncate(true)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
-    f.write_all(content.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
+    f.write_all(content.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
     f.flush()?;
     Ok(())
 }
@@ -49,11 +51,14 @@ fn first_word(line: &str) -> &str {
 }
 
 fn keep_lines(content: &str, keep: impl Fn(&str) -> bool) -> String {
-    content.lines().filter(|l| !l.trim().is_empty() && keep(first_word(l))).fold(String::new(), |mut a, l| {
-        a.push_str(l);
-        a.push('\n');
-        a
-    })
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty() && keep(first_word(l)))
+        .fold(String::new(), |mut a, l| {
+            a.push_str(l);
+            a.push('\n');
+            a
+        })
 }
 
 /// Date of the last successful update run, from `last_update_run`.
@@ -91,7 +96,10 @@ fn style_from_icon(current: &str) -> (String, bool) {
         Some(s) => (s, true),
         None => (rest, false),
     };
-    (if style.is_empty() { "blue" } else { style }.to_string(), cb)
+    (
+        if style.is_empty() { "blue" } else { style }.to_string(),
+        cb,
+    )
 }
 
 /// Update the tray icon from `last_updates_check`. Like upstream, the up-to-date
@@ -113,8 +121,14 @@ fn set_icon(p: &Paths) -> Result<()> {
 
 /// After a successful update: keep only still-held packages in the pending list,
 /// rebuild the combined list, record today's date and refresh the icon.
-pub fn after_successful_update(p: &Paths, today: NaiveDate, remaining_held: &[String]) -> Result<()> {
-    let pkgs = keep_lines(&read(p, PACKAGES).unwrap_or_default(), |w| remaining_held.iter().any(|h| h == w));
+pub fn after_successful_update(
+    p: &Paths,
+    today: NaiveDate,
+    remaining_held: &[String],
+) -> Result<()> {
+    let pkgs = keep_lines(&read(p, PACKAGES).unwrap_or_default(), |w| {
+        remaining_held.iter().any(|h| h == w)
+    });
     write_atomic(p, PACKAGES, &pkgs)?;
     let mut all = pkgs;
     for name in [AUR, FLATPAK] {
@@ -148,7 +162,11 @@ pub fn save_unfiltered(p: &Paths) -> Result<()> {
 /// copy (if there is one), then filter with the remaining holds and refresh the icon.
 /// The unfiltered copy only has the combined list, so released lines go back into
 /// `last_updates_check_packages` (holds are on repo packages) unless a sub-list has them.
-pub fn release_holds(p: &Paths, released: &BTreeSet<String>, held: &BTreeSet<String>) -> Result<()> {
+pub fn release_holds(
+    p: &Paths,
+    released: &BTreeSet<String>,
+    held: &BTreeSet<String>,
+) -> Result<()> {
     if let Some(unfiltered) = read(p, UNFILTERED) {
         let present: BTreeSet<String> = [PACKAGES, AUR, FLATPAK]
             .iter()
@@ -156,7 +174,11 @@ pub fn release_holds(p: &Paths, released: &BTreeSet<String>, held: &BTreeSet<Str
             .flat_map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
             .collect();
         let back = keep_lines(&unfiltered, |w| released.contains(w));
-        let back: String = back.lines().filter(|l| !present.contains(*l)).map(|l| format!("{l}\n")).collect();
+        let back: String = back
+            .lines()
+            .filter(|l| !present.contains(*l))
+            .map(|l| format!("{l}\n"))
+            .collect();
         if !back.is_empty() {
             let mut pkgs = keep_lines(&read(p, PACKAGES).unwrap_or_default(), |_| true);
             pkgs.push_str(&back);
@@ -178,6 +200,62 @@ pub fn filter_held(p: &Paths, held: &BTreeSet<String>) -> Result<()> {
             write_atomic(p, name, &keep_lines(&s, |w| !held.contains(w)))?;
         }
     }
+    set_icon(p)
+}
+
+/// After the AUR and flatpak stages. `aur`/`flatpak` are the entries still pending
+/// (unpicked, failed or held); `None` leaves that list alone (the stage didn't run).
+/// The lists are rewritten in upstream's line format (`name old -> new` for AUR,
+/// `app version` for flatpak) without held names, the combined list is rebuilt, and the
+/// side file loses the lines of the entries that were updated (held ones stay there).
+pub fn after_foreign_stages(
+    p: &Paths,
+    aur: Option<&[ForeignUpdate]>,
+    flatpak: Option<&[FlatpakUpdate]>,
+    held: &BTreeSet<String>,
+) -> Result<()> {
+    let mut updated: BTreeSet<String> = BTreeSet::new();
+    let mut rewrite = |name: &str, left: Vec<(String, String)>| -> Result<()> {
+        let keep: BTreeSet<&str> = left.iter().map(|(w, _)| w.as_str()).collect();
+        for l in read(p, name).unwrap_or_default().lines() {
+            let w = first_word(l);
+            if !w.is_empty() && !keep.contains(w) && !held.contains(w) {
+                updated.insert(w.to_string());
+            }
+        }
+        let text: String = left
+            .iter()
+            .filter(|(w, _)| !held.contains(w))
+            .map(|(_, l)| format!("{l}\n"))
+            .collect();
+        write_atomic(p, name, &text)
+    };
+    if let Some(a) = aur {
+        let left = a
+            .iter()
+            .map(|u| (u.name.clone(), format!("{} {} -> {}", u.name, u.old, u.new)))
+            .collect();
+        rewrite(AUR, left)?;
+    }
+    if let Some(f) = flatpak {
+        let left = f
+            .iter()
+            .map(|u| (u.app.clone(), format!("{} {}", u.app, u.new)))
+            .collect();
+        rewrite(FLATPAK, left)?;
+    }
+    let mut all = String::new();
+    for name in [PACKAGES, AUR, FLATPAK] {
+        if let Some(s) = read(p, name) {
+            all.push_str(&keep_lines(&s, |_| true));
+        }
+    }
+    write_atomic(p, ALL, &all)?;
+    let side = match read(p, UNFILTERED) {
+        Some(s) => keep_lines(&s, |w| !updated.contains(w)),
+        None => all,
+    };
+    write_atomic(p, UNFILTERED, &side)?;
     set_icon(p)
 }
 
@@ -214,20 +292,35 @@ mod tests {
     #[test]
     fn filter_held_keeps_others_and_colourblind() {
         let (_d, p) = setup();
-        w(&p, "last_updates_check_packages", "mesa 1 -> 2\nfoo 1 -> 2\n");
+        w(
+            &p,
+            "last_updates_check_packages",
+            "mesa 1 -> 2\nfoo 1 -> 2\n",
+        );
         w(&p, "last_updates_check_aur", "mesa-git 1 -> 2\n");
-        w(&p, "last_updates_check", "mesa 1 -> 2\nfoo 1 -> 2\nmesa-git 1 -> 2\n");
+        w(
+            &p,
+            "last_updates_check",
+            "mesa 1 -> 2\nfoo 1 -> 2\nmesa-git 1 -> 2\n",
+        );
         w(&p, "tray_icon", "cachy-update_updates-available-light-cb\n");
         let held: BTreeSet<String> = ["mesa".to_string()].into();
         filter_held(&p, &held).unwrap();
         assert_eq!(r(&p, "last_updates_check"), "foo 1 -> 2\nmesa-git 1 -> 2\n");
-        assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-light-cb\n");
+        assert_eq!(
+            r(&p, "tray_icon"),
+            "cachy-update_updates-available-light-cb\n"
+        );
     }
 
     #[test]
     fn successful_update_keeps_held_and_records_date() {
         let (_d, p) = setup();
-        w(&p, "last_updates_check_packages", "foo 1 -> 2\nbar 1 -> 2\n");
+        w(
+            &p,
+            "last_updates_check_packages",
+            "foo 1 -> 2\nbar 1 -> 2\n",
+        );
         w(&p, "last_updates_check", "foo 1 -> 2\nbar 1 -> 2\n");
         w(&p, "tray_icon", "cachy-update-blue\n");
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
@@ -265,13 +358,24 @@ mod tests {
     fn config_sets_style_and_colourblind() {
         let (_d, p) = setup();
         fs::create_dir_all(p.arch_update_conf.parent().unwrap()).unwrap();
-        fs::write(&p.arch_update_conf, "# c\nTrayIconStyle = dark\nColorblindMode\n").unwrap();
+        fs::write(
+            &p.arch_update_conf,
+            "# c\nTrayIconStyle = dark\nColorblindMode\n",
+        )
+        .unwrap();
         w(&p, "tray_icon", "cachy-update-blue\n");
-        w(&p, "last_updates_check_packages", "mesa 1 -> 2\nfoo 1 -> 2\n");
+        w(
+            &p,
+            "last_updates_check_packages",
+            "mesa 1 -> 2\nfoo 1 -> 2\n",
+        );
         w(&p, "last_updates_check", "mesa 1 -> 2\nfoo 1 -> 2\n");
         let held: BTreeSet<String> = ["mesa".to_string()].into();
         filter_held(&p, &held).unwrap();
-        assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-dark-cb\n");
+        assert_eq!(
+            r(&p, "tray_icon"),
+            "cachy-update_updates-available-dark-cb\n"
+        );
         let held: BTreeSet<String> = ["mesa".to_string(), "foo".to_string()].into();
         filter_held(&p, &held).unwrap();
         assert_eq!(r(&p, "tray_icon"), "cachy-update-dark\n");
@@ -327,7 +431,11 @@ mod tests {
     #[test]
     fn successful_update_rewrites_the_side_file() {
         let (_d, p) = setup();
-        w(&p, "last_updates_check_packages", "foo 1 -> 2\nbar 1 -> 2\n");
+        w(
+            &p,
+            "last_updates_check_packages",
+            "foo 1 -> 2\nbar 1 -> 2\n",
+        );
         w(&p, UNFILTERED, "foo 1 -> 2\nbar 1 -> 2\nbaz 1 -> 2\n");
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         after_successful_update(&p, today, &["foo".to_string()]).unwrap();
@@ -338,11 +446,20 @@ mod tests {
     #[test]
     fn released_holds_come_back_from_the_side_file() {
         let (_d, p) = setup();
-        w(&p, "last_updates_check_packages", "mesa 1 -> 2\nfoo 1 -> 2\nlinux 1 -> 2\n");
+        w(
+            &p,
+            "last_updates_check_packages",
+            "mesa 1 -> 2\nfoo 1 -> 2\nlinux 1 -> 2\n",
+        );
         w(&p, "last_updates_check_aur", "yay 1 -> 2\n");
-        w(&p, "last_updates_check", "mesa 1 -> 2\nfoo 1 -> 2\nlinux 1 -> 2\nyay 1 -> 2\n");
+        w(
+            &p,
+            "last_updates_check",
+            "mesa 1 -> 2\nfoo 1 -> 2\nlinux 1 -> 2\nyay 1 -> 2\n",
+        );
         w(&p, "tray_icon", "cachy-update_updates-available-blue\n");
-        let all: BTreeSet<String> = ["mesa".to_string(), "foo".to_string(), "linux".to_string()].into();
+        let all: BTreeSet<String> =
+            ["mesa".to_string(), "foo".to_string(), "linux".to_string()].into();
         let yay: BTreeSet<String> = ["yay".to_string()].into();
         let both: BTreeSet<String> = all.union(&yay).cloned().collect();
         filter_held(&p, &both).unwrap();
@@ -350,19 +467,26 @@ mod tests {
         assert_eq!(r(&p, "tray_icon"), "cachy-update-blue\n");
 
         let released: BTreeSet<String> = ["mesa".to_string()].into();
-        let held: BTreeSet<String> = ["foo".to_string(), "linux".to_string(), "yay".to_string()].into();
+        let held: BTreeSet<String> =
+            ["foo".to_string(), "linux".to_string(), "yay".to_string()].into();
         release_holds(&p, &released, &held).unwrap();
         assert_eq!(r(&p, "last_updates_check"), "mesa 1 -> 2\n");
         assert_eq!(r(&p, "last_updates_check_packages"), "mesa 1 -> 2\n");
         assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-blue\n");
         // The side file still holds the full list.
-        assert_eq!(r(&p, UNFILTERED), "mesa 1 -> 2\nfoo 1 -> 2\nlinux 1 -> 2\nyay 1 -> 2\n");
+        assert_eq!(
+            r(&p, UNFILTERED),
+            "mesa 1 -> 2\nfoo 1 -> 2\nlinux 1 -> 2\nyay 1 -> 2\n"
+        );
 
         let released: BTreeSet<String> = ["linux".to_string()].into();
         let held: BTreeSet<String> = ["foo".to_string(), "yay".to_string()].into();
         release_holds(&p, &released, &held).unwrap();
         assert_eq!(r(&p, "last_updates_check"), "mesa 1 -> 2\nlinux 1 -> 2\n");
-        assert_eq!(r(&p, "last_updates_check_packages"), "mesa 1 -> 2\nlinux 1 -> 2\n");
+        assert_eq!(
+            r(&p, "last_updates_check_packages"),
+            "mesa 1 -> 2\nlinux 1 -> 2\n"
+        );
     }
 
     #[test]
@@ -376,9 +500,94 @@ mod tests {
         assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-blue\n");
     }
 
+    fn fu(name: &str) -> ForeignUpdate {
+        ForeignUpdate {
+            name: name.into(),
+            old: "1".into(),
+            new: "2".into(),
+        }
+    }
+    fn fp(app: &str) -> FlatpakUpdate {
+        FlatpakUpdate {
+            app: app.into(),
+            branch: "stable".into(),
+            origin: "flathub".into(),
+            old: "1.0".into(),
+            new: "2.0".into(),
+            installation: "system".into(),
+        }
+    }
+
+    #[test]
+    fn flatpak_failure_keeps_tray_lines() {
+        let (_d, p) = setup();
+        w(&p, "last_updates_check_packages", "foo 1 -> 2\n");
+        w(&p, "last_updates_check_aur", "aa 1 -> 2\nab 1 -> 2\n");
+        w(&p, "last_updates_check_flatpak", "org.a 2.0\norg.b 2.0\n");
+        let all = "foo 1 -> 2\naa 1 -> 2\nab 1 -> 2\norg.a 2.0\norg.b 2.0\n";
+        w(&p, "last_updates_check", all);
+        w(&p, UNFILTERED, all);
+        w(&p, "tray_icon", "cachy-update-blue\n");
+        // aa was built; flatpak failed, so both apps are still pending.
+        after_foreign_stages(
+            &p,
+            Some(&[fu("ab")]),
+            Some(&[fp("org.a"), fp("org.b")]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(r(&p, "last_updates_check_aur"), "ab 1 -> 2\n");
+        assert_eq!(
+            r(&p, "last_updates_check_flatpak"),
+            "org.a 2.0\norg.b 2.0\n"
+        );
+        let left = "foo 1 -> 2\nab 1 -> 2\norg.a 2.0\norg.b 2.0\n";
+        assert_eq!(r(&p, "last_updates_check"), left);
+        assert_eq!(r(&p, UNFILTERED), left);
+        assert_eq!(r(&p, "tray_icon"), "cachy-update_updates-available-blue\n");
+    }
+
+    #[test]
+    fn foreign_stages_done_turn_the_icon_up_to_date() {
+        let (_d, p) = setup();
+        w(&p, "last_updates_check_aur", "aa 1 -> 2\n");
+        w(&p, "last_updates_check_flatpak", "org.a 2.0\n");
+        w(&p, "last_updates_check", "aa 1 -> 2\norg.a 2.0\n");
+        w(&p, "tray_icon", "cachy-update_updates-available-blue\n");
+        after_foreign_stages(&p, Some(&[]), Some(&[]), &BTreeSet::new()).unwrap();
+        assert_eq!(r(&p, "last_updates_check_aur"), "");
+        assert_eq!(r(&p, "last_updates_check_flatpak"), "");
+        assert_eq!(r(&p, "last_updates_check"), "");
+        assert_eq!(r(&p, UNFILTERED), "");
+        assert_eq!(r(&p, "tray_icon"), "cachy-update-blue\n");
+    }
+
+    #[test]
+    fn foreign_stages_keep_held_out_of_the_count_but_in_the_side_file() {
+        let (_d, p) = setup();
+        // `--check` already filtered the held AUR name; the side file has it.
+        w(&p, "last_updates_check_aur", "aa 1 -> 2\n");
+        w(&p, "last_updates_check_flatpak", "org.a 2.0\n");
+        w(&p, "last_updates_check", "aa 1 -> 2\norg.a 2.0\n");
+        w(&p, UNFILTERED, "aa 1 -> 2\nheld 1 -> 2\norg.a 2.0\n");
+        let held: BTreeSet<String> = ["held".to_string()].into();
+        // Only the AUR stage ran: the flatpak list is left alone.
+        after_foreign_stages(&p, Some(&[fu("held")]), None, &held).unwrap();
+        assert_eq!(r(&p, "last_updates_check_aur"), "");
+        assert_eq!(r(&p, "last_updates_check_flatpak"), "org.a 2.0\n");
+        assert_eq!(r(&p, "last_updates_check"), "org.a 2.0\n");
+        assert_eq!(r(&p, UNFILTERED), "held 1 -> 2\norg.a 2.0\n");
+    }
+
     #[test]
     fn invalid_config_style_defaults_to_blue() {
-        assert_eq!(style_from_conf("TrayIconStyle = red\n"), ("blue".to_string(), false));
-        assert_eq!(style_from_conf("#ColorblindMode\n"), ("blue".to_string(), false));
+        assert_eq!(
+            style_from_conf("TrayIconStyle = red\n"),
+            ("blue".to_string(), false)
+        );
+        assert_eq!(
+            style_from_conf("#ColorblindMode\n"),
+            ("blue".to_string(), false)
+        );
     }
 }

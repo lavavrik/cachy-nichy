@@ -2,33 +2,71 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const PROTO_VERSION: u32 = 2;
+pub const PROTO_VERSION: u32 = 4;
 
 /// The helper's Warning log line when it refuses a Cancel because packages are being
 /// installed. The TUI recognises it and shows its Can't stop popup.
 pub const CANT_STOP: &str =
     "Can't stop now: packages are being installed. Stopping here could leave the system broken.";
 
+/// As [`CANT_STOP`], while packages are being removed.
+pub const CANT_STOP_REMOVE: &str =
+    "Can't stop now: packages are being removed. Stopping here could leave the system broken.";
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
-    SysUpgrade { ignore: Vec<String> },
+    SysUpgrade {
+        ignore: Vec<String>,
+    },
     Proceed,
     Abort,
-    Answer { id: u64, answer: Answer },
+    Answer {
+        id: u64,
+        answer: Answer,
+    },
     Cancel,
     ScanServices,
-    RestartServices { units: Vec<String> },
-    CleanCache { keep_old: u32, keep_uninstalled: u32 },
-    InstallPackages { names: Vec<String> },
-    Pacnew { path: String, action: PacnewAction },
+    RestartServices {
+        units: Vec<String>,
+    },
+    CleanCache {
+        keep_old: u32,
+        keep_uninstalled: u32,
+    },
+    InstallPackages {
+        names: Vec<String>,
+    },
+    Pacnew {
+        path: String,
+        action: PacnewAction,
+    },
+    /// Copies the newest backup of `original` (an `/etc/` path) back into place.
+    RestoreConfig {
+        original: String,
+    },
+    /// Removes `names` with `pacman -Rns` semantics, after a Plan and Proceed. Refused if
+    /// the plan contains a protected package.
+    RemovePackages {
+        names: Vec<String>,
+    },
+    /// Marks `names` as explicitly installed (`explicit`) or as dependencies
+    /// (`pacman -D --asexplicit/--asdeps`).
+    SetReason {
+        names: Vec<String>,
+        explicit: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum PacnewAction {
+    /// Back up the original, then move the `.pacnew` over it.
     Replace,
+    /// Delete the `.pacnew` and keep the original.
     Remove,
+    /// Back up the original only (before a merge); nothing else changes.
+    Backup,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -254,7 +292,7 @@ mod tests {
     }
     #[test]
     fn request_v2_wire_format() {
-        assert_eq!(PROTO_VERSION, 2);
+        assert_eq!(PROTO_VERSION, 4);
         let mut buf = Vec::new();
         write_line(
             &mut buf,
@@ -270,13 +308,93 @@ mod tests {
         );
         for r in [
             Request::ScanServices,
-            Request::RestartServices { units: vec!["a.service".into()] },
-            Request::CleanCache { keep_old: 3, keep_uninstalled: 0 },
-            Request::InstallPackages { names: vec!["kernel-modules-hook".into()] },
+            Request::RestartServices {
+                units: vec!["a.service".into()],
+            },
+            Request::CleanCache {
+                keep_old: 3,
+                keep_uninstalled: 0,
+            },
+            Request::InstallPackages {
+                names: vec!["kernel-modules-hook".into()],
+            },
         ] {
             let mut b = Vec::new();
             write_line(&mut b, &r).unwrap();
-            assert_eq!(read_line::<Request>(std::str::from_utf8(&b).unwrap().trim_end()).unwrap(), r);
+            assert_eq!(
+                read_line::<Request>(std::str::from_utf8(&b).unwrap().trim_end()).unwrap(),
+                r
+            );
+        }
+    }
+    #[test]
+    fn proto_v3_round_trip() {
+        assert_eq!(PROTO_VERSION, 4);
+        let mut buf = Vec::new();
+        write_line(
+            &mut buf,
+            &Request::Pacnew {
+                path: "/etc/x.pacnew".into(),
+                action: PacnewAction::Backup,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "{\"type\":\"pacnew\",\"path\":\"/etc/x.pacnew\",\"action\":\"backup\"}\n"
+        );
+        let mut buf = Vec::new();
+        write_line(
+            &mut buf,
+            &Request::RestoreConfig {
+                original: "/etc/x".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "{\"type\":\"restore_config\",\"original\":\"/etc/x\"}\n"
+        );
+        for r in [
+            Request::Pacnew {
+                path: "/etc/x.pacnew".into(),
+                action: PacnewAction::Backup,
+            },
+            Request::RestoreConfig {
+                original: "/etc/x".into(),
+            },
+        ] {
+            let mut b = Vec::new();
+            write_line(&mut b, &r).unwrap();
+            assert_eq!(
+                read_line::<Request>(std::str::from_utf8(&b).unwrap().trim_end()).unwrap(),
+                r
+            );
+        }
+    }
+    #[test]
+    fn proto_v4_cleanup_requests() {
+        assert_eq!(PROTO_VERSION, 4);
+        let cases = [
+            (
+                Request::RemovePackages {
+                    names: vec!["a".into(), "b".into()],
+                },
+                "{\"type\":\"remove_packages\",\"names\":[\"a\",\"b\"]}\n",
+            ),
+            (
+                Request::SetReason {
+                    names: vec!["a".into()],
+                    explicit: true,
+                },
+                "{\"type\":\"set_reason\",\"names\":[\"a\"],\"explicit\":true}\n",
+            ),
+        ];
+        for (r, wire) in cases {
+            let mut b = Vec::new();
+            write_line(&mut b, &r).unwrap();
+            assert_eq!(String::from_utf8(b).unwrap(), wire);
+            assert_eq!(read_line::<Request>(wire.trim_end()).unwrap(), r);
         }
     }
     #[test]

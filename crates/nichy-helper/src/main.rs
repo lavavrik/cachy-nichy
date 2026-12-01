@@ -1,6 +1,6 @@
-//! cachy-nichy-helper: runs the full system upgrade (or installs kernel-modules-hook)
-//! through libalpm as root, and the post-update operations (service restarts, cache
-//! cleanup, .pacnew files).
+//! cachy-nichy-helper: runs the full system upgrade (or installs kernel-modules-hook, or
+//! removes packages) through libalpm as root, and the post-update operations (service
+//! restarts, cache cleanup, .pacnew files, install reasons).
 //!
 //! Protocol: JSON lines (nichy-proto). Events go to stdout, requests come from stdin.
 //! The alpm handle lives on the main thread; a reader thread forwards requests over a
@@ -18,7 +18,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use nichy_proto::{
-    CANT_STOP, Event, LogLevel, PROTO_VERSION, Planned, Request, read_line, write_line,
+    CANT_STOP, CANT_STOP_REMOVE, Event, LogLevel, PROTO_VERSION, Planned, Request, read_line,
+    write_line,
 };
 
 pub(crate) const CANCELLED: &str = "Cancelled";
@@ -114,6 +115,8 @@ pub(crate) struct Gate {
     pub(crate) phase: Phase,
     /// The libalpm handle, set while the handle exists (cleared before it is freed).
     pub(crate) handle: *mut alpm_sys::alpm_handle_t,
+    /// The transaction removes packages (changes the Committing refusal text).
+    pub(crate) removing: bool,
 }
 
 // The pointer is only used under the mutex, and only for alpm_unlock right before _exit.
@@ -207,7 +210,7 @@ fn stop(out: &Out, shared: &Shared, tx: &Sender<Msg>, why: Stop) {
             unsafe { libc::_exit(1) }
         }
         Phase::Committing | Phase::Operating | Phase::Done => {
-            if let Some(line) = refusal(g.phase, why) {
+            if let Some(line) = refusal(g.phase, why, g.removing) {
                 out.log(LogLevel::Warning, line);
             }
         }
@@ -222,8 +225,10 @@ fn stop(out: &Out, shared: &Shared, tx: &Sender<Msg>, why: Stop) {
 }
 
 /// What to log when a stop is refused in `phase` (None: ignored silently or not refused).
-fn refusal(phase: Phase, why: Stop) -> Option<String> {
+/// `removing`: the transaction removes packages.
+fn refusal(phase: Phase, why: Stop, removing: bool) -> Option<String> {
     match (phase, why) {
+        (Phase::Committing, _) if removing => Some(CANT_STOP_REMOVE.into()),
         (Phase::Committing, Stop::Request(_)) => Some(CANT_STOP.into()),
         (Phase::Committing, Stop::Signal(sig)) => Some(format!(
             "Ignoring signal {sig}: packages are being installed."
@@ -328,7 +333,10 @@ fn first_request(out: &Out, rx: &Receiver<Msg>) -> Option<Request> {
                 | Request::ScanServices
                 | Request::RestartServices { .. }
                 | Request::CleanCache { .. }
-                | Request::Pacnew { .. }),
+                | Request::Pacnew { .. }
+                | Request::RestoreConfig { .. }
+                | Request::RemovePackages { .. }
+                | Request::SetReason { .. }),
             )) => return Some(r),
             Ok(Msg::Req(other)) => out.log(
                 LogLevel::Warning,
@@ -367,7 +375,13 @@ fn run(conf: &std::path::Path, out: &Arc<Out>, shared: &Arc<Shared>, rx: Receive
             }
             Ok(done)
         }
-        other => post_op(other, out, shared, &rx).map(|()| vec![]),
+        Request::RemovePackages { names } => {
+            nichy_post::check_package_names(&names)?;
+            txn::run_transaction(conf, txn::Kind::Remove { names }, out, shared, &rx)?;
+            shared.set_phase(Phase::Done);
+            Ok(vec![])
+        }
+        other => post_op(conf, other, out, shared, &rx).map(|()| vec![]),
     }));
     shared.set_phase(Phase::Done);
     let (ok, error, upgraded) = match res {
@@ -413,7 +427,13 @@ fn post_install_enable(out: &Out) {
 /// Runs a post-update operation. ScanServices only reads, so Cancel and signals stop it
 /// (phase Scanning). The others change the system and can't be interrupted halfway, so
 /// they run in phase Operating, where stop requests are refused.
-fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Result<(), String> {
+fn post_op(
+    conf: &std::path::Path,
+    req: Request,
+    out: &Out,
+    shared: &Shared,
+    rx: &Receiver<Msg>,
+) -> Result<(), String> {
     let sys = ops::RealSys;
     let emit = |e: Event| out.send(&e);
     if let Request::ScanServices = req {
@@ -444,7 +464,31 @@ fn post_op(req: Request, out: &Out, shared: &Shared, rx: &Receiver<Msg>) -> Resu
             keep_old,
             keep_uninstalled,
         } => ops::clean_cache(&sys, keep_old, keep_uninstalled, &emit),
-        Request::Pacnew { path, action } => ops::pacnew(&sys, &path, action),
+        Request::Pacnew { path, action } => {
+            let backups = ops::Backups::system();
+            let res = ops::pacnew(&sys, &backups, &path, action);
+            for w in backups.take_warnings() {
+                out.log(LogLevel::Warning, w);
+            }
+            // A note (no original, so no backup) goes out as Info before Finished ok.
+            res.map(|note| {
+                if let Some(line) = note {
+                    out.log(LogLevel::Info, line);
+                }
+            })
+        }
+        Request::RestoreConfig { original } => {
+            ops::restore(std::path::Path::new(ops::BACKUP_ROOT), &original)
+        }
+        Request::SetReason { names, explicit } => {
+            nichy_post::check_package_names(&names)?;
+            let (mut alpm, pconf) = nichy_alpm::open(&nichy_alpm::ConfPaths {
+                conf: conf.to_path_buf(),
+                dbpath_override: None,
+            })
+            .map_err(|e| format!("{e:#}"))?;
+            ops::set_reason(&mut alpm, &names, explicit, &pconf.hold_pkg, &emit)
+        }
         other => Err(format!("Unexpected request: {other:?}")),
     }
 }
@@ -463,6 +507,7 @@ fn main() {
         gate: Mutex::new(Gate {
             phase: Phase::Idle,
             handle: std::ptr::null_mut(),
+            removing: false,
         }),
     });
     let (tx, rx) = mpsc::channel();
@@ -487,15 +532,33 @@ mod tests {
     #[test]
     fn refusals_name_what_is_running() {
         let cancel = Stop::Request(StopRequest::Cancel);
-        assert_eq!(refusal(Phase::Committing, cancel).as_deref(), Some(CANT_STOP));
         assert_eq!(
-            refusal(Phase::Committing, Stop::Signal(15)).as_deref(),
+            refusal(Phase::Committing, cancel, false).as_deref(),
+            Some(CANT_STOP)
+        );
+        assert_eq!(
+            refusal(Phase::Committing, Stop::Signal(15), false).as_deref(),
             Some("Ignoring signal 15: packages are being installed.")
         );
         for why in [cancel, Stop::Request(StopRequest::Abort), Stop::Signal(2)] {
-            assert_eq!(refusal(Phase::Operating, why).as_deref(), Some(OP_CANT_STOP));
+            assert_eq!(
+                refusal(Phase::Operating, why, false).as_deref(),
+                Some(OP_CANT_STOP)
+            );
+            // During a removal's commit every stop gets the removal text.
+            assert_eq!(
+                refusal(Phase::Committing, why, true).as_deref(),
+                Some(CANT_STOP_REMOVE)
+            );
         }
-        assert_eq!(OP_CANT_STOP, "Can't stop now: this step is already running.");
-        assert_eq!(refusal(Phase::Done, cancel), None);
+        assert_eq!(
+            CANT_STOP_REMOVE,
+            "Can't stop now: packages are being removed. Stopping here could leave the system broken."
+        );
+        assert_eq!(
+            OP_CANT_STOP,
+            "Can't stop now: this step is already running."
+        );
+        assert_eq!(refusal(Phase::Done, cancel, false), None);
     }
 }

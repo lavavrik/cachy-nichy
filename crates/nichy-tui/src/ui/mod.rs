@@ -1,9 +1,11 @@
 //! Drawing: turns an `App` into a ratatui frame. Layout follows the design spec sketches.
 
+mod cleanup;
 mod detail;
 mod done;
 mod footer;
 mod popup;
+mod review;
 mod running;
 mod summary;
 mod updates;
@@ -54,8 +56,10 @@ pub fn draw_at(f: &mut Frame, app: &App, now: SystemTime, inst: Instant, tick: u
             centered_msg(f, app, body, &msg, Some(Token::Err), tick);
         }
         Screen::Updates => updates::draw(f, app, body),
+        Screen::Review(r) => review::draw(f, app, r, body),
         Screen::Running(rs) => running::draw(f, app, rs, body, inst, tick),
         Screen::Done(d) => done::draw(f, app, d, body),
+        Screen::Cleanup(c) => cleanup::draw(f, app, c, body),
     }
     if foot.height > 0 {
         footer::draw(f, app, foot, inst);
@@ -75,6 +79,12 @@ fn draw_title(f: &mut Frame, app: &App, area: Rect, now: SystemTime) {
         Screen::Updates => {
             let held = app.updates.iter().filter(|u| u.held).count();
             let mut s = format!(" Updates · {} repo", app.updates.len());
+            if !app.aur_rows().is_empty() {
+                s.push_str(&format!(" · {} AUR", app.aur_rows().len()));
+            }
+            if !app.flatpak_rows().is_empty() {
+                s.push_str(&format!(" · {} flatpak", app.flatpak_rows().len()));
+            }
             if held > 0 {
                 s.push_str(&format!(" · {held} held"));
             }
@@ -82,9 +92,12 @@ fn draw_title(f: &mut Frame, app: &App, area: Rect, now: SystemTime) {
         }
         Screen::Running(_) => " Updating".to_string(),
         Screen::Done(_) => " Done".to_string(),
+        Screen::Cleanup(_) => " Cleanup".to_string(),
         _ => " cachy-nichy".to_string(),
     };
-    let right = app.checked_at.map(|at| format!("⟳ checked {} ", checked_ago(at, now)));
+    let right = app
+        .checked_at
+        .map(|at| format!("⟳ checked {} ", checked_ago(at, now)));
     let w = area.width as usize;
     let rw = right.as_deref().map_or(0, |r| r.width());
     if rw + 4 > w {
@@ -126,7 +139,10 @@ fn draw_banner(f: &mut Frame, app: &App, area: Rect) {
         format::display_safe(&item.title)
     );
     let text = format::truncate(&text, area.width as usize);
-    f.render_widget(Paragraph::new(Span::styled(text, app.theme.style(Token::Info))), area);
+    f.render_widget(
+        Paragraph::new(Span::styled(text, app.theme.style(Token::Info))),
+        area,
+    );
 }
 
 fn centered_msg(f: &mut Frame, app: &App, area: Rect, msg: &str, tok: Option<Token>, tick: u64) {
@@ -135,20 +151,36 @@ fn centered_msg(f: &mut Frame, app: &App, area: Rect, msg: &str, tok: Option<Tok
     }
     let t = &app.theme;
     let y = area.y + area.height.saturating_sub(2) / 2;
-    let line = Rect { y, height: 1, ..area };
+    let line = Rect {
+        y,
+        height: 1,
+        ..area
+    };
     let style = t.style(tok.unwrap_or(Token::Text));
     let text = format::truncate(msg, area.width as usize);
     f.render_widget(Paragraph::new(Span::styled(text, style)).centered(), line);
     if tok.is_none() && y + 2 < area.y + area.height {
         let w = area.width.min(40);
         let bar = Rect::new(area.x + (area.width - w) / 2, y + 2, w, 1);
-        f.render_widget(ProgressBar { ratio: None, label: None, theme: t, tick }, bar);
+        f.render_widget(
+            ProgressBar {
+                ratio: None,
+                label: None,
+                theme: t,
+                tick,
+            },
+            bar,
+        );
     }
 }
 
 /// A bordered pane with a title.
 fn pane<'a>(t: &Theme, title: &'a str, focus: bool) -> Block<'a> {
-    let b = if focus { Token::BorderFocus } else { Token::Border };
+    let b = if focus {
+        Token::BorderFocus
+    } else {
+        Token::Border
+    };
     Block::default()
         .borders(Borders::ALL)
         .border_style(t.style(b))

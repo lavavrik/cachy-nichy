@@ -21,3 +21,7 @@ nichy-proto = { path = "../nichy-proto" }
 nichy-alpm = { path = "../nichy-alpm" }
 nichy-core = { path = "../nichy-core" }
 nichy-tui = { path = "../nichy-tui" }
+nichy-post = { path = "../nichy-post" }
+
+[dev-dependencies]
+nichy-fixtures = { path = "../nichy-fixtures" }

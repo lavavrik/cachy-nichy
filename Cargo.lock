@@ -167,6 +167,8 @@ dependencies = [
  "futures-util",
  "nichy-alpm",
  "nichy-core",
+ "nichy-fixtures",
+ "nichy-post",
  "nichy-proto",
  "nichy-tui",
  "ratatui",
@@ -901,14 +903,17 @@ dependencies = [
 name = "nichy-core"
 version = "0.1.0"
 dependencies = [
+ "alpm",
  "anyhow",
  "chrono",
+ "libc",
  "nichy-alpm",
  "nichy-fixtures",
  "nichy-post",
  "nichy-proto",
  "quick-xml",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
@@ -932,6 +937,7 @@ dependencies = [
  "alpm",
  "alpm-sys",
  "anyhow",
+ "chrono",
  "libc",
  "nichy-alpm",
  "nichy-fixtures",
@@ -968,6 +974,7 @@ dependencies = [
  "nichy-proto",
  "ratatui",
  "serde",
+ "tempfile",
  "unicode-segmentation",
  "unicode-width",
 ]

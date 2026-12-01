@@ -1,6 +1,10 @@
-pub mod holds;
-pub mod paths;
+pub mod aur;
+pub mod cleanup;
 pub mod client;
+pub mod foreign;
+pub mod holds;
 pub mod news;
-pub mod tray;
+pub mod paths;
 pub mod post;
+pub mod runner;
+pub mod tray;

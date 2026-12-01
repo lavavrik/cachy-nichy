@@ -3,7 +3,6 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::Style;
 
-
 /// Writes one cell, silently ignoring positions outside the buffer. The cell is reset
 /// first, so whatever was drawn underneath (a selected row's background or REVERSED
 /// modifier) cannot leak into the widget.

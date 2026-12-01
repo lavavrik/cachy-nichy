@@ -101,7 +101,14 @@ impl FakeSystem {
         let dbpath = base.join("db");
         let repo_dir = base.join("repo");
         let conf = base.join("pacman.conf");
-        for d in [&root, &dbpath, &repo_dir, &base.join("cache"), &base.join("hooks"), &base.join("gnupg")] {
+        for d in [
+            &root,
+            &dbpath,
+            &repo_dir,
+            &base.join("cache"),
+            &base.join("hooks"),
+            &base.join("gnupg"),
+        ] {
             fs::create_dir_all(d).unwrap();
         }
         fs::create_dir_all(dbpath.join("local")).unwrap();
@@ -113,12 +120,21 @@ impl FakeSystem {
              Architecture = x86_64\nSigLevel = Never\nDisableSandbox\n"
         );
         fs::write(&conf, text).unwrap();
-        FakeSystem { dir, root, dbpath, repo_dir, conf }
+        FakeSystem {
+            dir,
+            root,
+            dbpath,
+            repo_dir,
+            conf,
+        }
     }
 
     /// Record `p` as installed: local db entry plus its files under `root`.
     pub fn install_local(&self, p: &FakePkg) {
-        let d = self.dbpath.join("local").join(format!("{}-{}", p.name, p.version));
+        let d = self
+            .dbpath
+            .join("local")
+            .join(format!("{}-{}", p.name, p.version));
         fs::create_dir_all(&d).unwrap();
         let mut desc = format!(
             "%NAME%\n{}\n\n%VERSION%\n{}\n\n%DESC%\n{}\n\n%ARCH%\nx86_64\n\n%SIZE%\n{}\n\n",
@@ -180,12 +196,23 @@ impl FakeSystem {
             if !p.provides.is_empty() {
                 desc.push_str(&format!("%PROVIDES%\n{}\n\n", p.provides.join("\n")));
             }
-            append(&mut db, &format!("{}-{}/desc", p.name, p.version), desc.as_bytes());
+            append(
+                &mut db,
+                &format!("{}-{}/desc", p.name, p.version),
+                desc.as_bytes(),
+            );
         }
         let gz = db.into_inner().unwrap().finish().unwrap();
         fs::write(self.repo_dir.join(format!("{repo}.db")), gz).unwrap();
         let url = format!("file://{}", self.repo_dir.display());
         self.add_server(repo, &url);
+    }
+
+    /// Sets pacman.conf's `HoldPkg` to `names`.
+    pub fn hold_pkg(&self, names: &[&str]) {
+        let text = fs::read_to_string(&self.conf).unwrap();
+        let line = format!("[options]\nHoldPkg = {}\n", names.join(" "));
+        fs::write(&self.conf, text.replacen("[options]\n", &line, 1)).unwrap();
     }
 
     /// Append a `[repo]` section with the given `Server` (no-op if already present).
@@ -195,7 +222,10 @@ impl FakeSystem {
         if text.contains(&header) {
             return;
         }
-        let mut f = fs::OpenOptions::new().append(true).open(&self.conf).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&self.conf)
+            .unwrap();
         writeln!(f, "{header}Server = {url}").unwrap();
     }
 }
@@ -255,7 +285,11 @@ mod tests {
         sys.install_local(&FakePkg::new("foo", "1.0-1"));
         sys.publish("core", &[FakePkg::new("foo", "2.0-1")]);
         let qi = pacman(&sys, &["-Qi", "foo"]);
-        assert!(qi.status.success(), "{}", String::from_utf8_lossy(&qi.stderr));
+        assert!(
+            qi.status.success(),
+            "{}",
+            String::from_utf8_lossy(&qi.stderr)
+        );
         let dbpath = sys.dbpath.to_str().unwrap();
         // pacman refuses -Sy without root even on a temp dbpath; fakeroot (as checkupdates does).
         let sy = Command::new("fakeroot")
@@ -265,7 +299,11 @@ mod tests {
             .args(["--dbpath", dbpath, "-Sy"])
             .output()
             .unwrap();
-        assert!(sy.status.success(), "{}", String::from_utf8_lossy(&sy.stderr));
+        assert!(
+            sy.status.success(),
+            "{}",
+            String::from_utf8_lossy(&sy.stderr)
+        );
         let qu = pacman(&sys, &["-Qu"]);
         assert_eq!(String::from_utf8_lossy(&qu.stdout), "foo 1.0-1 -> 2.0-1\n");
     }
@@ -273,12 +311,21 @@ mod tests {
     #[test]
     fn published_package_installs() {
         let sys = FakeSystem::new();
-        sys.publish("core", &[FakePkg::new("bar", "1.0-1").dep("baz").file("usr/bin/bar", b"x")]);
+        sys.publish(
+            "core",
+            &[FakePkg::new("bar", "1.0-1")
+                .dep("baz")
+                .file("usr/bin/bar", b"x")],
+        );
         sys.publish("extra", &[FakePkg::new("baz", "1.0-1")]);
         let c = sys.conf.to_str().unwrap();
         let run = |a: &[&str]| {
-            Command::new("fakeroot").env("LC_ALL", "C").args(["--", "pacman", "--config", c, "--noconfirm"])
-                .args(a).output().unwrap()
+            Command::new("fakeroot")
+                .env("LC_ALL", "C")
+                .args(["--", "pacman", "--config", c, "--noconfirm"])
+                .args(a)
+                .output()
+                .unwrap()
         };
         assert!(run(&["-Sy"]).status.success());
         let o = run(&["-S", "bar"]);

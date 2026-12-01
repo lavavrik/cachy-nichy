@@ -1,5 +1,5 @@
-//! The libalpm transactions (sysupgrade, install): libalpm callbacks -> Events, errors ->
-//! user-facing text.
+//! The libalpm transactions (sysupgrade, install, remove): libalpm callbacks -> Events,
+//! errors -> user-facing text.
 
 use std::cell::Cell;
 use std::ffi::CStr;
@@ -118,7 +118,7 @@ pub fn describe(err: &Failure, held: &[String]) -> String {
     out.join("\n")
 }
 
-fn alpm_failure(e: alpm::Error, lockfile: &str) -> Failure {
+pub(crate) fn alpm_failure(e: alpm::Error, lockfile: &str) -> Failure {
     match e {
         alpm::Error::HandleLock => Failure::Locked {
             lockfile: lockfile.to_string(),
@@ -507,6 +507,7 @@ impl Drop for Registered<'_> {
         let mut g = lock(&self.0.gate);
         g.phase = Phase::Done;
         g.handle = std::ptr::null_mut();
+        g.removing = false;
     }
 }
 
@@ -521,6 +522,42 @@ pub enum Kind {
     /// Install these packages from the sync dbs (each must be in `INSTALLABLE`);
     /// already up-to-date ones are skipped.
     Install { names: Vec<String> },
+    /// Remove these installed packages with `pacman -Rns` semantics (RECURSE | NO_SAVE).
+    /// Refused if the plan libalpm prepares contains a protected package.
+    Remove { names: Vec<String> },
+}
+
+/// The message for a package that is asked for by name but isn't in the local db.
+pub(crate) fn not_installed(name: &str) -> String {
+    format!("{name} isn't installed.")
+}
+
+/// User-facing text for a failed removal prepare: libalpm's message, then which
+/// installed package needs what is being removed.
+fn describe_remove(err: &Failure) -> String {
+    match err {
+        Failure::UnsatisfiedDeps { missing, msg } => {
+            let mut lines = vec![msg.clone()];
+            for m in missing {
+                let l = format!("{} needs {}", m.target, m.dep);
+                if !lines.contains(&l) {
+                    lines.push(l);
+                }
+            }
+            lines.join("\n")
+        }
+        other => describe(other, &[]),
+    }
+}
+
+/// The first package in `planned` that is protected, given the system's display manager.
+pub(crate) fn first_protected<'a>(
+    planned: impl IntoIterator<Item = &'a str>,
+    dm: Option<&str>,
+) -> Option<&'a str> {
+    planned
+        .into_iter()
+        .find(|n| nichy_post::is_protected(n, dm))
 }
 
 /// Runs the whole transaction: sync, prepare, Plan, wait for Proceed, commit. Returns
@@ -540,12 +577,15 @@ pub fn run_transaction(
             "Refusing to install {bad}: only kernel-modules-hook can be installed from here"
         ));
     }
+    if let Kind::Remove { names } = &kind {
+        nichy_post::check_package_names(names)?;
+    }
     let empty = Vec::new();
     let ignore: &[String] = match &kind {
         Kind::SysUpgrade { ignore } => ignore,
-        Kind::Install { .. } => &empty,
+        Kind::Install { .. } | Kind::Remove { .. } => &empty,
     };
-    let (mut alpm, _) = open(&ConfPaths {
+    let (mut alpm, pconf) = open(&ConfPaths {
         conf: conf.to_path_buf(),
         dbpath_override: None,
     })
@@ -586,22 +626,23 @@ pub fn run_transaction(
         cb.on_download(file, ev)
     });
     alpm.set_question_cb(cb.clone(), |q, cb: &mut Rc<Cb>| cb.on_question(q));
+    // A removal logs what it removes right before committing, once the user has seen and
+    // accepted the plan (see prepare_and_commit).
     let action = match &kind {
-        Kind::SysUpgrade { .. } => "starting full system upgrade\n".to_string(),
-        Kind::Install { names } => format!("installing {}\n", names.join(" ")),
+        Kind::SysUpgrade { .. } => Some("starting full system upgrade\n".to_string()),
+        Kind::Install { names } => Some(format!("installing {}\n", names.join(" "))),
+        Kind::Remove { .. } => None,
     };
-    if let Err(e) = alpm.log_action("cachy-nichy", action) {
-        out.log(
-            LogLevel::Warning,
-            format!("Could not write to the pacman log: {e}"),
-        );
+    if let Some(action) = action {
+        log_action(&alpm, out, action);
     }
     let lockfile = alpm.lockfile().to_string();
     let _registered = Registered::new(shared, raw);
+    lock(&shared.gate).removing = matches!(kind, Kind::Remove { .. });
 
     // Sync, for the upgrade only. An install uses the dbs as they are (like `pacman -S`):
     // the upgrade before it has just synced them, and syncing without upgrading would
-    // make this a partial upgrade (`pacman -Sy pkg`).
+    // make this a partial upgrade (`pacman -Sy pkg`). A removal needs no sync dbs.
     if let Kind::SysUpgrade { .. } = &kind {
         shared.set_phase(Phase::Syncing);
         cb.stage(Stage::Sync);
@@ -618,10 +659,20 @@ pub fn run_transaction(
         Kind::SysUpgrade { .. } => TransFlag::NONE,
         // An installed, up-to-date package is skipped, not reinstalled.
         Kind::Install { .. } => TransFlag::NEEDED,
+        // `pacman -Rns`: unneeded dependencies go too, no .pacsave files.
+        Kind::Remove { .. } => TransFlag::RECURSE | TransFlag::NO_SAVE,
     };
     alpm.trans_init(flags)
         .map_err(|e| describe(&alpm_failure(e, &lockfile), ignore))?;
-    let res = prepare_and_commit(&mut alpm, &kind, &cb, rx, ignore, &lockfile);
+    let res = prepare_and_commit(
+        &mut alpm,
+        &kind,
+        &cb,
+        rx,
+        ignore,
+        &pconf.hold_pkg,
+        &lockfile,
+    );
     shared.set_phase(Phase::Done);
     if let Err(e) = alpm.trans_release() {
         out.log(
@@ -632,12 +683,23 @@ pub fn run_transaction(
     res
 }
 
+fn log_action(alpm: &Alpm, out: &Out, action: String) {
+    if let Err(e) = alpm.log_action("cachy-nichy", action) {
+        out.log(
+            LogLevel::Warning,
+            format!("Could not write to the pacman log: {e}"),
+        );
+    }
+}
+
+/// `hold`: pacman.conf's HoldPkg; a removal never takes any of them.
 fn prepare_and_commit(
     alpm: &mut Alpm,
     kind: &Kind,
     cb: &Cb,
     rx: &Receiver<Msg>,
     ignore: &[String],
+    hold: &[String],
     lockfile: &str,
 ) -> Result<Vec<Planned>, String> {
     match kind {
@@ -656,17 +718,57 @@ fn prepare_and_commit(
                     .map_err(|e| describe(&alpm_failure(e.error, lockfile), ignore))?;
             }
         }
+        Kind::Remove { names } => {
+            let mut seen: Vec<&str> = Vec::new();
+            for name in names {
+                if seen.contains(&name.as_str()) {
+                    continue;
+                }
+                seen.push(name);
+                // Installed packages only (like `pacman -R name`).
+                let pkg = alpm
+                    .localdb()
+                    .pkg(name.as_str())
+                    .map_err(|_| not_installed(name))?;
+                alpm.trans_remove_pkg(pkg)
+                    .map_err(|e| describe(&alpm_failure(e, lockfile), ignore))?;
+            }
+        }
     }
     let failed = alpm
         .trans_prepare()
         .err()
         .map(|e| prepare_failure(&e, lockfile));
     if let Some(mut f) = failed {
+        if let Kind::Remove { .. } = kind {
+            return Err(describe_remove(&f));
+        }
         find_providers(alpm, &mut f);
         return Err(describe(&f, ignore));
     }
     if cb.cancelled.get() {
         return Err(CANCELLED.into());
+    }
+    // The final plan, cascade included, is checked: a protected package never goes, no
+    // matter how it got into the plan. The display manager is the one this system
+    // actually runs; when that is unknown every known display manager counts.
+    if let Kind::Remove { .. } = kind {
+        let dm = nichy_alpm::display_manager_package(alpm);
+        let planned = alpm.trans_remove();
+        if let Some(bad) = first_protected(planned.iter().map(|p| p.name()), dm.as_deref()) {
+            return Err(nichy_post::protected_refusal(bad));
+        }
+        // pacman asks before removing a HoldPkg; we don't remove them at all.
+        if let Some(bad) = planned
+            .iter()
+            .find(|p| nichy_post::is_held_pkg(p.name(), hold))
+        {
+            return Err(nichy_post::hold_pkg_refusal(bad.name()));
+        }
+        // A removal never installs anything.
+        if !alpm.trans_add().is_empty() {
+            return Err("Refusing to remove: the plan would also install packages".into());
+        }
     }
     let install: Vec<Planned> = alpm
         .trans_add()
@@ -708,24 +810,22 @@ fn prepare_and_commit(
                 format!("Ignoring unexpected request: {other:?}"),
             ),
             Ok(Msg::Closed) | Err(_) => {
-                return Err("Input closed before the update was confirmed".into());
+                return Err(match kind {
+                    Kind::Remove { .. } => "Input closed before the removal was confirmed",
+                    _ => "Input closed before the update was confirmed",
+                }
+                .into());
             }
         }
     }
-    cb.shared.set_phase(Phase::Downloading);
-    // A Cancel sent right after Proceed was queued before the phase change; honour it.
-    while let Ok(m) = rx.try_recv() {
-        match m {
-            Msg::Req(Request::Abort | Request::Cancel) => return Err(CANCELLED.into()),
-            Msg::Closed => {
-                cb.stdin_closed.set(true);
-                break;
-            }
-            Msg::Req(other) => cb.out.log(
-                LogLevel::Warning,
-                format!("Ignoring unexpected request: {other:?}"),
-            ),
-        }
+    // A removal downloads nothing, so it goes straight to Committing: from here on stops
+    // are refused (and the process never exits with packages half removed). An install or
+    // upgrade can still be stopped while it downloads.
+    let removing = matches!(kind, Kind::Remove { .. });
+    begin_commit(&cb.shared, rx, &cb.out, removing, &cb.stdin_closed)?;
+    if removing {
+        let names: Vec<&str> = alpm.trans_remove().iter().map(|p| p.name()).collect();
+        log_action(alpm, &cb.out, format!("removing {}\n", names.join(" ")));
     }
     let committed = alpm.trans_commit();
     cb.shared.set_phase(Phase::Done);
@@ -736,12 +836,124 @@ fn prepare_and_commit(
     Ok(install)
 }
 
+/// Right after Proceed: moves to Committing (a removal) or Downloading, unless a Cancel
+/// sent right after Proceed was queued before the phase change; that one is honoured.
+///
+/// The gate is held across the drain and the phase change. The reader decides about a
+/// Cancel (and queues it, while Preparing) under the gate, so every Cancel it forwarded is
+/// in the channel by now, and none can be decided in between: a Cancel is either drained
+/// here (we cancel, and later stops see Done and stay silent) or comes after Committing
+/// (refused, and nothing drains it). Never both "can't stop" and cancelled.
+fn begin_commit(
+    shared: &Shared,
+    rx: &Receiver<Msg>,
+    out: &Out,
+    removing: bool,
+    stdin_closed: &Cell<bool>,
+) -> Result<(), String> {
+    let mut g = lock(&shared.gate);
+    while let Ok(m) = rx.try_recv() {
+        match m {
+            Msg::Req(Request::Abort | Request::Cancel) => {
+                g.phase = Phase::Done;
+                return Err(CANCELLED.into());
+            }
+            Msg::Closed => {
+                stdin_closed.set(true);
+                break;
+            }
+            // Same lock order as the reader's stop(): gate, then the writer.
+            Msg::Req(other) => out.log(
+                LogLevel::Warning,
+                format!("Ignoring unexpected request: {other:?}"),
+            ),
+        }
+    }
+    g.phase = if removing {
+        Phase::Committing
+    } else {
+        Phase::Downloading
+    };
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn gate(phase: Phase) -> Shared {
+        Shared {
+            gate: std::sync::Mutex::new(crate::Gate {
+                phase,
+                handle: std::ptr::null_mut(),
+                removing: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn cancel_drained_at_commit_is_never_also_refused() {
+        let cancel = crate::Stop::Request(crate::StopRequest::Cancel);
+        let out = crate::Out::new();
+        for removing in [true, false] {
+            // A Cancel queued while Preparing: the drain cancels, and a stop arriving
+            // after it must not log "can't stop" for a removal that isn't happening.
+            let shared = gate(Phase::Preparing);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Msg::Req(Request::Cancel)).unwrap();
+            let closed = Cell::new(false);
+            assert_eq!(
+                begin_commit(&shared, &rx, &out, removing, &closed),
+                Err(CANCELLED.into())
+            );
+            let phase = lock(&shared.gate).phase;
+            assert_eq!(crate::refusal(phase, cancel, removing), None, "{phase:?}");
+            // Nothing queued: on to the commit, where stops are refused (removal) or
+            // still stop the process (downloads).
+            let shared = gate(Phase::Preparing);
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Msg::Closed).unwrap();
+            assert_eq!(begin_commit(&shared, &rx, &out, removing, &closed), Ok(()));
+            assert!(closed.get());
+            let want = if removing {
+                Phase::Committing
+            } else {
+                Phase::Downloading
+            };
+            assert_eq!(lock(&shared.gate).phase, want);
+        }
+    }
+
     fn held(h: &[&str]) -> Vec<String> {
         h.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn protected_check_uses_the_real_display_manager() {
+        let plan = ["leftover", "gdm", "libfoo"];
+        // Unknown display manager: every known one is protected.
+        assert_eq!(first_protected(plan, None), Some("gdm"));
+        // This system runs sddm: gdm is just a package, sddm is protected.
+        assert_eq!(first_protected(plan, Some("sddm")), None);
+        assert_eq!(first_protected(["x", "sddm"], Some("sddm")), Some("sddm"));
+        assert_eq!(first_protected(["x", "sudo"], Some("sddm")), Some("sudo"));
+    }
+
+    #[test]
+    fn remove_prepare_failure_keeps_alpm_message() {
+        let f = Failure::UnsatisfiedDeps {
+            missing: vec![MissingDep {
+                target: "app".into(),
+                dep: "libbar".into(),
+                name: "libbar".into(),
+                providers: vec![],
+            }],
+            msg: "could not satisfy dependencies".into(),
+        };
+        assert_eq!(
+            describe_remove(&f),
+            "could not satisfy dependencies\napp needs libbar"
+        );
     }
 
     #[test]

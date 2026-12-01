@@ -36,13 +36,15 @@ impl Runner for SystemRunner {
 /// Run a tool, mapping failures to a short human message.
 fn run_checked(r: &dyn Runner, argv: &[&str], missing: &str) -> Result<String, String> {
     match r.run(argv) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(missing.to_string())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing.to_string()),
         Err(e) => Err(e.to_string()),
         Ok(o) if !o.status.success() => {
             let err = String::from_utf8_lossy(&o.stderr);
-            let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            let line = err
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
             Err(if line.is_empty() {
                 format!("{} failed ({})", argv[0], o.status)
             } else {
@@ -51,6 +53,20 @@ fn run_checked(r: &dyn Runner, argv: &[&str], missing: &str) -> Result<String, S
         }
         Ok(o) => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
     }
+}
+
+/// The paccache dry runs (old versions plus uninstalled packages), summed.
+pub(crate) fn cache_dry(r: &dyn Runner, conf: &ArchUpdateConf) -> Result<CacheDry, String> {
+    let keep = format!("-dk{}", conf.keep_old);
+    let keep_u = format!("-duk{}", conf.keep_uninstalled);
+    run_checked(r, &["paccache", &keep], MISSING_CONTRIB).and_then(|a| {
+        let b = run_checked(r, &["paccache", &keep_u], MISSING_CONTRIB)?;
+        let (a, b) = (parse_paccache_dry(&a), parse_paccache_dry(&b));
+        Ok(CacheDry {
+            candidates: a.candidates + b.candidates,
+            bytes: a.bytes + b.bytes,
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -72,16 +88,7 @@ pub fn scan(
             .map(str::to_string)
             .collect()
     });
-    let keep = format!("-dk{}", conf.keep_old);
-    let keep_u = format!("-duk{}", conf.keep_uninstalled);
-    let cache = run_checked(r, &["paccache", &keep], MISSING_CONTRIB).and_then(|a| {
-        let b = run_checked(r, &["paccache", &keep_u], MISSING_CONTRIB)?;
-        let (a, b) = (parse_paccache_dry(&a), parse_paccache_dry(&b));
-        Ok(CacheDry {
-            candidates: a.candidates + b.candidates,
-            bytes: a.bytes + b.bytes,
-        })
-    });
+    let cache = cache_dry(r, conf);
     PostFacts {
         kernel_reboot: kernel_updated || kernel_reboot_needed(modules_root, release),
         hook_installed,
@@ -156,10 +163,22 @@ mod tests {
     #[test]
     fn scan_collects_everything() {
         let d = tempfile::tempdir().unwrap();
-        let f = scan(&fake(), &conf(), false, d.path(), "6.1.0", true, &set(&["a"]), &set(&["a", "z", "b"]));
+        let f = scan(
+            &fake(),
+            &conf(),
+            false,
+            d.path(),
+            "6.1.0",
+            true,
+            &set(&["a"]),
+            &set(&["a", "z", "b"]),
+        );
         assert!(f.kernel_reboot);
         assert!(f.hook_installed);
-        assert_eq!(f.pacnew, Ok(vec!["/etc/a.pacnew".into(), "/etc/b.pacnew".into()]));
+        assert_eq!(
+            f.pacnew,
+            Ok(vec!["/etc/a.pacnew".into(), "/etc/b.pacnew".into()])
+        );
         let c = f.cache.unwrap();
         assert_eq!(c.candidates, 7);
         assert_eq!(c.bytes, 600 * 1024 * 1024);
@@ -174,17 +193,47 @@ mod tests {
             ok("/etc/a.pacnew\n/etc/b.pacsave\n/etc/c.pacorig\n/etc/d.pacnew\n"),
         );
         let d = tempfile::tempdir().unwrap();
-        let f = scan(&r, &conf(), false, d.path(), "x", false, &set(&[]), &set(&[]));
-        assert_eq!(f.pacnew, Ok(vec!["/etc/a.pacnew".into(), "/etc/d.pacnew".into()]));
+        let f = scan(
+            &r,
+            &conf(),
+            false,
+            d.path(),
+            "x",
+            false,
+            &set(&[]),
+            &set(&[]),
+        );
+        assert_eq!(
+            f.pacnew,
+            Ok(vec!["/etc/a.pacnew".into(), "/etc/d.pacnew".into()])
+        );
     }
 
     #[test]
     fn kernel_updated_forces_reboot() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("6.1.0")).unwrap();
-        let f = scan(&fake(), &conf(), false, d.path(), "6.1.0", false, &set(&[]), &set(&[]));
+        let f = scan(
+            &fake(),
+            &conf(),
+            false,
+            d.path(),
+            "6.1.0",
+            false,
+            &set(&[]),
+            &set(&[]),
+        );
         assert!(!f.kernel_reboot);
-        let f = scan(&fake(), &conf(), true, d.path(), "6.1.0", false, &set(&[]), &set(&[]));
+        let f = scan(
+            &fake(),
+            &conf(),
+            true,
+            d.path(),
+            "6.1.0",
+            false,
+            &set(&[]),
+            &set(&[]),
+        );
         assert!(f.kernel_reboot);
     }
 
@@ -196,7 +245,16 @@ mod tests {
             Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
         );
         let d = tempfile::tempdir().unwrap();
-        let f = scan(&r, &conf(), false, d.path(), "x", false, &set(&[]), &set(&[]));
+        let f = scan(
+            &r,
+            &conf(),
+            false,
+            d.path(),
+            "x",
+            false,
+            &set(&[]),
+            &set(&[]),
+        );
         assert_eq!(f.pacnew, Err("pacman-contrib isn't installed".into()));
         assert!(f.cache.is_ok());
     }
@@ -204,16 +262,37 @@ mod tests {
     #[test]
     fn nonzero_exit_gives_first_stderr_line() {
         let mut r = fake();
-        r.map.insert("pacdiff -o".into(), Ok((1, String::new(), "boom\nmore\n".into())));
+        r.map.insert(
+            "pacdiff -o".into(),
+            Ok((1, String::new(), "boom\nmore\n".into())),
+        );
         let d = tempfile::tempdir().unwrap();
-        let f = scan(&r, &conf(), false, d.path(), "x", false, &set(&[]), &set(&[]));
+        let f = scan(
+            &r,
+            &conf(),
+            false,
+            d.path(),
+            "x",
+            false,
+            &set(&[]),
+            &set(&[]),
+        );
         assert_eq!(f.pacnew, Err("boom".into()));
     }
 
     #[test]
     fn new_orphans_are_the_difference() {
         let d = tempfile::tempdir().unwrap();
-        let f = scan(&fake(), &conf(), false, d.path(), "x", false, &set(&["a", "b"]), &set(&["b", "c", "a"]));
+        let f = scan(
+            &fake(),
+            &conf(),
+            false,
+            d.path(),
+            "x",
+            false,
+            &set(&["a", "b"]),
+            &set(&["b", "c", "a"]),
+        );
         assert_eq!(f.new_orphans, vec!["c"]);
     }
 }

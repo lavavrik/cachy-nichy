@@ -18,8 +18,7 @@ impl Holds {
     pub fn load(p: &Paths) -> anyhow::Result<Self> {
         let f = Self::file(p);
         match std::fs::read_to_string(&f) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("parsing {}", f.display())),
+            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", f.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", f.display())),
         }

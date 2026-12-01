@@ -12,7 +12,10 @@ pub struct ConfPaths {
 
 impl Default for ConfPaths {
     fn default() -> Self {
-        ConfPaths { conf: PathBuf::from("/etc/pacman.conf"), dbpath_override: None }
+        ConfPaths {
+            conf: PathBuf::from("/etc/pacman.conf"),
+            dbpath_override: None,
+        }
     }
 }
 
@@ -28,12 +31,18 @@ pub fn open(paths: &ConfPaths) -> Result<(alpm::Alpm, pacmanconf::Config)> {
     // <root>/usr/share/libalpm/hooks/ that libalpm (and pacman) put first. Without it no
     // system hooks run (snap-pac, mkinitcpio, dkms, depmod...). Same order as pacman: the
     // system dir first, so HookDir entries override hooks of the same name.
-    let sys_hooks = format!("{}/usr/share/libalpm/hooks/", conf.root_dir.trim_end_matches('/'));
-    let hookdirs: Vec<&str> =
-        std::iter::once(sys_hooks.as_str()).chain(conf.hook_dir.iter().map(String::as_str)).collect();
-    alpm.set_hookdirs(hookdirs.iter()).context("setting hook dirs")?;
+    let sys_hooks = format!(
+        "{}/usr/share/libalpm/hooks/",
+        conf.root_dir.trim_end_matches('/')
+    );
+    let hookdirs: Vec<&str> = std::iter::once(sys_hooks.as_str())
+        .chain(conf.hook_dir.iter().map(String::as_str))
+        .collect();
+    alpm.set_hookdirs(hookdirs.iter())
+        .context("setting hook dirs")?;
     // alpm_utils does not apply IgnoreGroup either.
-    alpm.set_ignoregroups(conf.ignore_group.iter()).context("setting IgnoreGroup")?;
+    alpm.set_ignoregroups(conf.ignore_group.iter())
+        .context("setting IgnoreGroup")?;
     Ok((alpm, conf))
 }
 

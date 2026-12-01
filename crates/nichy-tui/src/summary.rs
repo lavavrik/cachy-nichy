@@ -4,6 +4,8 @@ use nichy_core::post::{PostFacts, is_network_unit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemKind {
+    /// paru failed: finish the AUR packages in the terminal.
+    RunParu,
     Reboot,
     Services,
     Pacnew,
@@ -27,6 +29,12 @@ pub struct PostState {
     pub service_results: Vec<(String, bool, String)>,
     pub items: Vec<(ItemKind, ItemState)>,
     pub sel: usize,
+    /// The AUR packages to finish with paru in the terminal, after paru failed.
+    pub run_paru: Option<Vec<String>>,
+    /// The suggested action per `.pacnew` path.
+    pub pacnew_suggest: std::collections::BTreeMap<String, String>,
+    /// Originals changed in this session, which `u` can restore.
+    pub changed_this_session: std::collections::BTreeSet<String>,
 }
 
 impl PostState {
@@ -53,6 +61,9 @@ impl PostState {
     /// Recomputes the applicable items in display order, keeping each one's state.
     pub fn rebuild_items(&mut self) {
         let mut kinds = Vec::new();
+        if self.run_paru.as_ref().is_some_and(|p| !p.is_empty()) {
+            kinds.push(ItemKind::RunParu);
+        }
         if let Some(f) = &self.facts
             && f.kernel_reboot
         {
@@ -66,7 +77,9 @@ impl PostState {
             kinds.push(ItemKind::Services);
         }
         if let Some(f) = &self.facts {
-            if f.pacnew.as_ref().map_or(true, |p| !p.is_empty()) {
+            if f.pacnew.as_ref().map_or(true, |p| !p.is_empty())
+                || !self.changed_this_session.is_empty()
+            {
                 kinds.push(ItemKind::Pacnew);
             }
             if f.cache.as_ref().map_or(true, |c| c.candidates > 0) {
@@ -131,7 +144,10 @@ mod tests {
             kernel_reboot: true,
             hook_installed: false,
             pacnew: Ok(vec!["/etc/a.pacnew".into()]),
-            cache: Ok(CacheDry { candidates: 4, bytes: 10 }),
+            cache: Ok(CacheDry {
+                candidates: 4,
+                bytes: 10,
+            }),
             new_orphans: vec!["x".into()],
         });
         p.services = Some(vec!["sshd.service".into()]);
@@ -200,7 +216,10 @@ mod tests {
         assert_eq!(p.restartable(), vec!["sshd.service".to_string()]);
         assert_eq!(
             p.after_reboot(),
-            vec!["NetworkManager.service".to_string(), "bluetooth.service".to_string()]
+            vec![
+                "NetworkManager.service".to_string(),
+                "bluetooth.service".to_string()
+            ]
         );
         // Only network units pending still yields a Services item.
         p.services = Some(vec!["iwd.service".into()]);

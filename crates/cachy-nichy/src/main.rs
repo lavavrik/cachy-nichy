@@ -19,14 +19,16 @@
 //! after a pause nothing may query the cursor position; see [`Tui::resume`].)
 
 mod setup;
+mod stages;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Write};
 use std::panic::{self, PanicHookInfo};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -38,20 +40,25 @@ use crossterm::terminal::{
 use crossterm::{cursor, execute};
 use futures_util::StreamExt;
 use nichy_alpm::{ConfPaths, Update};
+use nichy_core::aur::{self, AurApi, AurInfo, BuildSet, ReviewItem, RpcApi, SystemGit};
 use nichy_core::client::{self, HelperClient};
+use nichy_core::foreign::{self, ForeignLists};
 use nichy_core::holds::Holds;
 use nichy_core::news::{self, NewsItem};
 use nichy_core::paths::Paths;
 use nichy_core::post::{self, ArchUpdateConf, PostFacts, parse_arch_update_conf};
+use nichy_core::runner::{self, StageKind, StageLine};
 use nichy_core::tray;
 use nichy_proto::{Event, LogLevel, Planned, Request};
 use nichy_tui::app::{App, Effect, Popup, Screen};
-use nichy_tui::run_state::DoneState;
+use nichy_tui::run_state::{DoneState, ForeignStage};
 use nichy_tui::theme::{Theme, ThemeChoice};
 use nichy_tui::ui;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use stages::RunStage;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
@@ -61,6 +68,15 @@ const FRAME: Duration = Duration::from_millis(50);
 const TICK: Duration = Duration::from_millis(100);
 /// Timeout for syncing the temporary databases at startup.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Timeout for each of the AUR and flatpak update checks.
+const FOREIGN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Why an AUR build has no reviewed material to check against.
+const NOT_REVIEWED: &str =
+    "These AUR packages weren't reviewed in this session. Review them before building.";
+/// Why an AUR build didn't start: sudo authentication was refused.
+const AUTH_FAILED: &str = "Authentication failed.";
+/// The AUR stage was stopped during its checks, before paru started.
+const STOPPED_BEFORE_BUILD: &str = "Stopped before the build started.";
 /// Timeout for `diff -u` on a `.pacnew` file.
 const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
 /// Where kernel modules live; a missing dir for the running kernel means reboot.
@@ -192,15 +208,77 @@ fn exit_code(s: &ExitStatus) -> u8 {
 // ---------------------------------------------------------------------------------------
 // Pure helpers
 
+/// What a confirmed stop of `requested` does.
+#[derive(Debug, PartialEq, Eq)]
+enum StopPlan {
+    /// The stage isn't the active one (a stale request): nothing.
+    Ignore,
+    /// Ask the runner to SIGINT the stage's child.
+    Signal,
+    /// The AUR checks run (no child yet): paru won't start.
+    BeforeBuild,
+}
+
+fn stop_plan(
+    requested: ForeignStage,
+    active: Option<ForeignStage>,
+    has_child: bool,
+    prebuild_running: bool,
+) -> StopPlan {
+    if active != Some(requested) {
+        StopPlan::Ignore
+    } else if has_child {
+        StopPlan::Signal
+    } else if prebuild_running && requested == ForeignStage::Aur {
+        StopPlan::BeforeBuild
+    } else {
+        StopPlan::Ignore
+    }
+}
+
 /// The held updates that were ignored and are therefore still pending after a run.
 fn remaining_held(ignored: &[String], upgraded: &[Planned]) -> Vec<String> {
-    ignored.iter().filter(|n| !upgraded.iter().any(|p| &p.name == *n)).cloned().collect()
+    ignored
+        .iter()
+        .filter(|n| !upgraded.iter().any(|p| &p.name == *n))
+        .cloned()
+        .collect()
 }
 
 /// After a successful run: rewrite the tray state. A failure is added to the Done log.
 fn record_success(paths: &Paths, today: NaiveDate, remaining: &[String], done: &mut DoneState) {
-    if let Err(e) = tray::after_successful_update(paths, today, remaining) {
-        done.log_tail.push(format!("Couldn't update the tray state: {e:#}"));
+    if let Some(msg) = record_tray(paths, today, remaining) {
+        done.log_tail.push(msg);
+    }
+}
+
+/// Rewrites the tray state after a successful repo stage; the error line on failure.
+fn record_tray(paths: &Paths, today: NaiveDate, remaining: &[String]) -> Option<String> {
+    tray::after_successful_update(paths, today, remaining)
+        .err()
+        .map(|e| format!("Couldn't update the tray state: {e:#}"))
+}
+
+/// `RecordSuccess`: on Done (repo-only run, or the fallback), or as soon as the repo
+/// stage's `Finished` arrives while the AUR and flatpak stages still run. `ignored`:
+/// held packages with a pending update. A failure goes to the screen's log.
+fn record_repo_success(paths: &Paths, today: NaiveDate, ignored: &[String], screen: &mut Screen) {
+    match screen {
+        Screen::Done(done) => {
+            let remaining = remaining_held(ignored, &done.upgraded);
+            record_success(paths, today, &remaining, done);
+        }
+        Screen::Running(rs) => {
+            let upgraded = match &rs.repo_finished {
+                Some(Event::Finished { upgraded, .. }) => upgraded.clone(),
+                _ => Vec::new(),
+            };
+            let remaining = remaining_held(ignored, &upgraded);
+            if let Some(msg) = record_tray(paths, today, &remaining) {
+                rs.log.push_back(msg);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -233,9 +311,18 @@ fn must_keep_check_dir(failed: bool, elapsed: Duration) -> bool {
     failed && elapsed >= CHECK_TIMEOUT
 }
 
-/// The Done screen after the fallback `sudo pacman -Syu`.
-fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneState {
-    match status {
+/// Shown on Done when the fallback ran instead of a run that had AUR or flatpak work.
+const FALLBACK_SKIPPED_FOREIGN: &str =
+    "AUR and flatpak updates were skipped because the updater fell back to plain pacman.";
+
+/// The Done screen after the fallback `sudo pacman -Syu`. `skipped_foreign`: the run
+/// had AUR or flatpak stages, which the fallback doesn't run.
+fn fallback_done(
+    status: &io::Result<ExitStatus>,
+    kernel_pending: bool,
+    skipped_foreign: bool,
+) -> DoneState {
+    let mut done = match status {
         Ok(s) if s.success() => DoneState {
             ok: true,
             kernel_updated: kernel_pending,
@@ -244,7 +331,9 @@ fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneS
         },
         Ok(s) => DoneState {
             ok: false,
-            error: Some(format!("\"sudo pacman -Syu\" did not finish successfully ({s}).")),
+            error: Some(format!(
+                "\"sudo pacman -Syu\" did not finish successfully ({s})."
+            )),
             ..Default::default()
         },
         Err(e) => DoneState {
@@ -252,13 +341,19 @@ fn fallback_done(status: &io::Result<ExitStatus>, kernel_pending: bool) -> DoneS
             error: Some(format!("Couldn't run \"sudo pacman -Syu\": {e}")),
             ..Default::default()
         },
+    };
+    if skipped_foreign {
+        done.notes.push(FALLBACK_SKIPPED_FOREIGN.into());
     }
+    done
 }
 
 /// `arch-update.conf`'s cache keep counts and diff program. A missing or unreadable file
 /// gives upstream's defaults.
 fn load_conf(path: &Path) -> ArchUpdateConf {
-    std::fs::read_to_string(path).map(|t| parse_arch_update_conf(&t)).unwrap_or_default()
+    std::fs::read_to_string(path)
+        .map(|t| parse_arch_update_conf(&t))
+        .unwrap_or_default()
 }
 
 /// Why a helper didn't start.
@@ -282,7 +377,9 @@ async fn launch_authenticated<C, E: std::fmt::Display, X>(
     if !sudo_ready().await && !reauth().await? {
         return Ok(Err(LaunchError::AuthFailed));
     }
-    Ok(launch().await.map_err(|e| LaunchError::Failed(e.to_string())))
+    Ok(launch()
+        .await
+        .map_err(|e| LaunchError::Failed(e.to_string())))
 }
 
 /// The upgrade's helper didn't start: back to the list. Refused authentication just says
@@ -298,13 +395,46 @@ fn upgrade_launch_failed(app: &mut App, err: LaunchError) {
     }
 }
 
-/// Arguments to `sudo` for merging `.pacnew` files: `pacdiff`, with arch-update's
-/// `DiffProg` passed through `env` (sudo resets the environment).
-fn merge_args(diff_prog: Option<&str>) -> Vec<String> {
-    match diff_prog {
-        Some(p) => vec!["env".into(), format!("DIFFPROG={p}"), "pacdiff".into()],
-        None => vec!["pacdiff".into()],
+/// The command (after `sudo`) that merges one `.pacnew`: arch-update's `DiffProg`
+/// split on whitespace (`vim -d` when unset or blank), then the original and the new file.
+fn merge_argv(diff_prog: Option<&str>, original: &str, pacnew: &str) -> Vec<String> {
+    let mut argv: Vec<String> = diff_prog
+        .map(|p| p.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+    if argv.is_empty() {
+        argv = vec!["vim".into(), "-d".into()];
     }
+    argv.push(original.into());
+    argv.push(pacnew.into());
+    argv
+}
+
+/// The list suggestion for each pending `.pacnew` path. Files are read with `read` (as
+/// the user); when either can't be read, the suggestion is `review the diff`.
+fn pacnew_suggestions(
+    paths: &[String],
+    read: impl Fn(&str) -> io::Result<String>,
+) -> BTreeMap<String, String> {
+    paths
+        .iter()
+        .map(|p| {
+            let orig = p.strip_suffix(".pacnew").unwrap_or(p);
+            let text = match (read(orig), read(p)) {
+                (Ok(cur), Ok(new)) => nichy_post::pacnew_suggestion(orig, &cur, &new),
+                _ => "review the diff".to_string(),
+            };
+            (p.clone(), text)
+        })
+        .collect()
+}
+
+/// Reads a config file for a suggestion; big files aren't worth reading whole.
+fn read_for_suggestion(path: &str) -> io::Result<String> {
+    const MAX: u64 = 4 << 20;
+    if std::fs::metadata(path)?.len() > MAX {
+        return Err(io::Error::other("too large"));
+    }
+    std::fs::read_to_string(path)
 }
 
 /// What to print when `sudo <args>` (the merge) didn't succeed, naming the command.
@@ -317,7 +447,8 @@ fn merge_failure(args: &[String], status: &io::Result<ExitStatus>) -> Option<Str
     }
 }
 
-const DIFF_NEEDS_ROOT: &str = "Can't read this file without root. Use m to review it with pacdiff.";
+const DIFF_NEEDS_ROOT: &str =
+    "Can't read this file without root. Use m to review it in the merge tool.";
 
 /// The text to show for `diff -u`'s result (exit status 0 same, 1 different, 2 trouble).
 fn diff_text(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
@@ -329,7 +460,11 @@ fn diff_text(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
             if err.contains("Permission denied") {
                 DIFF_NEEDS_ROOT.into()
             } else {
-                let line = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("diff failed");
+                let line = err
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("diff failed");
                 format!("Couldn't show the diff: {line}")
             }
         }
@@ -339,21 +474,31 @@ fn diff_text(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
 
 /// The orphans from before the update; without a baseline (the local db couldn't be
 /// read at startup) none count as new.
-fn orphan_baseline_or(before: Option<BTreeSet<String>>, after: &BTreeSet<String>) -> BTreeSet<String> {
+fn orphan_baseline_or(
+    before: Option<BTreeSet<String>>,
+    after: &BTreeSet<String>,
+) -> BTreeSet<String> {
     before.unwrap_or_else(|| after.clone())
 }
 
 /// Orphaned packages in the real local db; None if it can't be opened.
 fn local_orphans() -> Option<BTreeSet<String>> {
-    nichy_alpm::open(&ConfPaths::default()).ok().map(|(alpm, _)| nichy_alpm::orphans(&alpm))
+    nichy_alpm::open(&ConfPaths::default())
+        .ok()
+        .map(|(alpm, _)| nichy_alpm::orphans(&alpm))
 }
 
 /// The unprivileged post-update scan (blocking: runs pacdiff and paccache dry runs).
-fn post_scan(conf: &ArchUpdateConf, kernel_updated: bool, before: Option<BTreeSet<String>>) -> PostFacts {
+fn post_scan(
+    conf: &ArchUpdateConf,
+    kernel_updated: bool,
+    before: Option<BTreeSet<String>>,
+) -> PostFacts {
     let (after, hook_installed) = match nichy_alpm::open(&ConfPaths::default()) {
-        Ok((alpm, _)) => {
-            (nichy_alpm::orphans(&alpm), nichy_alpm::is_installed(&alpm, "kernel-modules-hook"))
-        }
+        Ok((alpm, _)) => (
+            nichy_alpm::orphans(&alpm),
+            nichy_alpm::is_installed(&alpm, "kernel-modules-hook"),
+        ),
         // Unknown: don't offer installing the hook.
         Err(_) => (BTreeSet::new(), true),
     };
@@ -370,13 +515,70 @@ fn post_scan(conf: &ArchUpdateConf, kernel_updated: bool, before: Option<BTreeSe
     )
 }
 
+/// The unprivileged cleanup scan (blocking: opens the local db, runs paccache and
+/// flatpak dry runs).
+fn cleanup_scan(conf: &ArchUpdateConf) -> Result<nichy_core::cleanup::CleanupFacts, String> {
+    let (alpm, _) = nichy_alpm::open(&ConfPaths::default()).map_err(|e| e.to_string())?;
+    let dm = nichy_core::cleanup::display_manager_package(&alpm);
+    Ok(nichy_core::cleanup::scan(
+        &alpm,
+        &post::SystemRunner,
+        conf,
+        dm.as_deref(),
+    ))
+}
+
+/// The real `-Rs` set of the checked packages (blocking: opens the local db).
+fn compute_removal(names: &[String]) -> Result<nichy_core::cleanup::RemovalPlan, String> {
+    let (alpm, _) = nichy_alpm::open(&ConfPaths::default()).map_err(|e| e.to_string())?;
+    let dm = nichy_core::cleanup::display_manager_package(&alpm);
+    Ok(nichy_core::cleanup::removal_plan(
+        &alpm,
+        names,
+        dm.as_deref(),
+    ))
+}
+
+/// Follows the cleanup view's unused-flatpak removal: keeps its last non-empty output
+/// line so a failure can say what flatpak said.
+#[derive(Debug, Default)]
+struct FlatpakRemoval {
+    last: Option<String>,
+}
+
+impl FlatpakRemoval {
+    /// One line of the stage; at its end, `(ok, error)` for `cleanup_op_finished`.
+    fn line(&mut self, l: StageLine) -> Option<(bool, Option<String>)> {
+        match l {
+            StageLine::Done { ok, .. } => {
+                let err = (!ok).then(|| match self.last.take() {
+                    Some(l) => format!("flatpak couldn't remove the unused runtimes: {l}"),
+                    None => "flatpak couldn't remove the unused runtimes.".to_string(),
+                });
+                Some((ok, err))
+            }
+            StageLine::Flatpak(_, t) | StageLine::Aur(_, t) => {
+                if !t.trim().is_empty() {
+                    self.last = Some(t.trim().to_string());
+                }
+                None
+            }
+        }
+    }
+}
+
 /// An event from the background service scan's helper. It is not a post-update
 /// operation: its `Finished` never reaches the app (it would end a running operation).
 fn scan_event(app: &mut App, ev: Event) -> Effect {
     match ev {
-        Event::Finished { ok: false, error, .. } => {
+        Event::Finished {
+            ok: false, error, ..
+        } => {
             let why = error.unwrap_or_else(|| "the helper failed".into());
-            app.show_toast(format!("Service scan failed: {why}"), std::time::Instant::now());
+            app.show_toast(
+                format!("Service scan failed: {why}"),
+                std::time::Instant::now(),
+            );
             Effect::None
         }
         Event::Finished { .. } => Effect::None,
@@ -417,11 +619,114 @@ async fn reboot() -> Result<(), String> {
 }
 
 /// The unprivileged update check: sync a private copy of the sync dbs, then compare.
-fn check_updates(tmp: &Path, held: &BTreeSet<String>) -> Result<Vec<Update>> {
+/// Also returns the synced copy's dbpath (the AUR review resolves against it).
+fn check_updates(tmp: &Path, held: &BTreeSet<String>) -> Result<CheckResult> {
     let conf = ConfPaths::default().conf;
     let db = nichy_alpm::sync_temp(&conf, tmp, CHECK_TIMEOUT)?;
-    let (alpm, _) = nichy_alpm::open(&ConfPaths { conf, dbpath_override: Some(db) })?;
-    Ok(nichy_alpm::compute(&alpm, held))
+    let (alpm, _) = nichy_alpm::open(&ConfPaths {
+        conf,
+        dbpath_override: Some(db.clone()),
+    })?;
+    Ok((nichy_alpm::compute(&alpm, held), db))
+}
+
+/// The repo updates and the synced dbpath they were computed from.
+type CheckResult = (Vec<Update>, PathBuf);
+
+/// A result of the background review preparation, tagged with its review generation.
+enum ReviewMsg {
+    BuildSet(u64, BuildSet),
+    Item(u64, String, Result<ReviewItem, String>),
+    Failed(u64, String),
+}
+
+/// The package bases to fetch for review, once each: targets first, then new deps.
+fn review_bases(bs: &BuildSet) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for i in bs.targets.iter().chain(&bs.new_deps) {
+        if !out.contains(&i.base) {
+            out.push(i.base.clone());
+        }
+    }
+    out
+}
+
+/// Resolves what paru will build for `names` against the alpm handle at `dbpath`
+/// (`None`: the real system db), through the AUR RPC.
+fn resolve_build_set(dbpath: Option<PathBuf>, names: &[String]) -> Result<BuildSet> {
+    let (alpm, _) = nichy_alpm::open(&ConfPaths {
+        conf: ConfPaths::default().conf,
+        dbpath_override: dbpath,
+    })?;
+    aur::resolve(&RpcApi, &|d| nichy_alpm::dep_satisfied(&alpm, d), names)
+}
+
+/// Shared state of the background review jobs.
+#[derive(Clone)]
+struct ReviewCtx {
+    tx: mpsc::UnboundedSender<ReviewMsg>,
+    /// Serializes git work on the review clones (a stale job may still be running).
+    git_lock: Arc<Mutex<()>>,
+    /// The newest review generation; older jobs stop fetching.
+    current: Arc<AtomicU64>,
+}
+
+/// Blocking: resolve the build set for `names`, then fetch each base's review material.
+fn review_job(
+    ctx: ReviewCtx,
+    generation: u64,
+    names: Vec<String>,
+    db: Option<PathBuf>,
+    scratch: PathBuf,
+) {
+    let bs = match resolve_build_set(db, &names) {
+        Ok(bs) => bs,
+        Err(e) => {
+            let _ = ctx.tx.send(ReviewMsg::Failed(generation, format!("{e:#}")));
+            return;
+        }
+    };
+    let bases = review_bases(&bs);
+    let _ = ctx.tx.send(ReviewMsg::BuildSet(generation, bs));
+    let clone_root = aur::paru_clone_dir();
+    for base in bases {
+        if ctx.current.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let item = {
+            let _g = ctx.git_lock.lock().unwrap_or_else(|e| e.into_inner());
+            aur::prepare_review(&SystemGit, &clone_root, &scratch, &base)
+                .map_err(|e| format!("{e:#}"))
+        };
+        if ctx
+            .tx
+            .send(ReviewMsg::Item(generation, base, item))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Blocking: the checks right before paru runs (see [`stages::prebuild_check`]).
+/// `approved` are the reviewed packages (targets and dependencies); `targets` are the
+/// approved packages to hand to paru. Returns the names for paru's argv.
+fn prebuild_job(
+    git_lock: &Mutex<()>,
+    scratch: &Path,
+    pins: &[(String, String)],
+    approved: &[String],
+    targets: &[String],
+) -> Result<Vec<String>, String> {
+    let _g = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let bases: Vec<String> = pins.iter().map(|(b, _)| b.clone()).collect();
+    stages::prebuild_check(
+        || aur::verify_unchanged(&SystemGit, &aur::paru_clone_dir(), scratch, pins),
+        // The real system db: paru (no -y) resolves against it.
+        || resolve_build_set(None, targets),
+        approved,
+        &bases,
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -451,7 +756,9 @@ impl TerminalGuard {
             }
             chained(info);
         }));
-        let guard = TerminalGuard { previous_hook: Some(previous) };
+        let guard = TerminalGuard {
+            previous_hook: Some(previous),
+        };
         enter_tui()?;
         Ok(guard)
     }
@@ -495,7 +802,9 @@ struct Input {
 
 impl Input {
     fn new() -> Self {
-        Self { stream: Some(EventStream::new()) }
+        Self {
+            stream: Some(EventStream::new()),
+        }
     }
 
     /// Stops crossterm's tty reader thread. Parsed but unread events stay queued.
@@ -531,7 +840,10 @@ fn run_tui_blocking() -> Result<()> {
     // is only overwritten if the user changes a hold.
     let (holds, holds_error) = match Holds::load(&paths) {
         Ok(h) => (h, None),
-        Err(e) => (Holds::default(), Some(format!("Couldn't read holds.toml: {e:#}"))),
+        Err(e) => (
+            Holds::default(),
+            Some(format!("Couldn't read holds.toml: {e:#}")),
+        ),
     };
     let rt = tokio::runtime::Runtime::new().context("starting the async runtime")?;
     let result = rt.block_on(run_tui(paths, holds, holds_error));
@@ -547,6 +859,7 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
     terminal.clear()?;
     let mut app = App::new(theme, holds);
     app.conf = load_conf(&paths.arch_update_conf);
+    let (review_tx, review_rx) = mpsc::unbounded_channel();
     let mut tui = Tui {
         app,
         paths,
@@ -558,9 +871,34 @@ async fn run_tui(paths: Paths, holds: Holds, holds_error: Option<String>) -> Res
         orphans_before: None,
         post_scan: None,
         rescan: false,
+        cleanup_scan: None,
+        cleanup_rescan: false,
+        cleanup_stage: None,
+        cleanup_flatpak: FlatpakRemoval::default(),
+        removal_task: None,
+        removal_next: None,
         check: None,
+        synced_db: None,
+        foreign_check: None,
+        handoff_recheck: false,
+        aur_info_task: None,
         news: None,
         check_dir: None,
+        review: ReviewCtx {
+            tx: review_tx,
+            git_lock: Arc::new(Mutex::new(())),
+            current: Arc::new(AtomicU64::new(0)),
+        },
+        review_rx,
+        review_scratch: None,
+        prebuild: None,
+        stage_rx: None,
+        stage_stop: None,
+        flatpak_recheck: None,
+        stop_requested: false,
+        planned_foreign: false,
+        foreign_run: false,
+        aur_targets: Vec::new(),
         ignored: Vec::new(),
         dirty: true,
         quit: false,
@@ -593,22 +931,83 @@ struct Tui {
     orphans_task: Option<JoinHandle<Option<BTreeSet<String>>>>,
     orphans_before: Option<BTreeSet<String>>,
     /// The running post-update scan, and whether another was asked for meanwhile.
-    post_scan: Option<JoinHandle<PostFacts>>,
+    post_scan: Option<JoinHandle<(PostFacts, BTreeMap<String, String>)>>,
     rescan: bool,
-    check: Option<JoinHandle<Result<Vec<Update>>>>,
+    /// The running cleanup scan, and whether another was asked for meanwhile.
+    cleanup_scan: Option<JoinHandle<Result<nichy_core::cleanup::CleanupFacts, String>>>,
+    cleanup_rescan: bool,
+    /// The cleanup view's unused-flatpak removal.
+    cleanup_stage: Option<mpsc::Receiver<StageLine>>,
+    /// Its last output line, for the error toast.
+    cleanup_flatpak: FlatpakRemoval,
+    /// The removal set being worked out for the cleanup view's confirmation.
+    removal_task: Option<JoinHandle<Result<nichy_core::cleanup::RemovalPlan, String>>>,
+    /// Asked for while `removal_task` ran; started when it ends.
+    removal_next: Option<Vec<String>>,
+    check: Option<JoinHandle<Result<CheckResult>>>,
+    /// The last successful check's synced dbpath (inside `check_dir`, kept alive).
+    synced_db: Option<PathBuf>,
+    /// The AUR and flatpak update checks.
+    foreign_check: Option<JoinHandle<ForeignLists>>,
+    /// The running foreign check follows a paru hand-off: it rewrites the AUR tray list.
+    handoff_recheck: bool,
+    /// AUR details for the detail pane.
+    aur_info_task: Option<JoinHandle<Result<Vec<AurInfo>>>>,
     news: Option<JoinHandle<Result<Vec<NewsItem>>>>,
     /// The running check's temp dir and start time. Removed when the check ends, unless
     /// the sync may have timed out (see `nichy_alpm::sync_temp`): then it is left behind.
     check_dir: Option<(tempfile::TempDir, Instant)>,
     /// Held packages with a pending update when the upgrade started (all holds are ignored).
     ignored: Vec<String>,
+    review: ReviewCtx,
+    review_rx: mpsc::UnboundedReceiver<ReviewMsg>,
+    /// Where packages not in paru's clone dir are fetched for review. Lives for the
+    /// session: the pre-build check fetches there again.
+    review_scratch: Option<tempfile::TempDir>,
+    /// The checks right before paru runs; yields the names to build.
+    prebuild: Option<JoinHandle<Result<Vec<String>, String>>>,
+    /// Output of the running AUR or flatpak stage.
+    stage_rx: Option<mpsc::Receiver<StageLine>>,
+    /// Stops the running stage: the runner signals its child only while it is
+    /// unreaped, so a late stop can't reach a reused pid.
+    stage_stop: Option<runner::StageStop>,
+    /// The flatpak check after the flatpak stage, and the stage's `Done`, passed on
+    /// once the check tells which refs were updated.
+    flatpak_recheck: Option<(JoinHandle<FlatpakCheck>, StageLine)>,
+    /// A stop was confirmed while the AUR checks ran (no child yet): paru won't start.
+    stop_requested: bool,
+    /// The last run started had AUR or flatpak stages (the fallback then says it
+    /// skipped them).
+    planned_foreign: bool,
+    /// The current run has AUR or flatpak stages whose tray lists are still to be written.
+    foreign_run: bool,
+    /// The approved AUR packages the user picked (not dependencies): paru's targets.
+    aur_targets: Vec<String>,
     dirty: bool,
     quit: bool,
 }
 
+type FlatpakCheck = Option<Result<Vec<post::FlatpakUpdate>, String>>;
+
 async fn next_helper_event(c: &mut Option<HelperClient>) -> Option<Event> {
     match c {
         Some(c) => c.events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_stage_line(rx: &mut Option<mpsc::Receiver<StageLine>>) -> Option<StageLine> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn join_recheck(
+    h: &mut Option<(JoinHandle<FlatpakCheck>, StageLine)>,
+) -> Result<FlatpakCheck, tokio::task::JoinError> {
+    match h {
+        Some((h, _)) => h.await,
         None => std::future::pending().await,
     }
 }
@@ -632,6 +1031,8 @@ impl Tui {
         let mut ticks: u64 = 0;
         let mut last_draw: Option<Instant> = None;
         while !self.quit {
+            self.advance().await?;
+            self.record_foreign_tray();
             let frame_due = last_draw.map_or_else(Instant::now, |t| t + FRAME);
             tokio::select! {
                 ev = self.input.next() => match ev {
@@ -664,7 +1065,10 @@ impl Tui {
                 r = join(&mut self.post_scan), if self.post_scan.is_some() => {
                     self.post_scan = None;
                     match r {
-                        Ok(facts) => self.app.set_post_facts(facts),
+                        Ok((facts, suggestions)) => {
+                            self.app.set_post_facts(facts);
+                            self.app.set_pacnew_suggestions(suggestions);
+                        }
                         Err(e) => self.app.show_toast(format!("The post-update scan failed: {e}"), std::time::Instant::now()),
                     }
                     if std::mem::take(&mut self.rescan) {
@@ -672,20 +1076,157 @@ impl Tui {
                     }
                     self.dirty = true;
                 }
+                r = join(&mut self.cleanup_scan), if self.cleanup_scan.is_some() => {
+                    self.cleanup_scan = None;
+                    match r {
+                        Ok(Ok(facts)) => self.app.set_cleanup_facts(facts),
+                        Ok(Err(e)) => self.app.set_cleanup_scan_error(e),
+                        Err(e) => self.app.set_cleanup_scan_error(e.to_string()),
+                    }
+                    if std::mem::take(&mut self.cleanup_rescan) {
+                        self.start_cleanup_scan();
+                    }
+                    self.dirty = true;
+                }
+                r = join(&mut self.removal_task), if self.removal_task.is_some() => {
+                    self.removal_task = None;
+                    self.app.set_removal_plan(r.unwrap_or_else(|e| Err(e.to_string())));
+                    if let Some(names) = self.removal_next.take() {
+                        self.apply(Effect::ComputeRemoval(names)).await?;
+                    }
+                    self.dirty = true;
+                }
+                l = next_stage_line(&mut self.cleanup_stage), if self.cleanup_stage.is_some() => {
+                    // A closed channel without Done failed.
+                    let l = l.unwrap_or(StageLine::Done { ok: false, code: None });
+                    if let Some((ok, err)) = self.cleanup_flatpak.line(l) {
+                        self.cleanup_stage = None;
+                        let eff = self.app.cleanup_op_finished(ok, err);
+                        self.apply(eff).await?;
+                    }
+                    self.dirty = true;
+                }
                 r = join(&mut self.check), if self.check.is_some() => {
                     self.check = None;
                     let failed = !matches!(r, Ok(Ok(_)));
                     match self.check_dir.as_ref() {
+                        // The review resolves against the synced copy: keep it.
+                        _ if !failed => {}
                         Some((_, started)) if must_keep_check_dir(failed, started.elapsed()) => {
                             self.keep_check_dir()
                         }
                         _ => self.check_dir = None,
                     }
                     match r {
-                        Ok(Ok(ups)) => self.app.set_updates(ups),
+                        Ok(Ok((ups, db))) => {
+                            self.synced_db = Some(db);
+                            self.app.set_updates(ups);
+                        }
                         Ok(Err(e)) => self.app.screen = Screen::CheckFailed(format!("{e:#}")),
                         Err(e) => self.app.screen = Screen::CheckFailed(e.to_string()),
                     }
+                    self.dirty = true;
+                }
+                r = join(&mut self.foreign_check), if self.foreign_check.is_some() => {
+                    self.foreign_check = None;
+                    // A crashed check is silent: the sections just don't show.
+                    if let Ok(lists) = r {
+                        self.foreign_checked(lists);
+                        self.dirty = true;
+                    }
+                }
+                r = join(&mut self.aur_info_task), if self.aur_info_task.is_some() => {
+                    self.aur_info_task = None;
+                    // Silent on failure: the detail pane just has less to say.
+                    if let Ok(Ok(infos)) = r {
+                        for i in infos {
+                            self.app.aur_info.insert(i.name.clone(), i);
+                        }
+                        self.dirty = true;
+                    }
+                }
+                Some(m) = self.review_rx.recv() => {
+                    match m {
+                        ReviewMsg::BuildSet(g, bs) => self.app.set_build_set(g, bs),
+                        ReviewMsg::Item(g, base, item) => self.app.set_review_item(g, &base, item),
+                        ReviewMsg::Failed(g, msg) => self.app.review_failed(g, msg),
+                    }
+                    self.dirty = true;
+                }
+                r = join(&mut self.prebuild), if self.prebuild.is_some() => {
+                    self.prebuild = None;
+                    let r = r.unwrap_or_else(|e| Err(format!("The check before building failed: {e}")));
+                    let r = if std::mem::take(&mut self.stop_requested) {
+                        Err(STOPPED_BEFORE_BUILD.to_string())
+                    } else {
+                        r
+                    };
+                    match r {
+                        // The sudo timestamp may have run out during the checks.
+                        Ok(targets) if self.sudo_session("Authenticating to build the AUR packages…").await? => {
+                            let args = runner::paru_args(&targets, false);
+                            let stage = runner::run_stage("paru", &args, StageKind::Aur).await;
+                            self.set_stage(stage);
+                        }
+                        Ok(_) => {
+                            let eff = self.app.foreign_stage_failed(ForeignStage::Aur, AUTH_FAILED.into());
+                            self.apply(eff).await?;
+                        }
+                        Err(msg) => {
+                            let eff = self.app.foreign_stage_failed(ForeignStage::Aur, msg);
+                            self.apply(eff).await?;
+                        }
+                    }
+                    self.dirty = true;
+                }
+                l = next_stage_line(&mut self.stage_rx), if self.stage_rx.is_some() => {
+                    // A stage always ends with Done; a closed channel without one failed.
+                    let l = l.unwrap_or(StageLine::Done { ok: false, code: None });
+                    if matches!(l, StageLine::Done { .. }) {
+                        self.stage_rx = None;
+                        self.stage_stop = None;
+                        if self.app.active_foreign_stage() == Some(ForeignStage::Flatpak) {
+                            // What counts as updated comes from a fresh check, never
+                            // from flatpak's output. Done waits for it.
+                            let check = tokio::task::spawn_blocking(|| {
+                                foreign::check_flatpak_updates(
+                                    Arc::new(post::SystemRunner),
+                                    FOREIGN_TIMEOUT,
+                                )
+                            });
+                            self.flatpak_recheck = Some((check, l));
+                            self.app.begin_flatpak_check();
+                            self.dirty = true;
+                            continue;
+                        }
+                        if self.app.active_foreign_stage() == Some(ForeignStage::Aur) {
+                            // What counts as updated comes from the local db, never
+                            // from paru's output.
+                            let rows = self.app.aur_rows().to_vec();
+                            let updated = tokio::task::spawn_blocking(move || {
+                                stages::aur_updated(&ConfPaths::default(), &rows)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            self.app.set_aur_updated(updated);
+                        }
+                    }
+                    let eff = self.app.on_stage_line(l);
+                    self.apply(eff).await?;
+                    self.dirty = true;
+                }
+                r = join_recheck(&mut self.flatpak_recheck), if self.flatpak_recheck.is_some() => {
+                    let Some((_, done)) = self.flatpak_recheck.take() else { continue };
+                    let picked = match &self.app.screen {
+                        Screen::Running(rs) => rs.flatpak.as_ref().map(|p| p.names.clone()).unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    // A crashed check counts as a failed one.
+                    let updated = stages::flatpak_updated(&picked, r.ok().flatten());
+                    self.app.set_flatpak_updated(updated);
+                    let eff = self.app.on_stage_line(done);
+                    self.apply(eff).await?;
                     self.dirty = true;
                 }
                 r = join(&mut self.news), if self.news.is_some() => {
@@ -722,7 +1263,9 @@ impl Tui {
     }
 
     fn draw(&mut self) -> Result<()> {
-        self.terminal.draw(|f| ui::draw(f, &self.app)).context("drawing")?;
+        self.terminal
+            .draw(|f| ui::draw(f, &self.app))
+            .context("drawing")?;
         self.dirty = false;
         Ok(())
     }
@@ -734,16 +1277,290 @@ impl Tui {
         if self.check.take().is_some() {
             self.keep_check_dir();
         }
-        self.check = Some(match tempfile::Builder::new().prefix("cachy-nichy-").tempdir() {
-            Ok(dir) => {
-                let path = dir.path().to_path_buf();
-                self.check_dir = Some((dir, Instant::now()));
-                tokio::task::spawn_blocking(move || check_updates(&path, &held))
+        self.synced_db = None;
+        self.start_foreign_check();
+        self.check = Some(
+            match tempfile::Builder::new().prefix("cachy-nichy-").tempdir() {
+                Ok(dir) => {
+                    let path = dir.path().to_path_buf();
+                    self.check_dir = Some((dir, Instant::now()));
+                    tokio::task::spawn_blocking(move || check_updates(&path, &held))
+                }
+                Err(e) => tokio::spawn(async move {
+                    Err(anyhow::Error::new(e).context("creating a temporary directory"))
+                }),
+            },
+        );
+    }
+
+    /// Starts the AUR and flatpak update checks (read-only) in the background.
+    fn start_foreign_check(&mut self) {
+        self.foreign_check = Some(tokio::task::spawn_blocking(|| {
+            foreign::check(Arc::new(post::SystemRunner), FOREIGN_TIMEOUT)
+        }));
+    }
+
+    /// The foreign checks finished: show the lists, fetch AUR details, and after a paru
+    /// hand-off rewrite the AUR tray list from what is still outdated.
+    fn foreign_checked(&mut self, lists: ForeignLists) {
+        if std::mem::take(&mut self.handoff_recheck)
+            && let Some(Ok(aur)) = &lists.aur
+            && let Err(e) =
+                tray::after_foreign_stages(&self.paths, Some(aur), None, &self.app.holds.held)
+        {
+            self.app.show_toast(
+                format!("Couldn't update the tray state: {e:#}"),
+                std::time::Instant::now(),
+            );
+        }
+        let names: Vec<String> = match &lists.aur {
+            Some(Ok(v)) => v.iter().map(|u| u.name.clone()).collect(),
+            _ => Vec::new(),
+        };
+        self.app.set_foreign(lists);
+        if !names.is_empty() {
+            self.aur_info_task = Some(tokio::task::spawn_blocking(move || RpcApi.info(&names)));
+        }
+    }
+
+    /// The review scratch dir, created on first use.
+    fn review_scratch(&mut self) -> io::Result<PathBuf> {
+        if self.review_scratch.is_none() {
+            self.review_scratch = Some(
+                tempfile::Builder::new()
+                    .prefix("cachy-nichy-review-")
+                    .tempdir()?,
+            );
+        }
+        Ok(self.review_scratch.as_ref().unwrap().path().to_path_buf())
+    }
+
+    /// Resolves and fetches the review material in the background.
+    fn prepare_review(&mut self, generation: u64, names: Vec<String>) {
+        let scratch = match self.review_scratch() {
+            Ok(p) => p,
+            Err(e) => {
+                self.app.review_failed(
+                    generation,
+                    format!("Couldn't create a temporary directory: {e}"),
+                );
+                return;
             }
-            Err(e) => tokio::spawn(async move {
-                Err(anyhow::Error::new(e).context("creating a temporary directory"))
-            }),
-        });
+        };
+        self.review.current.store(generation, Ordering::SeqCst);
+        let ctx = self.review.clone();
+        let db = self.synced_db.clone();
+        tokio::task::spawn_blocking(move || review_job(ctx, generation, names, db, scratch));
+    }
+
+    /// Starts the next AUR or flatpak stage once the stage before it has ended. A stage
+    /// refused before it starts is marked failed and the run goes on.
+    async fn advance(&mut self) -> Result<()> {
+        loop {
+            if self.prebuild.is_some() || self.stage_rx.is_some() || self.flatpak_recheck.is_some()
+            {
+                return Ok(());
+            }
+            let Screen::Running(rs) = &self.app.screen else {
+                return Ok(());
+            };
+            if rs.repo && rs.repo_finished.is_none() {
+                return Ok(());
+            }
+            let Some(stage) = rs.pending_foreign() else {
+                return Ok(());
+            };
+            let names = rs.prog(stage).map(|p| p.names.clone()).unwrap_or_default();
+            // Before anything else: a stray Done is ignored unless its stage is active.
+            self.app.begin_foreign_stage(stage);
+            self.stop_requested = false;
+            self.dirty = true;
+            if stage == ForeignStage::Aur
+                && let Some(why) = stages::aur_skip_reason(&self.aur_targets)
+            {
+                // Every picked package was dropped: no paru run at all.
+                let eff = self.app.foreign_stage_skipped(stage, why.into());
+                self.apply(eff).await?;
+                continue;
+            }
+            let refused = match stage {
+                ForeignStage::Aur => self.start_aur(names).await?,
+                ForeignStage::Flatpak => self.start_flatpak(names).await,
+            };
+            if let Some(msg) = refused {
+                let eff = self.app.foreign_stage_failed(stage, msg);
+                self.apply(eff).await?;
+            }
+        }
+    }
+
+    /// The AUR stage: sudo first (asking for the password if needed), then in the
+    /// background the reviewed commits are verified and the build set re-resolved;
+    /// paru starts when that passes. Returns why the stage was refused.
+    async fn start_aur(&mut self, names: Vec<String>) -> Result<Option<String>> {
+        if let Err(msg) = stages::check_names(&names) {
+            return Ok(Some(msg));
+        }
+        let pins = self.app.aur_pins.clone();
+        let scratch = match &self.review_scratch {
+            Some(d) if !pins.is_empty() => d.path().to_path_buf(),
+            _ => return Ok(Some(NOT_REVIEWED.into())),
+        };
+        self.draw()?;
+        if !self
+            .sudo_session("Authenticating to build the AUR packages…")
+            .await?
+        {
+            return Ok(Some(AUTH_FAILED.into()));
+        }
+        let lock = self.review.git_lock.clone();
+        let targets = self.aur_targets.clone();
+        self.prebuild = Some(tokio::task::spawn_blocking(move || {
+            prebuild_job(&lock, &scratch, &pins, &names, &targets)
+        }));
+        Ok(None)
+    }
+
+    /// The flatpak stage. Returns why it was refused.
+    async fn start_flatpak(&mut self, refs: Vec<String>) -> Option<String> {
+        if let Err(msg) = stages::check_refs(&refs) {
+            return Some(msg);
+        }
+        let args = runner::flatpak_args(&refs);
+        let stage = runner::run_stage("flatpak", &args, StageKind::Flatpak).await;
+        self.set_stage(stage);
+        None
+    }
+
+    fn set_stage(&mut self, stage: runner::Stage) {
+        self.stage_rx = Some(stage.lines);
+        self.stage_stop = Some(stage.stop);
+    }
+
+    /// Once a run with AUR or flatpak stages is on Done: rewrite their tray lists with
+    /// the entries still pending. Runs after `RecordSuccess` (which rebuilds the
+    /// combined list from the old lists).
+    fn record_foreign_tray(&mut self) {
+        if !self.foreign_run {
+            return;
+        }
+        let Screen::Done(done) = &self.app.screen else {
+            return;
+        };
+        self.foreign_run = false;
+        let ended =
+            |p: &Option<nichy_tui::run_state::StageProg>| p.clone().filter(|p| p.ok.is_some());
+        let aur = ended(&done.aur).map(|p| stages::aur_remaining(self.app.aur_rows(), &p));
+        let flatpak =
+            ended(&done.flatpak).map(|p| stages::flatpak_remaining(self.app.flatpak_rows(), &p));
+        if aur.is_none() && flatpak.is_none() {
+            return;
+        }
+        let r = tray::after_foreign_stages(
+            &self.paths,
+            aur.as_deref(),
+            flatpak.as_deref(),
+            &self.app.holds.held,
+        );
+        if let (Err(e), Screen::Done(done)) = (r, &mut self.app.screen) {
+            done.log_tail
+                .push(format!("Couldn't update the tray state: {e:#}"));
+        }
+        self.dirty = true;
+    }
+
+    /// The failed AUR packages, finished with paru in the terminal. The reviewed commits
+    /// are verified and the build set re-resolved first; any doubt refuses with a toast.
+    async fn run_paru_interactive(
+        &mut self,
+        pkgs: Vec<String>,
+        pins: Vec<(String, String)>,
+    ) -> Result<Effect> {
+        let now = std::time::Instant::now;
+        if let Err(msg) = stages::check_names(&pkgs) {
+            self.app.show_toast(msg, now());
+            return Ok(Effect::None);
+        }
+        let scratch = match &self.review_scratch {
+            Some(d) if !pins.is_empty() && !pkgs.is_empty() => d.path().to_path_buf(),
+            _ => {
+                self.app.show_toast(NOT_REVIEWED, now());
+                return Ok(Effect::None);
+            }
+        };
+        // Everything the run approved was reviewed; only that may be built.
+        let approved = match &self.app.screen {
+            Screen::Done(d) => d.aur.as_ref().map(|p| p.names.clone()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let targets = match stages::handoff_targets(&pkgs, &approved, &self.aur_targets) {
+            Ok(t) => t,
+            Err(msg) => {
+                self.app.show_toast(msg, now());
+                return Ok(Effect::None);
+            }
+        };
+        if !self.sudo_session("Authenticating to run paru…").await? {
+            self.app.show_toast("Authentication failed", now());
+            return Ok(Effect::None);
+        }
+        self.app
+            .show_toast("Checking the AUR packages again…", now());
+        self.draw()?;
+        let lock = self.review.git_lock.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            prebuild_job(&lock, &scratch, &pins, &approved, &targets)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("The check before building failed: {e}")));
+        self.app.toast = None;
+        let build = match check {
+            Ok(b) => b,
+            Err(msg) => {
+                self.app.show_toast(msg, now());
+                return Ok(Effect::None);
+            }
+        };
+        let args = runner::paru_args(&build, true);
+        self.suspend();
+        println!("Running \"paru {}\"…\n", args.join(" "));
+        let status = tokio::process::Command::new("paru")
+            .args(&args)
+            .kill_on_drop(false)
+            .status()
+            .await;
+        match &status {
+            Ok(s) if s.success() => {}
+            Ok(s) => println!("\n\"paru\" did not finish successfully ({s})."),
+            Err(e) => println!("\nCouldn't run paru: {e}"),
+        }
+        wait_for_enter().await;
+        self.resume()?;
+        self.handoff_recheck = true;
+        self.start_foreign_check();
+        Ok(Effect::PostScan)
+    }
+
+    /// A confirmed stop: the runner sends SIGINT to the stage's child only (never once
+    /// it was reaped); the stage then ends through its usual `Done`. During the AUR
+    /// checks (no child yet) paru just won't start. Only the active stage is stopped:
+    /// a request for a stage that already ended is ignored.
+    fn stop_foreign_stage(&mut self, stage: ForeignStage) {
+        let plan = stop_plan(
+            stage,
+            self.app.active_foreign_stage(),
+            self.stage_stop.is_some(),
+            self.prebuild.is_some(),
+        );
+        match plan {
+            StopPlan::Ignore => {}
+            StopPlan::Signal => {
+                if let Some(stop) = &self.stage_stop {
+                    stop.stop();
+                }
+            }
+            StopPlan::BeforeBuild => self.stop_requested = true,
+        }
     }
 
     /// Leaves the current check's temp dir on disk (a sync thread may still use it).
@@ -769,7 +1586,8 @@ impl Tui {
     fn resume(&mut self) -> Result<()> {
         enter_tui().context("cannot set up the terminal")?;
         let size = self.terminal.size()?;
-        self.terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
+        self.terminal
+            .resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))?;
         self.input.resume();
         self.dirty = true;
         Ok(())
@@ -796,7 +1614,10 @@ impl Tui {
                 }
                 Effect::OpenUrl(url) => {
                     if let Err(e) = open_url(&url) {
-                        self.app.show_toast(format!("Couldn't open the link: {e}"), std::time::Instant::now());
+                        self.app.show_toast(
+                            format!("Couldn't open the link: {e}"),
+                            std::time::Instant::now(),
+                        );
                     }
                     Effect::None
                 }
@@ -804,14 +1625,26 @@ impl Tui {
                     self.send(req).await;
                     Effect::None
                 }
-                Effect::StartUpgrade { ignore } => self.start_upgrade(ignore).await?,
+                Effect::StartUpgrade {
+                    ignore,
+                    aur,
+                    flatpak,
+                } => self.start_upgrade(ignore, &aur, &flatpak).await?,
                 Effect::RunFallback => self.run_fallback().await?,
+                Effect::StopForeignStage(stage) => {
+                    self.stop_foreign_stage(stage);
+                    Effect::None
+                }
+                Effect::PrepareReview { generation, names } => {
+                    self.prepare_review(generation, names);
+                    Effect::None
+                }
+                Effect::RunParuInteractive { pkgs, pins } => {
+                    self.run_paru_interactive(pkgs, pins).await?
+                }
                 Effect::RecordSuccess => {
                     let today = chrono::Local::now().date_naive();
-                    if let Screen::Done(done) = &mut self.app.screen {
-                        let remaining = remaining_held(&self.ignored, &done.upgraded);
-                        record_success(&self.paths, today, &remaining, done);
-                    }
+                    record_repo_success(&self.paths, today, &self.ignored, &mut self.app.screen);
                     Effect::None
                 }
                 Effect::Many(effs) => {
@@ -828,13 +1661,36 @@ impl Tui {
                     self.helper_op(req).await?;
                     Effect::None
                 }
-                Effect::Reboot => {
-                    if let Err(e) = reboot().await {
-                        self.app.show_toast(format!("Couldn't reboot: {e}"), std::time::Instant::now());
+                Effect::CleanupScan => {
+                    self.start_cleanup_scan();
+                    Effect::None
+                }
+                Effect::ComputeRemoval(names) => {
+                    // One at a time; a newer request runs when it ends (the app drops a
+                    // plan for a selection that has changed since).
+                    if self.removal_task.is_some() {
+                        self.removal_next = Some(names);
+                    } else {
+                        self.removal_task =
+                            Some(tokio::task::spawn_blocking(move || compute_removal(&names)));
                     }
                     Effect::None
                 }
-                Effect::MergePacnew => self.merge_pacnew().await?,
+                Effect::RemoveUnusedFlatpaks => {
+                    let args = runner::flatpak_unused_args();
+                    let stage = runner::run_stage("flatpak", &args, StageKind::Flatpak).await;
+                    self.cleanup_flatpak = FlatpakRemoval::default();
+                    self.cleanup_stage = Some(stage.lines);
+                    Effect::None
+                }
+                Effect::Reboot => {
+                    if let Err(e) = reboot().await {
+                        self.app
+                            .show_toast(format!("Couldn't reboot: {e}"), std::time::Instant::now());
+                    }
+                    Effect::None
+                }
+                Effect::RunMerge(path) => self.merge_pacnew(&path).await?,
                 Effect::LoadDiff(path) => {
                     let text = load_diff(&path).await;
                     self.app.set_pacnew_diff(&path, text);
@@ -863,18 +1719,34 @@ impl Tui {
         self.orphans_before.clone()
     }
 
+    /// Starts the cleanup scan in the background (or queues one if it is running).
+    fn start_cleanup_scan(&mut self) {
+        if self.cleanup_scan.is_some() {
+            self.cleanup_rescan = true;
+            return;
+        }
+        let conf = self.app.conf.clone();
+        self.cleanup_scan = Some(tokio::task::spawn_blocking(move || cleanup_scan(&conf)));
+    }
+
     /// Starts the post-update scan in the background (or queues one if it is running).
     async fn start_post_scan(&mut self) {
         if self.post_scan.is_some() {
             self.rescan = true;
             return;
         }
-        let Screen::Done(done) = &self.app.screen else { return };
+        let Screen::Done(done) = &self.app.screen else {
+            return;
+        };
         let kernel_updated = done.kernel_updated;
         let conf = self.app.conf.clone();
         let before = self.orphan_baseline().await;
-        self.post_scan =
-            Some(tokio::task::spawn_blocking(move || post_scan(&conf, kernel_updated, before)));
+        self.post_scan = Some(tokio::task::spawn_blocking(move || {
+            let facts = post_scan(&conf, kernel_updated, before);
+            let paths = facts.pacnew.as_ref().map(Vec::as_slice).unwrap_or_default();
+            let suggestions = pacnew_suggestions(paths, read_for_suggestion);
+            (facts, suggestions)
+        }));
     }
 
     /// Hands the terminal to `sudo -v` (sudo wants a password), printing `why` first.
@@ -886,13 +1758,34 @@ impl Tui {
         Ok(matches!(auth, Ok(Ok(true))))
     }
 
+    /// Makes sure sudo runs without a password (paru's own sudo calls), authenticating
+    /// in the terminal first if it wants one. False if that was refused.
+    async fn sudo_session(&mut self, why: &str) -> Result<bool> {
+        let r = launch_authenticated(
+            async || {
+                tokio::task::spawn_blocking(client::sudo_ready)
+                    .await
+                    .unwrap_or(false)
+            },
+            async || self.reauthenticate(why).await,
+            async || Ok::<(), std::convert::Infallible>(()),
+        )
+        .await?;
+        Ok(r.is_ok())
+    }
+
     /// Starts the helper, authenticating first if sudo wants a password (`why` is
     /// printed then). The inner error is why it didn't start.
     async fn launch_helper(&mut self, why: &str) -> Result<Result<HelperClient, LaunchError>> {
         let launch = client::default_launch();
         let direct = matches!(launch, client::Launch::Direct(_));
         launch_authenticated(
-            async || direct || tokio::task::spawn_blocking(client::sudo_ready).await.unwrap_or(false),
+            async || {
+                direct
+                    || tokio::task::spawn_blocking(client::sudo_ready)
+                        .await
+                        .unwrap_or(false)
+            },
             async || self.reauthenticate(why).await,
             async || HelperClient::start(launch.clone(), &[]).await,
         )
@@ -905,11 +1798,17 @@ impl Tui {
         let background = self.app.post_op.is_none();
         // Show the item as Busy: starting the helper can take a while.
         self.draw()?;
-        match self.launch_helper("Your sudo session has expired. Authenticating again…").await? {
+        match self
+            .launch_helper("Your sudo session has expired. Authenticating again…")
+            .await?
+        {
             Ok(c) => {
                 if let Err(e) = c.send(req).await {
                     // The helper then finishes on its own (input closed) and says why.
-                    self.app.show_toast(format!("Couldn't send to the helper: {e}"), std::time::Instant::now());
+                    self.app.show_toast(
+                        format!("Couldn't send to the helper: {e}"),
+                        std::time::Instant::now(),
+                    );
                 }
                 if background {
                     self.scan_client = Some(c);
@@ -933,9 +1832,11 @@ impl Tui {
         Ok(())
     }
 
-    /// `sudo pacdiff` over every pending `.pacnew`, in the terminal; then rescan.
-    async fn merge_pacnew(&mut self) -> Result<Effect> {
-        let args = merge_args(self.app.conf.diff_prog.as_deref());
+    /// Merges one `.pacnew` (its backup is already made) with `sudo <diff_prog> <original>
+    /// <pacnew>` in the terminal; then rescans.
+    async fn merge_pacnew(&mut self, pacnew: &str) -> Result<Effect> {
+        let original = pacnew.strip_suffix(".pacnew").unwrap_or(pacnew);
+        let args = merge_argv(self.app.conf.diff_prog.as_deref(), original, pacnew);
         self.suspend();
         println!("Running \"sudo {}\"…\n", args.join(" "));
         let status = tokio::process::Command::new("sudo")
@@ -951,27 +1852,52 @@ impl Tui {
         Ok(Effect::PostScan)
     }
 
-    async fn start_upgrade(&mut self, ignore: Vec<String>) -> Result<Effect> {
+    /// Starts a run: the repo stage through the helper when it has updates. The AUR and
+    /// flatpak stages follow from the main loop ([`Tui::advance`]).
+    async fn start_upgrade(
+        &mut self,
+        ignore: Vec<String>,
+        aur: &[String],
+        flatpak: &[String],
+    ) -> Result<Effect> {
         // The post-update summary's orphan baseline must predate the transaction.
         self.orphan_baseline().await;
+        let plan = stages::stages(self.app.repo_count(), aur, flatpak);
+        self.aur_targets = stages::run_targets(aur, &self.app.picked_aur());
+        self.foreign_run = plan.iter().any(|s| *s != RunStage::Repo);
+        self.planned_foreign = self.foreign_run;
         self.app.begin_run();
+        self.app.set_aur_targets(self.aur_targets.clone());
         self.draw()?;
+        if !plan.contains(&RunStage::Repo) {
+            // No repo stage: no helper, no sudo for it.
+            self.ignored = self.app.pending_held();
+            return Ok(Effect::None);
+        }
         // Asks for the password only if sudo wants one. Refused authentication goes back
         // to the list; only other failures offer the fallback.
-        match self.launch_helper("Authenticating to update the system…").await? {
+        match self
+            .launch_helper("Authenticating to update the system…")
+            .await?
+        {
             Ok(c) => {
                 // Only held packages with a pending update stay pending afterwards.
                 self.ignored = self.app.pending_held();
                 self.client = Some(c);
                 self.send(Request::SysUpgrade { ignore }).await;
             }
-            Err(err) => upgrade_launch_failed(&mut self.app, err),
+            Err(err) => {
+                self.foreign_run = false;
+                upgrade_launch_failed(&mut self.app, err);
+            }
         }
         Ok(Effect::None)
     }
 
     async fn run_fallback(&mut self) -> Result<Effect> {
         let args = fallback_args(&self.app.ignore_list());
+        // The fallback is pacman only: no AUR or flatpak stages.
+        self.foreign_run = false;
         self.orphan_baseline().await;
         self.suspend();
         println!("Running \"sudo {}\"…\n", args.join(" "));
@@ -983,7 +1909,7 @@ impl Tui {
         wait_for_enter().await;
         self.resume()?;
         let kernel_pending = self.app.updates.iter().any(|u| u.info.is_kernel);
-        let done = fallback_done(&status, kernel_pending);
+        let done = fallback_done(&status, kernel_pending, self.planned_foreign);
         let ok = done.ok;
         self.app.screen = Screen::Done(done);
         self.app.popup = None;
@@ -1036,7 +1962,56 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
     fn planned(name: &str) -> Planned {
-        Planned { name: name.into(), old: Some("1".into()), new: "2".into(), download_size: 1 }
+        Planned {
+            name: name.into(),
+            old: Some("1".into()),
+            new: "2".into(),
+            download_size: 1,
+        }
+    }
+
+    #[test]
+    fn failed_flatpak_removal_names_its_last_line() {
+        use nichy_post::FlatpakLine;
+        let line = |t: &str| StageLine::Flatpak(FlatpakLine::Other, t.into());
+        let mut f = FlatpakRemoval::default();
+        assert_eq!(f.line(line("Uninstalling org.a.Runtime")), None);
+        assert_eq!(f.line(line("error: org.a.Runtime is in use")), None);
+        assert_eq!(f.line(line("   ")), None);
+        assert_eq!(
+            f.line(StageLine::Done {
+                ok: false,
+                code: Some(1)
+            }),
+            Some((
+                false,
+                Some(
+                    "flatpak couldn't remove the unused runtimes: error: org.a.Runtime is in use"
+                        .into()
+                )
+            ))
+        );
+        // Nothing printed: the plain message.
+        let mut f = FlatpakRemoval::default();
+        assert_eq!(
+            f.line(StageLine::Done {
+                ok: false,
+                code: None
+            }),
+            Some((
+                false,
+                Some("flatpak couldn't remove the unused runtimes.".into())
+            ))
+        );
+        let mut f = FlatpakRemoval::default();
+        f.line(line("done"));
+        assert_eq!(
+            f.line(StageLine::Done {
+                ok: true,
+                code: Some(0)
+            }),
+            Some((true, None))
+        );
     }
 
     #[test]
@@ -1052,7 +2027,10 @@ mod tests {
 
     #[test]
     fn remaining_held_is_ignored_minus_upgraded() {
-        assert_eq!(remaining_held(&s(&["a", "b"]), &[planned("b"), planned("c")]), s(&["a"]));
+        assert_eq!(
+            remaining_held(&s(&["a", "b"]), &[planned("b"), planned("c")]),
+            s(&["a"])
+        );
         assert!(remaining_held(&[], &[planned("x")]).is_empty());
     }
 
@@ -1061,9 +2039,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = Paths::in_dir(d.path());
         std::fs::create_dir_all(&p.state_dir).unwrap();
-        std::fs::write(p.state_dir.join("last_updates_check_packages"), "a 1 -> 2\nb 1 -> 2\n").unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check_packages"),
+            "a 1 -> 2\nb 1 -> 2\n",
+        )
+        .unwrap();
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
-        let mut done = DoneState { ok: true, ..Default::default() };
+        let mut done = DoneState {
+            ok: true,
+            ..Default::default()
+        };
         record_success(&p, today, &s(&["a"]), &mut done);
         assert!(done.log_tail.is_empty());
         assert_eq!(
@@ -1073,6 +2058,56 @@ mod tests {
         assert_eq!(tray::read_last_update_run(&p), Some(today));
     }
 
+    /// The repo stage's success is recorded as soon as its `Finished` arrives, while
+    /// the AUR and flatpak stages still run.
+    #[test]
+    fn repo_success_is_recorded_while_foreign_stages_run() {
+        use nichy_tui::run_state::RunState;
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::in_dir(d.path());
+        std::fs::create_dir_all(&p.state_dir).unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check_packages"),
+            "a 1 -> 2\nb 1 -> 2\n",
+        )
+        .unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let mut app = App::new(
+            Theme::detect(ThemeChoice::Dark, &|_| None),
+            Holds::default(),
+        );
+        app.screen = Screen::Running(RunState::for_run(true, &s(&["aa"]), &[]));
+        let eff = app.on_event(Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![planned("b")],
+        });
+        assert_eq!(eff, Effect::RecordSuccess);
+        // `a` was held and ignored; `b` was upgraded.
+        record_repo_success(&p, today, &s(&["a", "b"]), &mut app.screen);
+        assert!(matches!(app.screen, Screen::Running(_)));
+        assert_eq!(
+            std::fs::read_to_string(p.state_dir.join("last_updates_check_packages")).unwrap(),
+            "a 1 -> 2\n"
+        );
+        assert_eq!(tray::read_last_update_run(&p), Some(today));
+
+        // A failure goes to the run's log, and from there to Done.
+        std::fs::remove_dir_all(&p.state_dir).unwrap();
+        std::fs::write(&p.state_dir, "").unwrap();
+        record_repo_success(&p, today, &[], &mut app.screen);
+        let Screen::Running(rs) = &app.screen else {
+            panic!()
+        };
+        assert!(
+            rs.log
+                .back()
+                .is_some_and(|l| l.starts_with("Couldn't update the tray state")),
+            "{:?}",
+            rs.log
+        );
+    }
+
     #[test]
     fn record_success_failure_goes_to_the_log() {
         let d = tempfile::tempdir().unwrap();
@@ -1080,10 +2115,22 @@ mod tests {
         // The state dir is a file: every write fails.
         std::fs::create_dir_all(p.state_dir.parent().unwrap()).unwrap();
         std::fs::write(&p.state_dir, "").unwrap();
-        let mut done = DoneState { ok: true, ..Default::default() };
-        record_success(&p, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(), &[], &mut done);
+        let mut done = DoneState {
+            ok: true,
+            ..Default::default()
+        };
+        record_success(
+            &p,
+            NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+            &[],
+            &mut done,
+        );
         assert_eq!(done.log_tail.len(), 1);
-        assert!(done.log_tail[0].starts_with("Couldn't update the tray state"), "{:?}", done.log_tail);
+        assert!(
+            done.log_tail[0].starts_with("Couldn't update the tray state"),
+            "{:?}",
+            done.log_tail
+        );
     }
 
     #[test]
@@ -1091,7 +2138,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = Paths::in_dir(d.path());
         std::fs::create_dir_all(&p.state_dir).unwrap();
-        std::fs::write(p.state_dir.join("last_updates_check"), "mesa 1 -> 2\nfoo 1 -> 2\n").unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check"),
+            "mesa 1 -> 2\nfoo 1 -> 2\n",
+        )
+        .unwrap();
         let mut h = Holds::default();
         h.toggle("mesa");
         assert_eq!(save_holds(&p, &h), None);
@@ -1108,8 +2159,16 @@ mod tests {
         let p = Paths::in_dir(d.path());
         std::fs::create_dir_all(&p.state_dir).unwrap();
         let read = |n: &str| std::fs::read_to_string(p.state_dir.join(n)).unwrap();
-        std::fs::write(p.state_dir.join("last_updates_check_packages"), "mesa 1 -> 2\nfoo 1 -> 2\n").unwrap();
-        std::fs::write(p.state_dir.join("last_updates_check"), "mesa 1 -> 2\nfoo 1 -> 2\n").unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check_packages"),
+            "mesa 1 -> 2\nfoo 1 -> 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p.state_dir.join("last_updates_check"),
+            "mesa 1 -> 2\nfoo 1 -> 2\n",
+        )
+        .unwrap();
         let mut h = Holds::default();
         h.toggle("mesa");
         assert_eq!(save_holds(&p, &h), None);
@@ -1118,7 +2177,10 @@ mod tests {
         assert_eq!(save_holds(&p, &h), None);
         assert!(Holds::load(&p).unwrap().held.is_empty());
         assert_eq!(read("last_updates_check"), "mesa 1 -> 2\nfoo 1 -> 2\n");
-        assert_eq!(read("last_updates_check_packages"), "foo 1 -> 2\nmesa 1 -> 2\n");
+        assert_eq!(
+            read("last_updates_check_packages"),
+            "foo 1 -> 2\nmesa 1 -> 2\n"
+        );
     }
 
     #[test]
@@ -1133,13 +2195,26 @@ mod tests {
 
     #[test]
     fn fallback_done_from_exit_status() {
-        let ok = fallback_done(&Ok(ExitStatus::from_raw(0)), true);
+        let ok = fallback_done(&Ok(ExitStatus::from_raw(0)), true, false);
         assert!(ok.ok && ok.kernel_updated && ok.error.is_none());
-        let failed = fallback_done(&Ok(ExitStatus::from_raw(1 << 8)), true);
+        assert!(ok.notes.is_empty());
+        let failed = fallback_done(&Ok(ExitStatus::from_raw(1 << 8)), true, false);
         assert!(!failed.ok && !failed.kernel_updated);
         assert!(failed.error.unwrap().contains("exit status: 1"));
-        let missing = fallback_done(&Err(io::Error::from(io::ErrorKind::NotFound)), false);
+        let missing = fallback_done(&Err(io::Error::from(io::ErrorKind::NotFound)), false, false);
         assert!(!missing.ok && missing.error.unwrap().starts_with("Couldn't run"));
+    }
+
+    #[test]
+    fn fallback_says_the_foreign_stages_were_skipped() {
+        let note =
+            "AUR and flatpak updates were skipped because the updater fell back to plain pacman.";
+        for status in [
+            Ok(ExitStatus::from_raw(0)),
+            Ok(ExitStatus::from_raw(1 << 8)),
+        ] {
+            assert_eq!(fallback_done(&status, false, true).notes, s(&[note]));
+        }
     }
 
     #[test]
@@ -1150,7 +2225,10 @@ mod tests {
         let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), h);
         app.set_updates(Vec::new());
         // Neither hold has a pending update; both must still be ignored.
-        assert_eq!(fallback_args(&app.ignore_list()), s(&["pacman", "-Syu", "--ignore", "linux,mesa"]));
+        assert_eq!(
+            fallback_args(&app.ignore_list()),
+            s(&["pacman", "-Syu", "--ignore", "linux,mesa"])
+        );
         assert!(app.pending_held().is_empty());
     }
 
@@ -1170,10 +2248,9 @@ mod tests {
         assert!(must_keep_check_dir(true, CHECK_TIMEOUT));
     }
 
-    /// A fake `arch-update --check` with upstream's notify-if-different logic: it
-    /// "finds" `updates` and touches `notified` when the list differs from the last one.
+    /// A fake `arch-update --check`, run as `/bin/bash <script>`: the freshly written
+    /// script is never exec'd, so a concurrent fork can't make it busy (ETXTBSY).
     fn fake_check(dir: &Path, state: &Path, updates: &str) -> std::process::Command {
-        use std::os::unix::fs::PermissionsExt;
         let script = dir.join("arch-update");
         let body = format!(
             "#!/bin/bash\nset -e\ncd '{st}'\ncp last_updates_check '{d}/seen' 2>/dev/null || true\n\
@@ -1188,9 +2265,8 @@ mod tests {
             u = updates,
         );
         std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut c = std::process::Command::new(script);
-        c.arg("--check");
+        let mut c = std::process::Command::new("/bin/bash");
+        c.arg(script).arg("--check");
         c
     }
 
@@ -1204,15 +2280,24 @@ mod tests {
         h.save(&p).unwrap();
         let notified = d.path().join("notified");
         let updates = "mesa 1 -> 2\\nfoo 1 -> 2\\n";
-        assert_eq!(check_with(fake_check(d.path(), &p.state_dir, updates), &p), 0);
+        assert_eq!(
+            check_with(fake_check(d.path(), &p.state_dir, updates), &p),
+            0
+        );
         assert!(notified.exists(), "first check notifies");
         assert_eq!(
             std::fs::read_to_string(p.state_dir.join("last_updates_check")).unwrap(),
             "foo 1 -> 2\n"
         );
         std::fs::remove_file(&notified).unwrap();
-        assert_eq!(check_with(fake_check(d.path(), &p.state_dir, updates), &p), 0);
-        assert!(!notified.exists(), "nothing changed: no second notification");
+        assert_eq!(
+            check_with(fake_check(d.path(), &p.state_dir, updates), &p),
+            0
+        );
+        assert!(
+            !notified.exists(),
+            "nothing changed: no second notification"
+        );
         assert_eq!(
             std::fs::read_to_string(p.state_dir.join("last_updates_check")).unwrap(),
             "foo 1 -> 2\n"
@@ -1226,12 +2311,16 @@ mod tests {
         std::fs::create_dir_all(&p.state_dir).unwrap();
         std::fs::write(p.state_dir.join("last_updates_check"), "foo 1 -> 2\n").unwrap();
         std::fs::write(
-            p.state_dir.join("last_updates_check.cachy-nichy-unfiltered"),
+            p.state_dir
+                .join("last_updates_check.cachy-nichy-unfiltered"),
             "mesa 1 -> 2\nfoo 1 -> 2\n",
         )
         .unwrap();
         check_with(fake_check(d.path(), &p.state_dir, ""), &p);
-        assert_eq!(std::fs::read_to_string(d.path().join("seen")).unwrap(), "mesa 1 -> 2\nfoo 1 -> 2\n");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("seen")).unwrap(),
+            "mesa 1 -> 2\nfoo 1 -> 2\n"
+        );
     }
 
     fn spawn_error() -> client::ClientError {
@@ -1316,20 +2405,28 @@ mod tests {
             },
         )
         .await;
-        let Ok(Err(LaunchError::Failed(reason))) = r else { panic!("{r:?}") };
+        let Ok(Err(LaunchError::Failed(reason))) = r else {
+            panic!("{r:?}")
+        };
         assert!(reason.starts_with("could not start the helper"), "{reason}");
         assert_eq!((validates, launches), (0, 1));
     }
 
     #[test]
     fn refused_upgrade_authentication_returns_to_updates_without_fallback() {
-        let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), Holds::default());
+        let mut app = App::new(
+            Theme::detect(ThemeChoice::Dark, &|_| None),
+            Holds::default(),
+        );
         app.set_updates(Vec::new());
         app.begin_run();
         upgrade_launch_failed(&mut app, LaunchError::AuthFailed);
         assert!(matches!(app.screen, Screen::Updates));
         assert!(app.popup.is_none(), "{:?}", app.popup);
-        assert_eq!(app.live_toast(std::time::Instant::now()), Some("Authentication failed"));
+        assert_eq!(
+            app.live_toast(std::time::Instant::now()),
+            Some("Authentication failed")
+        );
         // Any other reason offers the fallback.
         app.begin_run();
         app.toast = None;
@@ -1342,56 +2439,125 @@ mod tests {
     fn scan_slot_finished_never_finishes_a_post_op() {
         use nichy_core::post::CacheDry;
         use nichy_tui::summary::{ItemKind, ItemState};
-        let mut app = App::new(Theme::detect(ThemeChoice::Dark, &|_| None), Holds::default());
-        app.screen = Screen::Done(DoneState { ok: true, ..Default::default() });
+        let mut app = App::new(
+            Theme::detect(ThemeChoice::Dark, &|_| None),
+            Holds::default(),
+        );
+        app.screen = Screen::Done(DoneState {
+            ok: true,
+            ..Default::default()
+        });
         app.set_post_facts(PostFacts {
             kernel_reboot: false,
             hook_installed: true,
             pacnew: Ok(vec![]),
-            cache: Ok(CacheDry { candidates: 2, bytes: 9 }),
+            cache: Ok(CacheDry {
+                candidates: 2,
+                bytes: 9,
+            }),
             new_orphans: vec![],
         });
         // The user starts a cache cleanup while the background scan still runs.
-        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
-        let eff = app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
+        let eff = app.handle_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
         assert!(matches!(eff, Effect::HelperOp(Request::CleanCache { .. })));
         let busy = |a: &App| {
             let Screen::Done(d) = &a.screen else { panic!() };
-            d.post.items.iter().find(|(k, _)| *k == ItemKind::Cache).map(|(_, s)| s.clone())
+            d.post
+                .items
+                .iter()
+                .find(|(k, _)| *k == ItemKind::Cache)
+                .map(|(_, s)| s.clone())
         };
-        let ok = Event::Finished { ok: true, error: None, upgraded: vec![] };
+        let ok = Event::Finished {
+            ok: true,
+            error: None,
+            upgraded: vec![],
+        };
         assert_eq!(scan_event(&mut app, ok), Effect::None);
         assert_eq!(app.post_op, Some(ItemKind::Cache));
         assert_eq!(busy(&app), Some(ItemState::Busy));
-        let failed = Event::Finished { ok: false, error: Some("boom".into()), upgraded: vec![] };
+        let failed = Event::Finished {
+            ok: false,
+            error: Some("boom".into()),
+            upgraded: vec![],
+        };
         assert_eq!(scan_event(&mut app, failed), Effect::None);
         assert_eq!(app.post_op, Some(ItemKind::Cache));
-        assert_eq!(app.live_toast(std::time::Instant::now()), Some("Service scan failed: boom"));
+        assert_eq!(
+            app.live_toast(std::time::Instant::now()),
+            Some("Service scan failed: boom")
+        );
         // Its Services list does reach the summary.
-        scan_event(&mut app, Event::Services { units: vec!["cups.service".into()] });
-        let Screen::Done(d) = &app.screen else { panic!() };
+        scan_event(
+            &mut app,
+            Event::Services {
+                units: vec!["cups.service".into()],
+            },
+        );
+        let Screen::Done(d) = &app.screen else {
+            panic!()
+        };
         assert_eq!(d.post.restartable(), vec!["cups.service".to_string()]);
     }
 
     #[test]
-    fn merge_command_uses_diff_prog() {
-        assert_eq!(merge_args(None), s(&["pacdiff"]));
-        assert_eq!(merge_args(Some("meld")), s(&["env", "DIFFPROG=meld", "pacdiff"]));
-        // A program with arguments stays one word: pacdiff splits $DIFFPROG itself.
-        assert_eq!(merge_args(Some("nvim -d")), s(&["env", "DIFFPROG=nvim -d", "pacdiff"]));
+    fn merge_argv_splits_diffprog() {
+        let m = |p| merge_argv(p, "/etc/a", "/etc/a.pacnew");
+        assert_eq!(m(None), s(&["vim", "-d", "/etc/a", "/etc/a.pacnew"]));
+        assert_eq!(m(Some("meld")), s(&["meld", "/etc/a", "/etc/a.pacnew"]));
+        assert_eq!(
+            m(Some("nvim -d")),
+            s(&["nvim", "-d", "/etc/a", "/etc/a.pacnew"])
+        );
+        assert_eq!(m(Some("  ")), s(&["vim", "-d", "/etc/a", "/etc/a.pacnew"]));
+        assert_eq!(m(Some("")), s(&["vim", "-d", "/etc/a", "/etc/a.pacnew"]));
     }
 
     #[test]
     fn merge_failure_names_the_command() {
-        let args = merge_args(Some("meld"));
+        let args = merge_argv(Some("meld"), "/etc/a", "/etc/a.pacnew");
         assert_eq!(merge_failure(&args, &Ok(ExitStatus::from_raw(0))), None);
         assert_eq!(
             merge_failure(&args, &Ok(ExitStatus::from_raw(1 << 8))).as_deref(),
-            Some("\n\"sudo env DIFFPROG=meld pacdiff\" did not finish successfully (exit status: 1).")
+            Some(
+                "\n\"sudo meld /etc/a /etc/a.pacnew\" did not finish successfully (exit status: 1)."
+            )
         );
         let e = Err(io::Error::from(io::ErrorKind::NotFound));
         let msg = merge_failure(&args, &e).unwrap();
-        assert!(msg.starts_with("\nCouldn't run \"sudo env DIFFPROG=meld pacdiff\": "), "{msg}");
+        assert!(
+            msg.starts_with("\nCouldn't run \"sudo meld /etc/a /etc/a.pacnew\": "),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn suggestions_use_contents_and_fall_back_when_unreadable() {
+        let read = |p: &str| -> io::Result<String> {
+            match p {
+                "/etc/pacman.d/mirrorlist" => Ok("Server = https://a/$repo\n".into()),
+                "/etc/pacman.d/mirrorlist.pacnew" => Ok("#Server = https://a/$repo\n".into()),
+                "/etc/ok.conf" | "/etc/ok.conf.pacnew" => Ok("x=1\n".into()),
+                _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            }
+        };
+        let paths = s(&[
+            "/etc/pacman.d/mirrorlist.pacnew",
+            "/etc/ok.conf.pacnew",
+            "/etc/secret.pacnew",
+        ]);
+        let m = pacnew_suggestions(&paths, read);
+        assert_eq!(
+            m["/etc/pacman.d/mirrorlist.pacnew"],
+            "keep yours: the new version has no active servers, so its repositories would have no mirrors"
+        );
+        assert_eq!(m["/etc/ok.conf.pacnew"], "review the diff");
+        assert_eq!(m["/etc/secret.pacnew"], "review the diff");
     }
 
     #[test]
@@ -1400,10 +2566,16 @@ mod tests {
         let p = Paths::in_dir(d.path());
         assert_eq!(load_conf(&p.arch_update_conf), ArchUpdateConf::default());
         std::fs::create_dir_all(p.arch_update_conf.parent().unwrap()).unwrap();
-        std::fs::write(&p.arch_update_conf, "KeepOldPackages=5\nKeepUninstalledPackages=1\nDiffProg=meld\n")
-            .unwrap();
+        std::fs::write(
+            &p.arch_update_conf,
+            "KeepOldPackages=5\nKeepUninstalledPackages=1\nDiffProg=meld\n",
+        )
+        .unwrap();
         let c = load_conf(&p.arch_update_conf);
-        assert_eq!((c.keep_old, c.keep_uninstalled, c.diff_prog.as_deref()), (5, 1, Some("meld")));
+        assert_eq!(
+            (c.keep_old, c.keep_uninstalled, c.diff_prog.as_deref()),
+            (5, 1, Some("meld"))
+        );
     }
 
     #[test]
@@ -1411,14 +2583,21 @@ mod tests {
         assert_eq!(diff_text(Some(1), b"--- a\n+++ b\n", b""), "--- a\n+++ b\n");
         assert_eq!(diff_text(Some(0), b"", b""), "The files are identical.");
         assert_eq!(
-            diff_text(Some(2), b"", b"diff: /etc/shadow.pacnew: Permission denied\n"),
-            "Can't read this file without root. Use m to review it with pacdiff."
+            diff_text(
+                Some(2),
+                b"",
+                b"diff: /etc/shadow.pacnew: Permission denied\n"
+            ),
+            "Can't read this file without root. Use m to review it in the merge tool."
         );
         assert_eq!(
             diff_text(Some(2), b"", b"diff: /etc/x: No such file or directory\n"),
             "Couldn't show the diff: diff: /etc/x: No such file or directory"
         );
-        assert_eq!(diff_text(None, b"", b""), "Couldn't show the diff: diff was killed");
+        assert_eq!(
+            diff_text(None, b"", b""),
+            "Couldn't show the diff: diff was killed"
+        );
     }
 
     #[test]
@@ -1426,6 +2605,106 @@ mod tests {
         let after: BTreeSet<String> = ["a".to_string()].into();
         assert_eq!(orphan_baseline_or(None, &after), after);
         assert!(orphan_baseline_or(Some(BTreeSet::new()), &after).is_empty());
+    }
+
+    #[test]
+    fn verify_failure_skips_aur_without_handoff() {
+        use nichy_tui::run_state::RunState;
+        let changed =
+            "aa changed on the AUR after you reviewed it. Review it again before building.";
+        let mut app = App::new(
+            Theme::detect(ThemeChoice::Dark, &|_| None),
+            Holds::default(),
+        );
+        app.screen = Screen::Running(RunState::for_run(
+            false,
+            &s(&["aa"]),
+            &s(&["org.x//stable"]),
+        ));
+        let msg = stages::prebuild_check(
+            || Err(changed.to_string()),
+            || panic!("resolved after a failed verify"),
+            &s(&["aa"]),
+            &s(&["aa"]),
+        )
+        .unwrap_err();
+        app.begin_foreign_stage(ForeignStage::Aur);
+        // The AUR stage is refused; the flatpak stage still runs.
+        assert_eq!(
+            app.foreign_stage_failed(ForeignStage::Aur, msg),
+            Effect::None
+        );
+        let Screen::Running(rs) = &app.screen else {
+            panic!()
+        };
+        assert_eq!(rs.pending_foreign(), Some(ForeignStage::Flatpak));
+        app.begin_foreign_stage(ForeignStage::Flatpak);
+        let eff = app.on_stage_line(StageLine::Done {
+            ok: true,
+            code: Some(0),
+        });
+        assert_eq!(eff, Effect::PostScan, "no repo stage: no RecordSuccess");
+        let Screen::Done(d) = &app.screen else {
+            panic!()
+        };
+        // No terminal hand-off: the user must review again.
+        assert_eq!(d.aur_failed, None);
+        assert_eq!(d.post.run_paru, None);
+        assert_eq!(d.aur.as_ref().unwrap().error.as_deref(), Some(changed));
+        // Nothing was built: every AUR entry stays in the tray list.
+        let rows = vec![(
+            post::ForeignUpdate {
+                name: "aa".into(),
+                old: "1".into(),
+                new: "2".into(),
+            },
+            true,
+        )];
+        assert_eq!(
+            stages::aur_remaining(&rows, d.aur.as_ref().unwrap()).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn review_fetches_each_base_once() {
+        let info = |name: &str, base: &str| AurInfo {
+            name: name.into(),
+            base: base.into(),
+            version: "1".into(),
+            desc: None,
+            url: None,
+            depends: vec![],
+            make_depends: vec![],
+            check_depends: vec![],
+            maintainer: None,
+            last_modified: 0,
+        };
+        let bs = BuildSet {
+            targets: vec![info("a", "a"), info("a-lib", "a")],
+            new_deps: vec![info("dep", "dep-base"), info("a2", "a")],
+            needed_by: Default::default(),
+            missing: vec!["gone".into()],
+        };
+        assert_eq!(review_bases(&bs), s(&["a", "dep-base"]));
+    }
+
+    #[test]
+    fn a_stop_for_a_stage_that_is_not_running_is_ignored() {
+        use ForeignStage::{Aur, Flatpak};
+        // A stale effect: the AUR stage ended and the flatpak stage runs now.
+        assert_eq!(stop_plan(Aur, Some(Flatpak), true, false), StopPlan::Ignore);
+        assert_eq!(stop_plan(Aur, None, false, true), StopPlan::Ignore);
+        assert_eq!(
+            stop_plan(Flatpak, Some(Flatpak), true, false),
+            StopPlan::Signal
+        );
+        // The AUR checks are running: paru just won't start.
+        assert_eq!(
+            stop_plan(Aur, Some(Aur), false, true),
+            StopPlan::BeforeBuild
+        );
+        assert_eq!(stop_plan(Aur, Some(Aur), false, false), StopPlan::Ignore);
     }
 
     #[test]
