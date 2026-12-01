@@ -1419,6 +1419,11 @@ fn set_reason_explicit_and_back() {
 #[test]
 fn set_reason_failure_names_what_already_changed() {
     use std::os::unix::fs::PermissionsExt;
+    // The failure comes from a read-only desc file, which root writes anyway: as root
+    // there is nothing to fail, so the test can't say anything.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
     let s = FakeSystem::new();
     s.install_local(&FakePkg::new("liba", "1-1").as_dep());
     s.install_local(&FakePkg::new("libb", "1-1").as_dep());
