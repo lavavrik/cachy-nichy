@@ -151,6 +151,7 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
             all,
             size,
             size_exact,
+            optional,
             ..
         } => {
             let mut l = vec![Line::from(format!(
@@ -160,6 +161,13 @@ pub(super) fn draw(f: &mut Frame, app: &App, p: &Popup, area: Rect) {
                 format::bytes(*size)
             ))];
             l.extend(all.iter().map(|n| Line::from(display_safe(n).into_owned())));
+            for (pkg, users) in optional {
+                l.push(dim(format!(
+                    "{} is optional for {}",
+                    display_safe(pkg),
+                    display_safe(&users.join(", "))
+                )));
+            }
             l.push(dim(
                 "A snapshot is taken first if snap-pac is installed.".into()
             ));

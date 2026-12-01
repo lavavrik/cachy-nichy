@@ -450,18 +450,24 @@ mod tests {
             Effect::ComputeRemoval(vec!["a".into(), "b".into()])
         );
         assert!(a.popup.is_none());
-        a.set_removal_plan(Ok(plan(&["a", "b"])));
+        let mut p = plan(&["a", "b"]);
+        p.optional_for = vec![("liby".into(), vec!["x".into(), "y".into()])];
+        a.set_removal_plan(Ok(p));
         let Some(Popup::ConfirmRemove {
             names,
             all,
             size,
             size_exact,
-            ..
+            optional,
         }) = a.popup.clone()
         else {
             panic!("{:?}", a.popup)
         };
         assert_eq!(names, ["a", "b"]);
+        assert_eq!(
+            optional,
+            [("liby".to_string(), vec!["x".to_string(), "y".to_string()])]
+        );
         // The computed set, shared dependency included (not the union of the cascades).
         assert_eq!(all, ["a", "b", "libx", "liby", "libz", "shared"]);
         // Exact: summed from the scan's `sizes`, then the plan's own for "shared".

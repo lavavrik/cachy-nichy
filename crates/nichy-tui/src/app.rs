@@ -122,6 +122,9 @@ pub enum Popup {
         all: Vec<String>,
         size: u64,
         size_exact: bool,
+        /// Members of `all` that something staying installed optionally uses, with
+        /// those users.
+        optional: Vec<(String, Vec<String>)>,
     },
     /// Default No.
     ConfirmFlatpakUnused {
@@ -2017,6 +2020,7 @@ impl App {
             all: plan.all,
             size,
             size_exact,
+            optional: plan.optional_for,
         });
     }
 

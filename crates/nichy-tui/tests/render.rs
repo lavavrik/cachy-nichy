@@ -1756,9 +1756,12 @@ fn confirm_remove_lists_all() {
         all: vec!["alpha".into(), "libx".into(), "liby".into()],
         size: 4096,
         size_exact: true,
+        optional: vec![("liby".into(), vec!["foo\x1b".into(), "bar".into()])],
     });
     let t = text(&a, 100, 30);
     assert!(t.contains("Remove 3 packages (4.0 KiB)?"), "{t}");
+    assert!(t.contains("liby is optional for foo , bar"), "{t}");
+    assert!(!t.contains('\x1b'));
     for n in ["alpha", "libx", "liby"] {
         assert!(t.contains(n), "{n}: {t}");
     }
@@ -1771,6 +1774,7 @@ fn confirm_remove_lists_all() {
         all: vec!["alpha".into()],
         size: 4096,
         size_exact: false,
+        optional: vec![],
     });
     let t = text(&a, 100, 30);
     assert!(t.contains("Remove 1 packages (at least 4.0 KiB)?"), "{t}");
@@ -1813,6 +1817,7 @@ fn cleanup_renders_small() {
         all: (0..50).map(|i| format!("pkg{i}")).collect(),
         size: 1,
         size_exact: true,
+        optional: vec![],
     });
     render(&a, 20, 5);
     render(&a, 50, 12);
