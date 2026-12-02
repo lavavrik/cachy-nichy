@@ -1,9 +1,9 @@
-//! Drives the real helper binary (built on demand with `cargo build -p nichy-helper`
-//! into the same target profile directory as this test) and small shell-script fakes.
+//! Drives the real helper binary (built on demand with `cargo build -p nichy-helper`,
+//! in this test's profile) and small shell-script fakes.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use nichy_core::client::{ClientError, HelperClient, Launch};
@@ -11,20 +11,32 @@ use nichy_fixtures::{FakePkg, FakeSystem};
 use nichy_proto::{Event, Request};
 
 fn helper_bin() -> PathBuf {
-    // target/<profile>/deps/client-<hash> -> target/<profile>
-    let exe = std::env::current_exe().unwrap();
-    let dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
-    static BUILD: Once = Once::new();
-    BUILD.call_once(|| {
+    // Ask cargo where it put the binary: since cargo 1.100, test executables no longer
+    // live next to the built binaries, so the path can't be derived from this exe.
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let mut cmd = std::process::Command::new(cargo);
-        cmd.args(["build", "-p", "nichy-helper"]);
-        if dir.file_name().unwrap() == "release" {
+        cmd.args([
+            "build",
+            "-p",
+            "nichy-helper",
+            "--message-format=json-render-diagnostics",
+        ]);
+        if !cfg!(debug_assertions) {
             cmd.arg("--release");
         }
-        assert!(cmd.status().unwrap().success(), "building helper failed");
-    });
-    dir.join("cachy-nichy-helper")
+        let out = cmd.stderr(std::process::Stdio::inherit()).output().unwrap();
+        assert!(out.status.success(), "building helper failed");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|m| m["target"]["name"] == "cachy-nichy-helper")
+            .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+            .expect("cargo reported no cachy-nichy-helper executable")
+    })
+    .clone()
 }
 
 fn script(dir: &tempfile::TempDir, body: &str) -> PathBuf {
