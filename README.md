@@ -4,6 +4,10 @@ A terminal updater for CachyOS that takes over the update step of `cachy-update`
 (CachyOS's `arch-update`). The tray icon and its daily check stay as they are; clicking
 the red icon opens cachy-nichy instead of the chain of y/N prompts.
 
+cachy-nichy is an independent project. It is not affiliated with or endorsed by
+CachyOS or the cachy-update / arch-update developers; please report its bugs here, not
+to them.
+
 - Every pending update on one screen, with a detail pane: what the package is, whether
   you installed it or it is a dependency (and of what), its size, and Arch news that
   names it.
