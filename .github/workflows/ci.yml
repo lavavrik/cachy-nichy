@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    # libalpm only exists on Arch, so build and test inside an Arch container.
+    container: archlinux:base-devel
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed pacman rust git
+          # The helper tests refuse to run as root (as root they would touch real
+          # services), so cargo runs as an ordinary user.
+          useradd -m ci
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /home/ci/.cargo/registry
+            /home/ci/.cargo/git
+            target
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+
+      # After the cache restore, which runs as root.
+      - run: chown -R ci "$GITHUB_WORKSPACE" /home/ci
+
+      - name: Format
+        run: runuser -u ci -- cargo fmt --check
+
+      - name: Clippy
+        run: runuser -u ci -- cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: runuser -u ci -- cargo test --workspace --locked

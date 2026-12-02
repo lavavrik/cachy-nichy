@@ -1,5 +1,5 @@
 /target
-.superpowers/sdd/
+.superpowers/
 packaging/src/
 packaging/pkg/
 packaging/*.pkg.tar.*
